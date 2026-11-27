@@ -1,0 +1,3045 @@
+mod find;
+mod fonts;
+mod grid;
+mod navigation;
+mod scrollbar;
+mod welcome;
+
+use std::{path::PathBuf, time::Duration};
+
+use eframe::egui::{self, Align2, FontId, Key, Modifiers, Pos2, Rect, Sense, Vec2};
+use vast::{Navigation, Row, Session, WindowOffset};
+
+use navigation::{parse_jump, scroll_steps};
+
+const FONT_SIZE: f32 = 15.0;
+const ROW_PADDING: f32 = 4.0;
+const GUTTER_LEFT_PADDING: f32 = 3.0;
+const GUTTER_BACKGROUND_TINT: f32 = 0.06;
+const FULL_WIDTH_GUTTER_DIGITS: u32 = 6;
+const EXTRA_GUTTER_DIGIT_WIDTH: f32 = 0.75;
+const RAIL_WIDTH: f32 = 15.0;
+const JUMP_FIELD_ID: &str = "跳转目标";
+
+/// 欢迎页线稿与查找模式使用相同的墨色，并随编辑区主题切换。
+fn ink_color(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(207, 220, 211)
+    } else {
+        egui::Color32::from_rgb(45, 79, 77)
+    }
+}
+
+#[derive(Default)]
+pub struct Reader {
+    session: Option<Session>,
+    find: Option<find::FindBar>,
+    jump_input: String,
+    jump_open: bool,
+    jump_error: Option<&'static str>,
+    notice: Option<String>,
+    font_notice: Option<String>,
+    dismissed_error: Option<String>,
+    waiting_since: Option<f64>,
+    dimensions: (usize, usize),
+    wheel_remainder: Vec2,
+    displayed_inset: f32,
+    dragging_vertical: bool,
+    jump_mark: Option<JumpMark>,
+    // 后台交付下一帧之前，连续横滚仍从最近一次请求的列继续累加。
+    requested_column: Option<u64>,
+    // 后台可以预读下一行；横条仅随用户实际见过的行宽扩展。
+    widest_visible_line: u64,
+}
+
+/// 行号跳转只在精确行号就绪后显示标记，避免把估算行号作为查找起点。
+#[derive(Clone, Copy)]
+enum JumpMark {
+    Byte(u64),
+    Line(u64),
+}
+
+impl Reader {
+    /// 初始化字体，提供初始路径时启动后台打开任务。
+    pub fn new(ctx: &egui::Context, initial_file: Option<PathBuf>) -> Self {
+        let mut reader = Self {
+            font_notice: fonts::install_chinese_font(ctx)
+                .err()
+                .map(|err| err.to_string()),
+            ..Self::default()
+        };
+        if let Some(path) = initial_file {
+            reader.open(ctx, path);
+        }
+        reader
+    }
+
+    /// 替换当前文件会话。工作线程只负责唤醒窗口，桌面状态始终由主线程更新。
+    fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let filename = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let repaint = ctx.clone();
+        match Session::open(path, move || repaint.request_repaint()) {
+            Ok(session) => {
+                self.close_find(ctx);
+                self.session = Some(session);
+                self.notice = None;
+                self.dimensions = (0, 0);
+                self.widest_visible_line = 0;
+                self.wheel_remainder = Vec2::ZERO;
+                self.displayed_inset = 0.0;
+                self.dragging_vertical = false;
+                self.jump_mark = None;
+                self.requested_column = None;
+                self.jump_input.clear();
+                self.close_jump(ctx);
+                self.dismissed_error = None;
+                self.waiting_since = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{filename} · Vast")));
+            }
+            Err(error) => self.notice = Some(format!("打开 {filename} 失败，{error}")),
+        }
+    }
+
+    /// 调用系统文件选择器，仅在用户选定路径后替换会话。
+    fn choose_file(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new().set_title("打开文本文件").pick_file() {
+            self.open(ctx, path);
+        }
+    }
+
+    /// 将跳转目标和最新视口大小一起提交，保留尺寸变化前的提示和标记。
+    fn navigate(&mut self, target: Navigation) {
+        if let Some(session) = &mut self.session {
+            let (rows, columns) = self.dimensions;
+            self.jump_mark = match target {
+                Navigation::Byte(offset) | Navigation::CenterByte(offset) => {
+                    Some(JumpMark::Byte(offset))
+                }
+                Navigation::CenterLine(number) => Some(JumpMark::Line(number)),
+                Navigation::Refresh => self.jump_mark,
+                _ => None,
+            };
+            match target {
+                Navigation::Byte(_)
+                | Navigation::Line(_)
+                | Navigation::CenterByte(_)
+                | Navigation::CenterLine(_) => {
+                    self.wheel_remainder = Vec2::ZERO;
+                    self.displayed_inset = 0.0;
+                    self.requested_column = None;
+                }
+                Navigation::ScrollToByte(_) | Navigation::ScrollToLine(_) => {
+                    self.wheel_remainder.y = 0.0;
+                    self.displayed_inset = 0.0;
+                }
+                Navigation::HorizontalTo(column) => {
+                    self.requested_column = Some(column);
+                }
+                _ => {}
+            }
+            session.navigate(target, rows.max(1), columns.max(1));
+            if target != Navigation::Refresh {
+                self.notice = None;
+            }
+        }
+    }
+
+    /// 将滚轮和按键增量约束到可见行的列范围，预读行不能把正文卷出视口。
+    fn scroll_columns(&mut self, delta: i32, maximum: u64) {
+        let Some(view) = self.session.as_ref().and_then(Session::view) else {
+            return;
+        };
+        let current = self.requested_column.unwrap_or(view.horizontal_offset);
+        let target = current.saturating_add_signed(i64::from(delta)).min(maximum);
+        if target != current {
+            self.navigate(Navigation::HorizontalTo(target));
+        }
+    }
+
+    /// 正文右键菜单只在用户请求时出现，打开后沿用与快捷键相同的入口。
+    fn document_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("打开文件…").clicked() {
+            ui.close();
+            self.choose_file(ui.ctx());
+        }
+        if ui
+            .add_enabled(
+                self.session.as_ref().and_then(Session::length).is_some(),
+                egui::Button::new("查找…"),
+            )
+            .clicked()
+        {
+            ui.close();
+            self.open_find(ui.ctx());
+        }
+        if ui
+            .add_enabled(
+                self.session.as_ref().and_then(Session::length).is_some(),
+                egui::Button::new("跳转到…"),
+            )
+            .clicked()
+        {
+            ui.close();
+            self.open_jump(ui.ctx());
+        }
+    }
+
+    /// 新的跳转从空输入开始，并将键盘焦点移出正文。
+    fn open_jump(&mut self, ctx: &egui::Context) {
+        self.close_find(ctx);
+        self.jump_input.clear();
+        self.jump_error = None;
+        self.jump_open = true;
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(JUMP_FIELD_ID)));
+    }
+
+    fn close_jump(&mut self, ctx: &egui::Context) {
+        self.jump_open = false;
+        self.jump_error = None;
+        ctx.memory_mut(|memory| memory.surrender_focus(egui::Id::new(JUMP_FIELD_ID)));
+    }
+
+    /// 查找和跳转共用正文的导航入口，一次只保留一个键盘输入框。
+    fn open_find(&mut self, ctx: &egui::Context) {
+        self.close_jump(ctx);
+        self.find
+            .get_or_insert_with(find::FindBar::default)
+            .focus(ctx);
+    }
+
+    /// 撤回在途读取，同时清除当前文件的命中和输入焦点。
+    fn close_find(&mut self, ctx: &egui::Context) {
+        if self.find.take().is_some() {
+            find::FindBar::surrender_focus(ctx);
+            if let Some(session) = &mut self.session {
+                session.cancel_search();
+            }
+        }
+    }
+
+    /// 返回当前已展示的命中字节区间，供可见行按文档映射绘制。
+    fn find_match(&self) -> Option<&std::ops::Range<u64>> {
+        self.find.as_ref()?.hit.as_ref()
+    }
+
+    /// 根据已确认的顶行行号，把跳转标记解析为逻辑字节，供定位绘制和后续搜索复用。
+    fn marked_byte(&self) -> Option<u64> {
+        match self.jump_mark? {
+            JumpMark::Byte(offset) => Some(offset),
+            JumpMark::Line(number) => {
+                let view = self.session.as_ref()?.view()?;
+                let row = number.checked_sub(view.first_line_number?)?;
+                Some(view.rows.get(usize::try_from(row).ok()?)?.start)
+            }
+        }
+    }
+
+    /// 从显式定位点或正文左上角开始查找，后台结果每次只触发一次定位。
+    fn find_bar(&mut self, ctx: &egui::Context) {
+        let marked_byte = self.marked_byte();
+        let (Some(find), Some(session)) = (&mut self.find, &mut self.session) else {
+            return;
+        };
+        let start = marked_byte.unwrap_or_else(|| {
+            session
+                .view()
+                .and_then(|view| view.rows.first().map(|row| row.start))
+                .unwrap_or(0)
+        });
+        match find.show(ctx, session, start) {
+            find::Action::Close => self.close_find(ctx),
+            find::Action::Reveal(offset) => {
+                self.navigate(Navigation::CenterByte(offset));
+                self.jump_mark = None;
+                ctx.request_repaint();
+            }
+            find::Action::None => {}
+        }
+    }
+
+    /// 透明模态背景拦截正文输入；取消或成功提交后，把焦点交还给正文。
+    fn jump_dialog(&mut self, ctx: &egui::Context, length: u64) {
+        let id = egui::Id::new("跳转浮层");
+        let response = egui::Modal::new(id)
+            .area(egui::Modal::default_area(id).anchor(Align2::CENTER_TOP, Vec2::new(0.0, 12.0)))
+            .backdrop_color(egui::Color32::TRANSPARENT)
+            .show(ctx, |ui| {
+                let submitted = ui
+                    .horizontal(|ui| {
+                        let input = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.jump_input)
+                                    .id(egui::Id::new(JUMP_FIELD_ID))
+                                    .hint_text("字节、80% 或 :行号")
+                                    .char_limit(40)
+                                    .desired_width(180.0),
+                            )
+                            .on_hover_text("例如 1024、0x400、80% 或 :42");
+                        if input.changed() {
+                            self.jump_error = None;
+                        }
+                        let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        // 浮层首次测量时控件暂时不可见，待文本框注册后再确认焦点。
+                        if !enter && ui.memory(|memory| memory.focused().is_none()) {
+                            input.request_focus();
+                        }
+                        ui.button("跳转").clicked() || enter
+                    })
+                    .inner;
+                if let Some(error) = self.jump_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                submitted
+            });
+        if response.should_close() {
+            self.close_jump(ctx);
+        } else if response.inner {
+            match parse_jump(&self.jump_input, length) {
+                Ok(target) => {
+                    self.dismissed_error = None;
+                    self.close_jump(ctx);
+                    self.navigate(target);
+                }
+                Err(error) => {
+                    self.jump_error = Some(error);
+                    ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(JUMP_FIELD_ID)));
+                }
+            }
+        }
+    }
+
+    /// 提示浮于正文之上。快速滚动不闪烁加载提示，较慢的定位可以看到索引进度。
+    fn notifications(&mut self, ctx: &egui::Context) {
+        const WAIT_DELAY: f64 = 0.25;
+        let session_error = self.session.as_ref().and_then(Session::error);
+        if session_error.is_none() {
+            self.dismissed_error = None;
+        }
+        let error =
+            session_error.filter(|&message| Some(message) != self.dismissed_error.as_deref());
+        let waiting =
+            if self.session.as_ref().is_some_and(Session::is_loading) && session_error.is_none() {
+                let now = ctx.input(|input| input.time);
+                let remaining = WAIT_DELAY - (now - *self.waiting_since.get_or_insert(now));
+                if remaining > 0.0 {
+                    ctx.request_repaint_after(Duration::from_secs_f64(remaining));
+                }
+                remaining <= 0.0
+            } else {
+                self.waiting_since = None;
+                false
+            };
+        let has_notice = self.notice.is_some() || error.is_some() || self.font_notice.is_some();
+        if !has_notice && !waiting {
+            return;
+        }
+        let dismiss = egui::Area::new(egui::Id::new("临时提示"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -12.0))
+            .movable(false)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .show(ui, |ui| {
+                        ui.set_max_width((ctx.content_rect().width() - 40.0).clamp(120.0, 480.0));
+                        for message in [self.notice.as_deref(), error].into_iter().flatten() {
+                            ui.colored_label(ui.visuals().error_fg_color, message);
+                        }
+                        if let Some(warning) = &self.font_notice {
+                            ui.colored_label(ui.visuals().warn_fg_color, warning);
+                        }
+                        if waiting && let Some(session) = &self.session {
+                            let progress = session.progress();
+                            if let Some(length) = session.length().filter(|_| !progress.complete) {
+                                let percent =
+                                    100.0 * progress.scanned as f64 / length.max(1) as f64;
+                                ui.label(format!("正在定位…  行索引 {percent:.1}%"));
+                            } else {
+                                ui.label("正在定位…");
+                            }
+                        }
+                        has_notice && ui.small_button("关闭提示").clicked()
+                    })
+                    .inner
+            })
+            .inner;
+        if dismiss {
+            self.dismissed_error = session_error.map(str::to_owned);
+            self.font_notice = None;
+            self.notice = None;
+        }
+    }
+
+    /// 绘制局部视口与命中高亮，输入事件交由对应的正文或滚动轨道处理。
+    fn document(&mut self, ui: &mut egui::Ui) {
+        let Some(session) = self
+            .session
+            .as_ref()
+            .filter(|session| session.view().is_some() || session.error().is_none())
+        else {
+            self.dragging_vertical = false;
+            welcome::show(ui).context_menu(|ui| self.document_menu(ui));
+            return;
+        };
+        let length = session.length();
+        let font = FontId::monospace(FONT_SIZE);
+        let (cell, font_height) =
+            ui.fonts_mut(|fonts| (fonts.glyph_width(&font, '0'), fonts.row_height(&font)));
+        let row_height = font_height.ceil() + ROW_PADDING;
+        let (bounds, pane) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+        let anchor = session.view().map_or(0, |view| view.anchor);
+        let at_last_row = session
+            .view()
+            .is_some_and(|view| view.rows.len() == 1 && !view.rows[0].continues_right);
+        if !session.is_loading() {
+            if at_last_row {
+                self.wheel_remainder.y = 0.0;
+            }
+            self.displayed_inset = self.wheel_remainder.y.min(row_height);
+        }
+        let rect = Rect::from_min_max(
+            bounds.min,
+            Pos2::new(
+                bounds.right(),
+                (bounds.bottom() - RAIL_WIDTH).max(bounds.top()),
+            ),
+        );
+        let digits = session.line_number_digits().unwrap_or(1);
+        let gutter_left = rect.left() + GUTTER_LEFT_PADDING;
+        // 大文件用字节数给行号位数定上界。高位预留得紧一些，首屏和末页共用同一栏宽。
+        let full_digits = digits.min(FULL_WIDTH_GUTTER_DIGITS);
+        let gutter_cells =
+            full_digits as f32 + (digits - full_digits) as f32 * EXTRA_GUTTER_DIGIT_WIDTH;
+        let gutter_right = gutter_left + gutter_cells * cell;
+        let text_x = gutter_right + cell;
+        let rail = Rect::from_min_max(Pos2::new(rect.right() - RAIL_WIDTH, rect.top()), rect.max);
+        let text_right = rail.left();
+        let gutter_edge = (gutter_right + cell / 2.0).min(text_right).max(rect.left());
+        let gutter_rect = Rect::from_min_max(rect.min, Pos2::new(gutter_edge, rect.bottom()));
+        let visuals = ui.visuals();
+        let gutter_fill = visuals
+            .panel_fill
+            .lerp_to_gamma(visuals.text_color(), GUTTER_BACKGROUND_TINT);
+        ui.painter().rect_filled(gutter_rect, 0, gutter_fill);
+        // 固定轨道占用的高度，额外一行供亚行滚动使用。
+        let rows = (rect.height() / row_height).ceil().max(1.0) as usize + 1;
+        let columns = ((text_right - text_x) / cell).floor().max(1.0) as usize;
+        if self.dimensions != (rows, columns) {
+            self.dimensions = (rows, columns);
+            self.navigate(Navigation::Refresh);
+        }
+
+        let Some(session) = &self.session else {
+            return;
+        };
+        let (vertical_target, vertical_held) = length.map_or((None, false), |length| {
+            let position = match session
+                .line_count()
+                .zip(session.view().and_then(|v| v.first_line_number))
+            {
+                Some((total, number)) => scrollbar::VerticalPosition::Line {
+                    number,
+                    total,
+                    fraction: self.displayed_inset / row_height,
+                },
+                None => scrollbar::VerticalPosition::Byte {
+                    offset: anchor,
+                    length,
+                },
+            };
+            scrollbar::vertical_bar(ui, rail, position)
+        });
+        if let Some(target) = vertical_target {
+            self.navigate(target);
+        }
+        if self.dragging_vertical {
+            // 反向或松手的最终坐标须先入队，否则本帧仍可能显示刚越过的新目标。
+            self.poll_viewport(vertical_held);
+        }
+        self.dragging_vertical = vertical_held;
+        let Some(session) = &self.session else {
+            return;
+        };
+        let mut clicked_offset = None;
+        let marked_byte = self.marked_byte();
+        let mut move_find_bar = false;
+        let visible_rows = ((rect.height() + self.displayed_inset) / row_height).ceil() as usize;
+        if let Some(view) = session.view() {
+            let painter = ui.painter_at(rect);
+            let text_painter = painter.with_clip_rect(Rect::from_min_max(
+                Pos2::new(text_x, rect.top()),
+                Pos2::new(text_right.max(text_x), rect.bottom()),
+            ));
+            let weak = ui.visuals().weak_text_color();
+            let find_rect = self
+                .find_match()
+                .and_then(|_| ui.memory(|memory| memory.area_rect(egui::Id::new(find::AREA_ID))));
+            let (first_number, prefix, number_hint) =
+                match (view.first_line_number, view.estimated_first_line_number) {
+                    (Some(exact), _) => (exact, "", None),
+                    (None, Some(estimate)) => (estimate, "≈", Some("估算行号，索引到达后自动校正")),
+                    (None, None) => (1, "+", Some("当前视口内的行序，绝对行号正在计算")),
+                };
+            let row_count = view.rows.len().min(visible_rows);
+            let last_number = first_number.saturating_add(row_count.saturating_sub(1) as u64);
+            let label_digits = last_number.max(1).ilog10() + 1 + u32::from(!prefix.is_empty());
+            // 仅在整页最长标签放不下时统一缩小行号，给估算标记和高位数字留足空间。
+            let number_font =
+                FontId::monospace(font.size * (gutter_cells / label_digits as f32).min(1.0));
+            for (index, row) in view.rows.iter().take(visible_rows).enumerate() {
+                let y = rect.top() + index as f32 * row_height - self.displayed_inset;
+                let number = first_number.saturating_add(index as u64);
+                let number_rect = painter.text(
+                    Pos2::new(gutter_right, y + font_height / 2.0),
+                    Align2::RIGHT_CENTER,
+                    number,
+                    number_font.clone(),
+                    weak,
+                );
+                if !prefix.is_empty() {
+                    painter.text(
+                        number_rect.left_center(),
+                        Align2::RIGHT_CENTER,
+                        prefix,
+                        number_font.clone(),
+                        weak,
+                    );
+                }
+                if row.continues_left {
+                    painter.text(
+                        Pos2::new(text_x - cell, y),
+                        Align2::LEFT_TOP,
+                        "‹",
+                        font.clone(),
+                        weak,
+                    );
+                }
+                let color = ui.visuals().text_color();
+                let origin = Pos2::new(text_x - row.leading_clip as f32 * cell, y);
+                if let Some(hit) = self.find_match()
+                    && let Some((covered, highlight)) =
+                        match_bounds(row, hit, origin, cell, font_height, view.horizontal_offset)
+                {
+                    let clip = text_painter.clip_rect();
+                    let obscured =
+                        find_rect.is_some_and(|popup| popup.intersects(highlight.intersect(clip)));
+                    // 长命中的起点优先，避免两端各遮住一行时浮层来回移动。
+                    if covered.start == hit.start && obscured && !session.is_loading() {
+                        move_find_bar = true;
+                    }
+                    text_painter.rect_filled(highlight, 0.0, ui.visuals().selection.bg_fill);
+                }
+                if let Some(offset) = marked_byte
+                    && let Some(index) = target_character(
+                        row,
+                        view.rows.get(index + 1).map(|next| next.start),
+                        offset,
+                    )
+                {
+                    let column: usize = row
+                        .text
+                        .chars()
+                        .take(index)
+                        .map(vast::display_columns)
+                        .sum();
+                    let x = origin.x + column as f32 * cell;
+                    text_painter.line_segment(
+                        [Pos2::new(x, y), Pos2::new(x, y + font_height)],
+                        (2.0, ui.visuals().selection.stroke.color),
+                    );
+                }
+                let painted_columns =
+                    grid::paint(&text_painter, origin, &row.text, &font, cell, color);
+                let preview_x = origin.x + painted_columns as f32 * cell;
+                if let Some(glyph) = row.right_preview
+                    && preview_x < text_right
+                {
+                    text_painter.text(
+                        Pos2::new(preview_x, y),
+                        Align2::LEFT_TOP,
+                        glyph,
+                        font.clone(),
+                        color,
+                    );
+                }
+                let line_rect = Rect::from_min_max(
+                    Pos2::new(rect.left(), y),
+                    Pos2::new(gutter_edge, y + row_height),
+                );
+                let mut gutter = ui.interact(
+                    line_rect.intersect(rect),
+                    ui.id().with(("行号", index)),
+                    Sense::click(),
+                );
+                if !row.invalid.is_empty() {
+                    painter.line_segment(
+                        [
+                            Pos2::new(gutter_left, y + font_height),
+                            Pos2::new(gutter_right, y + font_height),
+                        ],
+                        (1.5, ui.visuals().warn_fg_color),
+                    );
+                    let mut ranges = row
+                        .invalid
+                        .iter()
+                        .take(8)
+                        .map(|range| format!("[{}, {})", range.start, range.end))
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    if row.invalid.len() > 8 {
+                        ranges.push('…');
+                    }
+                    gutter = gutter.on_hover_text(format!(
+                        "此段含 {} 处无效 UTF-8，字节区间 {ranges}",
+                        row.invalid.len()
+                    ));
+                } else {
+                    gutter = gutter.on_hover_ui(|ui| {
+                        if let Some(hint) = number_hint {
+                            ui.label(hint);
+                        }
+                        ui.label(format!("从字节 {} 浏览", row.start));
+                    });
+                }
+                if gutter.clicked() {
+                    clicked_offset = Some(row.start);
+                }
+            }
+        }
+        let horizontal_offset = session.view().map_or(0, |view| view.horizontal_offset);
+        // 按住纵条时冻结横轴的比例尺。松手后才将刚看到的更宽内容纳入行程。
+        if !vertical_held && let Some(view) = session.view() {
+            let visible_width = view
+                .rows
+                .iter()
+                .take(visible_rows)
+                .map(|row| row.width_columns)
+                .max()
+                .unwrap_or(0);
+            self.widest_visible_line = self.widest_visible_line.max(visible_width);
+        }
+        let horizontal_max = self.widest_visible_line.saturating_sub(columns as u64);
+        let horizontal_track = Rect::from_min_max(
+            Pos2::new(text_x.min(rail.left()), rect.bottom()),
+            Pos2::new(rail.left(), bounds.bottom()),
+        );
+        let clicked_column = scrollbar::horizontal_bar(
+            ui,
+            horizontal_track,
+            horizontal_offset,
+            horizontal_max,
+            columns,
+        );
+        // 窗口变宽时，可见内容需要的最大偏移可能缩小。
+        let clamp_column = !session.is_loading() && horizontal_offset > horizontal_max;
+
+        if move_find_bar && let Some(find) = &mut self.find {
+            find.avoid_covering(ui.ctx());
+        }
+        if !ui.is_enabled() {
+            return;
+        }
+        if vertical_target.is_none()
+            && let Some(offset) = clicked_offset
+        {
+            self.navigate(Navigation::Byte(offset));
+        }
+        if let Some(column) = clicked_column {
+            self.wheel_remainder.x = 0.0;
+            self.navigate(Navigation::HorizontalTo(column));
+        } else if clamp_column
+            && !vertical_held
+            && vertical_target.is_none()
+            && clicked_offset.is_none()
+        {
+            self.wheel_remainder.x = 0.0;
+            self.navigate(Navigation::HorizontalTo(horizontal_max));
+        }
+        if pane.clicked()
+            || vertical_target.is_some()
+            || clicked_offset.is_some()
+            || clicked_column.is_some()
+        {
+            pane.request_focus();
+        }
+        if pane.contains_pointer() {
+            let delta = ui.input(|i| i.raw_scroll_delta);
+            let mut vertical = scroll_steps(&mut self.wheel_remainder.y, delta.y, row_height);
+            // 视口顶部保存当前行已划出的正像素数，向上划过行首时要先取回前一行。
+            if self.wheel_remainder.y < 0.0 {
+                self.wheel_remainder.y += row_height;
+                vertical = vertical.saturating_sub(1);
+            }
+            if (anchor == 0 && vertical < 0) || (at_last_row && delta.y < 0.0) {
+                self.wheel_remainder.y = 0.0;
+                vertical = 0;
+            }
+            let horizontal = if horizontal_max > 0 {
+                scroll_steps(&mut self.wheel_remainder.x, delta.x, cell)
+            } else {
+                self.wheel_remainder.x = 0.0;
+                0
+            };
+            if vertical != 0 {
+                self.navigate(Navigation::Rows(vertical));
+            }
+            if horizontal != 0 {
+                self.scroll_columns(horizontal, horizontal_max);
+            }
+            if delta.y != 0.0 {
+                ui.ctx().request_repaint();
+            }
+        }
+        if (!ui.ctx().wants_keyboard_input() || pane.has_focus())
+            && let Some(target) = keyboard_navigation(ui.ctx(), visible_rows, length)
+        {
+            match target {
+                Navigation::Horizontal(delta) => self.scroll_columns(delta, horizontal_max),
+                _ => self.navigate(target),
+            }
+        }
+        pane.context_menu(|ui| self.document_menu(ui));
+    }
+
+    /// 根据纵条按压状态接收结果；最新目标交付后结束横向请求的累加。
+    fn poll_viewport(&mut self, preview: bool) {
+        if let Some(session) = &mut self.session {
+            if preview {
+                session.poll_drag_preview();
+            } else {
+                session.poll();
+            }
+            if !session.is_loading() {
+                self.requested_column = None;
+            }
+        }
+    }
+
+    /// 每帧合并文件输入和后台结果，确保同一帧只绘制当前文件。
+    fn show(&mut self, ctx: &egui::Context) {
+        if let Some(path) = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .find_map(|file| file.path.clone())
+        }) {
+            self.open(ctx, path);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
+            self.choose_file(ctx);
+        }
+        if !self.dragging_vertical || ctx.input(|i| i.pointer.primary_pressed()) {
+            self.dragging_vertical = false;
+            self.poll_viewport(false);
+        }
+        let length = self.session.as_ref().and_then(Session::length);
+        if length.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::G)) {
+            self.open_jump(ctx);
+        }
+        if length.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            self.open_find(ctx);
+        }
+        if self.jump_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.close_jump(ctx);
+        }
+        if self.find.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.close_find(ctx);
+        }
+        self.find_bar(ctx);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(0))
+            .show(ctx, |ui| {
+                if self.jump_open {
+                    ui.disable();
+                }
+                self.document(ui);
+            });
+        self.notifications(ctx);
+        if self.jump_open
+            && let Some(length) = length
+        {
+            self.jump_dialog(ctx, length);
+        }
+    }
+}
+
+/// 非空匹配染色；零宽匹配在插入点绘制窄条，使空行与文件末尾也有可见反馈。
+fn match_bounds(
+    row: &Row,
+    hit: &std::ops::Range<u64>,
+    origin: Pos2,
+    cell: f32,
+    height: f32,
+    horizontal: u64,
+) -> Option<(std::ops::Range<u64>, Rect)> {
+    let (covered, columns) = if hit.is_empty() {
+        // 短行已被横向滚动完全移出时，空文本片段没有可见的插入点。
+        if horizontal > row.width_columns {
+            return None;
+        }
+        let at = hit.start;
+        let end = row.document_offset(WindowOffset(row.text.len()))?.0;
+        let column = if (row.start..=end).contains(&at) {
+            let index = target_character(row, None, at)?;
+            row.text
+                .chars()
+                .take(index)
+                .map(vast::display_columns)
+                .sum()
+        } else {
+            row.project_range(&(at..at.checked_add(1)?))?.1.start
+        };
+        (hit.clone(), column..column)
+    } else {
+        row.project_range(hit)?
+    };
+    let x = origin.x + columns.start as f32 * cell;
+    let width = if hit.is_empty() {
+        2.0
+    } else {
+        columns.len() as f32 * cell
+    };
+    Some((
+        covered,
+        Rect::from_min_size(Pos2::new(x, origin.y), Vec2::new(width, height)),
+    ))
+}
+
+/// 求精确跳转落在的显示字符。若给定字节位于多字节字符内部，则定位到该字符。
+fn target_character(row: &Row, next_start: Option<u64>, target: u64) -> Option<usize> {
+    let end = row.document_offset(WindowOffset(row.text.len()))?.0;
+    let right_edge = if row.continues_right {
+        end
+    } else {
+        next_start
+            .and_then(|start| start.checked_sub(1))
+            .unwrap_or(end)
+    };
+    if !(row.start..=right_edge).contains(&target) {
+        return None;
+    }
+    Some(
+        row.text
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain([row.text.len()])
+            .enumerate()
+            .filter_map(|(index, byte)| {
+                row.document_offset(WindowOffset(byte))
+                    .map(|position| (index, position.0))
+            })
+            .take_while(|&(_, offset)| offset <= target)
+            .last()?
+            .0,
+    )
+}
+
+/// 快捷键均产生文档导航命令，翻页量随窗口可见行数变化。
+fn keyboard_navigation(
+    ctx: &egui::Context,
+    rows: usize,
+    length: Option<u64>,
+) -> Option<Navigation> {
+    let page = rows.clamp(1, i32::MAX as usize) as i32;
+    ctx.input_mut(|i| {
+        for (key, target) in [
+            (Key::ArrowUp, Navigation::Rows(-1)),
+            (Key::ArrowDown, Navigation::Rows(1)),
+            (Key::PageUp, Navigation::Rows(-page)),
+            (Key::PageDown, Navigation::Rows(page)),
+            (Key::ArrowLeft, Navigation::Horizontal(-1)),
+            (Key::ArrowRight, Navigation::Horizontal(1)),
+            (Key::Home, Navigation::Byte(0)),
+            (Key::End, Navigation::Byte(length?)),
+        ] {
+            if i.consume_key(Modifiers::NONE, key) {
+                return Some(target);
+            }
+        }
+        None
+    })
+}
+
+impl eframe::App for Reader {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.show(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::Write,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    fn frame(ctx: &egui::Context, reader: &mut Reader, mut input: egui::RawInput) {
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 600.0)));
+        let output = ctx.run(input, |ctx| reader.show(ctx));
+        std::hint::black_box(ctx.tessellate(output.shapes, output.pixels_per_point));
+    }
+
+    fn ready(ctx: &egui::Context, reader: &mut Reader) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            frame(ctx, reader, egui::RawInput::default());
+            let session = reader.session.as_ref().unwrap();
+            assert!(session.error().is_none(), "{:?}", session.error());
+            if !session.is_loading() && session.view().is_some() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "等待读取视口超时");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn key_event(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// 从正常绘图输出取得已绘制文字及中心点，验证浮层是否占据了正文空间。
+    fn painted_text(ctx: &egui::Context, reader: &mut Reader) -> Vec<(String, Pos2)> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 600.0))),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| reader.show(ctx));
+        output
+            .shapes
+            .into_iter()
+            .filter_map(|shape| {
+                if let egui::Shape::Text(text) = shape.shape {
+                    Some((
+                        text.galley.job.text.clone(),
+                        text.pos + text.galley.size() / 2.0,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn click(ctx: &egui::Context, reader: &mut Reader, pos: Pos2, button: egui::PointerButton) {
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                reader,
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    fn find_input(ctx: &egui::Context, reader: &mut Reader, events: Vec<egui::Event>) {
+        let mut input = egui::RawInput::default();
+        for event in events {
+            input.events.push(event.clone());
+            if let egui::Event::Key {
+                key,
+                physical_key,
+                modifiers,
+                ..
+            } = event
+            {
+                input.events.push(egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                });
+            }
+        }
+        frame(ctx, reader, input);
+    }
+
+    fn await_find(ctx: &egui::Context, reader: &mut Reader, expected: vast::SearchStatus) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            frame(ctx, reader, egui::RawInput::default());
+            let session = reader.session.as_ref().unwrap();
+            let status = session.search_status();
+            let drawn = match &expected {
+                vast::SearchStatus::Found(range) => reader.find_match() == Some(range),
+                _ => true,
+            };
+            if drawn && !session.is_loading() && status == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待 {expected:?} 超时，状态为 {status:?}，命中 {:?}",
+                reader.find_match()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn find_next_starts_at_current_position_and_wraps_only_when_requested() {
+        use vast::SearchStatus;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let contents = format!("河流\n中间\n河流\n{}", "其他\n".repeat(100));
+        std::fs::write(file.path(), &contents).unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::F, Modifiers::COMMAND)],
+        );
+        assert!(reader.find.is_none());
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        let offset = contents.find("中间").unwrap() as u64;
+        let second = contents.rfind("河流").unwrap() as u64;
+        reader.navigate(Navigation::Byte(offset));
+        ready(&ctx, &mut reader);
+        assert_eq!(
+            reader.session.as_ref().unwrap().view().unwrap().anchor,
+            offset
+        );
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::F, Modifiers::COMMAND)],
+        );
+        frame(
+            &ctx,
+            &mut reader,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::Text("河流".into()),
+                    key_event(Key::Enter, Modifiers::NONE),
+                ],
+                ..Default::default()
+            },
+        );
+        await_find(&ctx, &mut reader, SearchStatus::Found(second..second + 6));
+        assert_eq!(
+            reader.session.as_ref().unwrap().view().unwrap().anchor,
+            0,
+            "命中靠近文件开头，应显示首行及其下文"
+        );
+        // 首次回车仍按住时的键盘自动重复事件不能跳过当前命中。
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::Enter, Modifiers::NONE)],
+        );
+        assert_eq!(reader.find_match(), Some(&(second..second + 6)));
+        assert_eq!(
+            reader.session.as_ref().unwrap().search_status(),
+            SearchStatus::Found(second..second + 6)
+        );
+        frame(&ctx, &mut reader, wheel_input(-220.0));
+        ready(&ctx, &mut reader);
+        let after_scroll = reader.session.as_ref().unwrap().view().unwrap().anchor;
+        assert!(after_scroll > second, "搜索框打开时仍可滚动");
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::Enter, Modifiers::NONE)],
+        );
+        await_find(&ctx, &mut reader, SearchStatus::NotFound);
+        let labels = painted_text(&ctx, &mut reader);
+        assert!(
+            labels
+                .iter()
+                .any(|(label, _)| label == "已到末尾，按 Enter 从头查找")
+        );
+        assert_eq!(
+            reader.session.as_ref().unwrap().view().unwrap().anchor,
+            after_scroll
+        );
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::Enter, Modifiers::NONE)],
+        );
+        await_find(&ctx, &mut reader, SearchStatus::Found(0..6));
+        assert_eq!(reader.session.as_ref().unwrap().view().unwrap().anchor, 0);
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(reader.find.is_none());
+        assert_eq!(
+            reader.session.as_ref().unwrap().search_status(),
+            SearchStatus::Idle
+        );
+    }
+
+    #[test]
+    fn find_centers_visible_and_distant_hits_without_moving_between_hits_on_one_line() {
+        let mut contents = String::new();
+        for line in 1..=150 {
+            if line == 21 {
+                contents.push_str("first HIT and another HIT\n");
+            } else if line == 92 {
+                contents.push_str(&"x".repeat(420));
+                contents.push_str("HIT at the end\n");
+            } else {
+                contents.push_str("row\n");
+            }
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &contents).unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::F, Modifiers::COMMAND)],
+        );
+        find_input(&ctx, &mut reader, vec![egui::Event::Text("HIT".into())]);
+        let mut first_anchor = None;
+        for (index, (offset, needle)) in contents.match_indices("HIT").enumerate() {
+            if index > 0 {
+                find_input(
+                    &ctx,
+                    &mut reader,
+                    vec![key_event(Key::Enter, Modifiers::NONE)],
+                );
+            }
+            await_find(
+                &ctx,
+                &mut reader,
+                vast::SearchStatus::Found(offset as u64..(offset + needle.len()) as u64),
+            );
+            let output = scroll_frame(&ctx, &mut reader, egui::vec2(900.0, 600.0), Vec::new());
+            let (highlight, clip) = output
+                .shapes
+                .iter()
+                .find_map(|item| {
+                    if let egui::Shape::Rect(rect) = &item.shape
+                        && rect.fill == ctx.style().visuals.selection.bg_fill
+                        && item.clip_rect.height() > 500.0
+                    {
+                        return Some((rect.rect, item.clip_rect));
+                    }
+                    None
+                })
+                .expect("正文中应已绘制命中");
+            assert!(
+                (highlight.center().y - clip.center().y).abs() < FONT_SIZE + ROW_PADDING,
+                "命中应位于正文中央的一行以内 {highlight:?} {clip:?}"
+            );
+            assert!(
+                clip.contains(highlight.center()),
+                "长行的命中应已横向滚入视口"
+            );
+            let view = reader.session.as_ref().unwrap().view().unwrap();
+            if index == 0 {
+                first_anchor = Some(view.anchor);
+            } else if index == 1 {
+                assert_eq!(
+                    Some(view.anchor),
+                    first_anchor,
+                    "同一行的连续命中应保持位置"
+                );
+            }
+        }
+        let centered_anchor = reader.session.as_ref().unwrap().view().unwrap().anchor;
+        frame(&ctx, &mut reader, wheel_input(-150.0));
+        ready(&ctx, &mut reader);
+        let manual_anchor = reader.session.as_ref().unwrap().view().unwrap().anchor;
+        assert_ne!(manual_anchor, centered_anchor);
+        for _ in 0..4 {
+            frame(&ctx, &mut reader, egui::RawInput::default());
+        }
+        assert_eq!(
+            reader.session.as_ref().unwrap().view().unwrap().anchor,
+            manual_anchor,
+            "手动滚动后应保留所选位置"
+        );
+    }
+
+    #[test]
+    fn editing_a_query_discards_a_ready_result_before_it_can_navigate() {
+        use vast::SearchStatus;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let contents = format!("{}目标", "只有一行\n".repeat(150));
+        std::fs::write(file.path(), &contents).unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::F, Modifiers::COMMAND)],
+        );
+        find_input(&ctx, &mut reader, vec![egui::Event::Text("目标".into())]);
+        assert_eq!(
+            reader.session.as_ref().unwrap().search_status(),
+            SearchStatus::Idle
+        );
+        // 刻意让后台完成而不推进 UI 帧，精确重现用户改词时旧命中已就绪的时序。
+        let session = reader.session.as_mut().unwrap();
+        session
+            .start_search("目标", 0, vast::SearchOptions::default())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(session.search_status(), SearchStatus::Found(_)) {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        find_input(&ctx, &mut reader, vec![egui::Event::Text("甲".into())]);
+        await_find(&ctx, &mut reader, SearchStatus::Idle);
+        assert!(reader.find_match().is_none());
+        assert_eq!(reader.session.as_ref().unwrap().view().unwrap().anchor, 0);
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::Enter, Modifiers::NONE)],
+        );
+        await_find(&ctx, &mut reader, SearchStatus::NotFound);
+        assert!(
+            painted_text(&ctx, &mut reader)
+                .iter()
+                .any(|(label, _)| label == "未找到匹配")
+        );
+        await_counter(&ctx, &mut reader, "0 / 0");
+        let replacement = tempfile::NamedTempFile::new().unwrap();
+        reader.open(&ctx, replacement.path().to_owned());
+        ready(&ctx, &mut reader);
+        assert!(reader.find.is_none());
+        assert_eq!(
+            reader.session.as_ref().unwrap().search_status(),
+            SearchStatus::Idle
+        );
+    }
+
+    /// 同一批中后台可先交付命中再交付计数，等到真正显示的数字就绪。
+    fn await_counter(ctx: &egui::Context, reader: &mut Reader, counter: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !painted_text(ctx, reader)
+            .iter()
+            .any(|(label, _)| label == counter)
+        {
+            assert!(Instant::now() < deadline, "查找框未显示 {counter}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn inline_find_modes_rerun_the_query_and_update_its_ordinal() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "foo.\nFOO.\nfoox\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::F, Modifiers::COMMAND)],
+        );
+        find_input(&ctx, &mut reader, vec![egui::Event::Text("foo.".into())]);
+        // 输入停顿后自动提交，首个命中无需用户先按回车。
+        await_counter(&ctx, &mut reader, "1 / 1");
+        for (label, counter) in [("Aa", "1 / 2"), (".*", "1 / 3")] {
+            let center = painted_text(&ctx, &mut reader)
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .unwrap()
+                .1;
+            click(&ctx, &mut reader, center, egui::PointerButton::Primary);
+            await_counter(&ctx, &mut reader, counter);
+            assert!(ctx.memory(|m| m.has_focus(egui::Id::new("查找文字"))));
+        }
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::Enter, Modifiers::NONE)],
+        );
+        await_find(&ctx, &mut reader, vast::SearchStatus::Found(5..9));
+        await_counter(&ctx, &mut reader, "2 / 3");
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::Enter, Modifiers::NONE)],
+        );
+        await_find(&ctx, &mut reader, vast::SearchStatus::Found(10..14));
+        await_counter(&ctx, &mut reader, "3 / 3");
+        click(
+            &ctx,
+            &mut reader,
+            egui::pos2(80.0, 180.0),
+            egui::PointerButton::Primary,
+        );
+        assert!(reader.find.is_none());
+    }
+
+    #[test]
+    fn outside_press_dismisses_a_ready_hit_and_the_same_click_targets_the_gutter() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let line = "日常记录\n";
+        std::fs::write(file.path(), format!("{}位于屏幕外的命中", line.repeat(150))).unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::F, Modifiers::COMMAND)],
+        );
+        let gutter = painted_text(&ctx, &mut reader)
+            .into_iter()
+            .find(|(label, _)| label == "2")
+            .unwrap()
+            .1;
+        let session = reader.session.as_mut().unwrap();
+        session
+            .start_search("命中", 0, vast::SearchOptions::default())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // 暂停界面轮询，让查找结果与栏外点击在同一帧到达。
+        while !matches!(session.search_status(), vast::SearchStatus::Found(_)) {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        click(&ctx, &mut reader, gutter, egui::PointerButton::Primary);
+        ready(&ctx, &mut reader);
+        assert!(reader.find.is_none());
+        let session = reader.session.as_ref().unwrap();
+        assert_eq!(session.search_status(), vast::SearchStatus::Idle);
+        assert_eq!(session.view().unwrap().anchor, line.len() as u64);
+        assert_eq!(reader.marked_byte(), Some(line.len() as u64));
+    }
+
+    #[test]
+    fn first_search_frame_uses_the_anchored_bounds_for_inside_presses() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        let corner = Pos2::new(878.0, 24.0);
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![
+                key_event(Key::F, Modifiers::COMMAND),
+                egui::Event::PointerMoved(corner),
+                egui::Event::PointerButton {
+                    pos: corner,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            reader.find.is_some(),
+            "首次尺寸测量也应保留右侧内边距的点击"
+        );
+    }
+
+    #[test]
+    fn search_hitbox_keeps_inside_presses_and_allows_outside_controls_to_receive_clicks() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "定位记录\n".repeat(200)).unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        let open = |reader: &mut Reader| {
+            find_input(&ctx, reader, vec![key_event(Key::F, Modifiers::COMMAND)]);
+            frame(&ctx, reader, egui::RawInput::default());
+        };
+        let outside = Pos2::new(180.0, 140.0);
+        let touch = egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase: egui::TouchPhase::Start,
+            pos: outside,
+            force: None,
+        };
+        // 首次显示时尚无上一帧尺寸，也要按本次实际布局识别栏外点按。
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::F, Modifiers::COMMAND), touch],
+        );
+        assert!(reader.find.is_none());
+        open(&mut reader);
+        let bounds = ctx
+            .memory(|m| m.area_rect(egui::Id::new(find::AREA_ID)))
+            .unwrap();
+        click(
+            &ctx,
+            &mut reader,
+            bounds.min + egui::vec2(2.0, 2.0),
+            egui::PointerButton::Primary,
+        );
+        assert!(reader.find.is_some(), "点击查找框内边距应保留查找");
+        let counter = painted_text(&ctx, &mut reader)
+            .into_iter()
+            .find(|(label, _)| label == "— / —")
+            .unwrap()
+            .1;
+        click(&ctx, &mut reader, counter, egui::PointerButton::Primary);
+        find_input(&ctx, &mut reader, vec![egui::Event::PointerMoved(outside)]);
+        frame(&ctx, &mut reader, wheel_input(-25.0));
+        assert!(reader.find.is_some(), "计数、鼠标移动和滚轮都应保留查找");
+        click(
+            &ctx,
+            &mut reader,
+            Pos2::new(896.0, 420.0),
+            egui::PointerButton::Primary,
+        );
+        ready(&ctx, &mut reader);
+        assert!(reader.find.is_none());
+        assert!(
+            reader
+                .session
+                .as_ref()
+                .unwrap()
+                .view()
+                .unwrap()
+                .first_line_number
+                .unwrap()
+                > 100,
+            "关闭查找的同一次点击应能拖动或定位滚动条"
+        );
+        open(&mut reader);
+        click(&ctx, &mut reader, outside, egui::PointerButton::Secondary);
+        assert!(reader.find.is_none());
+        assert!(
+            painted_text(&ctx, &mut reader)
+                .iter()
+                .any(|(label, _)| label == "打开文件…"),
+            "同一次右击应打开原有正文菜单"
+        );
+    }
+
+    #[test]
+    fn invalid_pattern_clears_previous_counts_and_disabling_regex_recovers() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "a( a(").unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::F, Modifiers::COMMAND)],
+        );
+        find_input(&ctx, &mut reader, vec![egui::Event::Text("a(".into())]);
+        await_counter(&ctx, &mut reader, "1 / 2");
+        let regex = painted_text(&ctx, &mut reader)
+            .into_iter()
+            .find(|(text, _)| text == ".*")
+            .unwrap()
+            .1;
+        click(&ctx, &mut reader, regex, egui::PointerButton::Primary);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !painted_text(&ctx, &mut reader)
+            .iter()
+            .any(|(label, _)| label.contains("正则表达式"))
+        {
+            assert!(Instant::now() < deadline, "无效模式应显示编译错误");
+        }
+        await_counter(&ctx, &mut reader, "— / —");
+        assert!(reader.find_match().is_none());
+        click(&ctx, &mut reader, regex, egui::PointerButton::Primary);
+        await_counter(&ctx, &mut reader, "1 / 2");
+    }
+
+    #[test]
+    fn empty_regular_expression_hit_has_a_visible_caret_and_wraps_at_eof() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::F, Modifiers::COMMAND)],
+        );
+        let regex = painted_text(&ctx, &mut reader)
+            .into_iter()
+            .find(|(text, _)| text == ".*")
+            .unwrap()
+            .1;
+        click(&ctx, &mut reader, regex, egui::PointerButton::Primary);
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![
+                egui::Event::Text("^$".into()),
+                key_event(Key::Enter, Modifiers::NONE),
+            ],
+        );
+        await_find(&ctx, &mut reader, vast::SearchStatus::Found(0..0));
+        await_counter(&ctx, &mut reader, "1 / 1");
+        let output = scroll_frame(&ctx, &mut reader, egui::vec2(900.0, 600.0), vec![]);
+        assert!(output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Rect(rect)
+            if rect.fill == ctx.style().visuals.selection.bg_fill && rect.rect.width() == 2.0 && rect.rect.top() == 0.0)));
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::Enter, Modifiers::NONE)],
+        );
+        await_find(&ctx, &mut reader, vast::SearchStatus::NotFound);
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::Enter, Modifiers::NONE)],
+        );
+        await_find(&ctx, &mut reader, vast::SearchStatus::Found(0..0));
+    }
+
+    #[test]
+    fn compact_window_keeps_the_search_controls_on_screen() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        let compact = egui::vec2(540.0, 280.0);
+        scroll_frame(
+            &ctx,
+            &mut reader,
+            compact,
+            vec![key_event(Key::F, Modifiers::COMMAND)],
+        );
+        let output = scroll_frame(&ctx, &mut reader, compact, Vec::new());
+        let screen = Rect::from_min_size(Pos2::ZERO, compact);
+        for label in ["查找文字", "Aa", ".*", "— / —"] {
+            let bounds = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => {
+                        Some(text.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("缺少 {label}"));
+            assert!(screen.contains_rect(bounds), "{label} 越界 {bounds:?}");
+        }
+        for removed in ["下一个（Enter）", "从头查找（Enter）", "关闭查找（Esc）"]
+        {
+            assert!(
+                ctx.read_response(egui::Id::new((find::AREA_ID, removed)))
+                    .is_none(),
+                "不应保留 {removed} 的交互区域"
+            );
+        }
+        for label in ["区分大小写", "使用正则表达式"] {
+            let icon = ctx
+                .read_response(egui::Id::new((find::AREA_ID, label)))
+                .unwrap();
+            assert!(screen.contains_rect(icon.rect), "{label} 图标越界");
+        }
+    }
+
+    #[test]
+    fn search_bar_moves_away_from_a_covered_first_line_hit_and_stays_put() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), format!("{}X", " ".repeat(76))).unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::F, Modifiers::COMMAND)],
+        );
+        frame(&ctx, &mut reader, egui::RawInput::default());
+        let popup = || {
+            ctx.memory(|memory| memory.area_rect(egui::Id::new(find::AREA_ID)))
+                .unwrap()
+        };
+        let before = popup();
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![
+                egui::Event::Text("X".into()),
+                key_event(Key::Enter, Modifiers::NONE),
+            ],
+        );
+        await_find(&ctx, &mut reader, vast::SearchStatus::Found(76..77));
+        let bounds = ctx.content_rect();
+        for _ in 0..5 {
+            let output = scroll_frame(&ctx, &mut reader, bounds.size(), Vec::new());
+            let highlight = output
+                .shapes
+                .iter()
+                .find_map(|item| {
+                    if let egui::Shape::Rect(rect) = &item.shape
+                        && rect.fill == ctx.style().visuals.selection.bg_fill
+                        && rect.rect.top() == bounds.top()
+                    {
+                        return Some(rect.rect);
+                    }
+                    None
+                })
+                .expect("首行命中应已绘制");
+            assert!(before.intersects(highlight), "原浮层应遮住该词");
+            let after = popup();
+            assert!(
+                after.center().y > bounds.center().y && !after.intersects(highlight),
+                "查找框应稳定在下方且不再遮挡首行 {after:?} {highlight:?}"
+            );
+            assert_eq!(reader.session.as_ref().unwrap().view().unwrap().anchor, 0);
+        }
+    }
+
+    #[test]
+    fn normal_view_has_no_bars_and_escape_restores_it_after_invalid_input() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"first line\nsecond line").unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        let plain = painted_text(&ctx, &mut reader);
+        assert!(
+            plain.iter().all(
+                |(label, _)| ["1", "2", "first line", "second line"].contains(&label.as_str())
+            ),
+            "{plain:?}"
+        );
+        let first = plain
+            .iter()
+            .find(|(label, _)| label == "first line")
+            .unwrap()
+            .1;
+        let first_height = ctx.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(
+                    "first line".into(),
+                    FontId::monospace(FONT_SIZE),
+                    egui::Color32::WHITE,
+                )
+                .size()
+                .y
+        });
+        assert_eq!(first.y - first_height / 2.0, ctx.content_rect().top());
+        frame(
+            &ctx,
+            &mut reader,
+            egui::RawInput {
+                events: vec![key_event(Key::G, Modifiers::COMMAND)],
+                ..Default::default()
+            },
+        );
+        assert!(reader.jump_open);
+        frame(
+            &ctx,
+            &mut reader,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::Text(":0".into()),
+                    key_event(Key::Enter, Modifiers::NONE),
+                ],
+                ..Default::default()
+            },
+        );
+        let prompt = painted_text(&ctx, &mut reader);
+        assert!(
+            prompt.iter().any(|(label, _)| label.contains("行号必须")),
+            "{prompt:?}"
+        );
+        frame(&ctx, &mut reader, wheel_input(-120.0));
+        frame(
+            &ctx,
+            &mut reader,
+            egui::RawInput {
+                events: vec![key_event(Key::ArrowDown, Modifiers::NONE)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(reader.session.as_ref().unwrap().view().unwrap().anchor, 0);
+        frame(
+            &ctx,
+            &mut reader,
+            egui::RawInput {
+                events: vec![key_event(Key::Escape, Modifiers::NONE)],
+                ..Default::default()
+            },
+        );
+        assert!(!reader.jump_open);
+        assert_eq!(painted_text(&ctx, &mut reader), plain);
+        click(
+            &ctx,
+            &mut reader,
+            Pos2::new(400.0, 160.0),
+            egui::PointerButton::Secondary,
+        );
+        let menu = painted_text(&ctx, &mut reader);
+        assert!(
+            menu.iter().any(|(label, _)| label == "打开文件…"),
+            "{menu:?}"
+        );
+        let target = menu.iter().find(|(label, _)| label == "跳转到…").unwrap().1;
+        click(&ctx, &mut reader, target, egui::PointerButton::Primary);
+        assert!(reader.jump_open);
+        assert!(ctx.memory(|memory| memory.has_focus(egui::Id::new(JUMP_FIELD_ID))));
+    }
+
+    #[test]
+    fn document_interaction_area_reaches_all_four_window_edges() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"one line").unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        click(
+            &ctx,
+            &mut reader,
+            ctx.content_rect().center(),
+            egui::PointerButton::Primary,
+        );
+        let pane = ctx
+            .interaction_snapshot(|snapshot| snapshot.clicked)
+            .unwrap();
+        let bounds = ctx.read_response(pane).unwrap().rect;
+        assert_eq!(bounds, ctx.content_rect());
+    }
+
+    #[test]
+    fn opening_error_is_dismissible_and_file_selection_remains_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Mac);
+        let mut reader = Reader::new(&ctx, Some(dir.path().join("不存在的文件")));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let close = loop {
+            let labels = painted_text(&ctx, &mut reader);
+            if let Some((_, center)) = labels.iter().find(|(label, _)| label == "关闭提示") {
+                assert!(
+                    labels
+                        .iter()
+                        .any(|(label, _)| label.contains("不存在的文件"))
+                );
+                break *center;
+            }
+            assert!(Instant::now() < deadline, "未显示打开错误");
+            thread::yield_now();
+        };
+        click(&ctx, &mut reader, close, egui::PointerButton::Primary);
+        let labels = painted_text(&ctx, &mut reader);
+        assert_eq!(
+            labels
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>(),
+            ["Cmd + O"],
+            "关闭打开失败提示后应回到欢迎页",
+        );
+        let existing = dir.path().join("重试.txt");
+        std::fs::write(&existing, "再次打开成功").unwrap();
+        frame(
+            &ctx,
+            &mut reader,
+            egui::RawInput {
+                dropped_files: vec![egui::DroppedFile {
+                    path: Some(existing),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        ready(&ctx, &mut reader);
+        assert_eq!(
+            reader.session.as_ref().unwrap().view().unwrap().rows[0].text,
+            "再次打开成功"
+        );
+    }
+
+    #[test]
+    fn welcome_only_shows_the_platform_open_shortcut_in_the_lower_left_and_keeps_the_menu() {
+        use egui::os::OperatingSystem;
+        for (os, shortcut) in [
+            (OperatingSystem::Mac, "Cmd + O"),
+            (OperatingSystem::Windows, "Win + O"),
+            (OperatingSystem::Nix, "Ctrl + O"),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_os(os);
+            let mut reader = Reader::default();
+            let cover = painted_text(&ctx, &mut reader);
+            let [(label, center)] = cover.as_slice() else {
+                panic!("欢迎页应只显示打开快捷键 {cover:?}");
+            };
+            assert_eq!(label, shortcut);
+            let bounds = ctx.content_rect();
+            assert!(bounds.contains(*center));
+            assert!(center.x < bounds.left() + bounds.width() * 0.15);
+            assert!(center.y > bounds.bottom() - bounds.height() * 0.15);
+            // 键帽只是提示，右击它也应由整张欢迎页接收。
+            click(&ctx, &mut reader, *center, egui::PointerButton::Secondary);
+            assert!(
+                painted_text(&ctx, &mut reader)
+                    .iter()
+                    .any(|(text, _)| text == "打开文件…")
+            );
+        }
+    }
+
+    #[test]
+    fn welcome_and_document_paint_the_same_theme_background() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let size = egui::vec2(900.0, 600.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
+        let custom = egui::Visuals {
+            panel_fill: egui::Color32::from_rgb(42, 61, 67),
+            ..egui::Visuals::dark()
+        };
+        for visuals in [egui::Visuals::light(), egui::Visuals::dark(), custom] {
+            let ctx = egui::Context::default();
+            let theme = if visuals.dark_mode {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            };
+            let panel_fill = visuals.panel_fill;
+            ctx.set_theme(theme);
+            ctx.set_visuals_of(theme, visuals);
+            let mut reader = Reader::new(&ctx, None);
+            let background = |reader: &mut Reader| {
+                // 后画的整页填充会遮住中央面板，两者都需纳入实际显示颜色的判定。
+                scroll_frame(&ctx, reader, size, vec![])
+                    .shapes
+                    .iter()
+                    .rev()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.rect.contains_rect(screen)
+                                && shape.clip_rect.contains_rect(screen)
+                                && rect.fill.a() != 0 =>
+                        {
+                            Some(rect.fill)
+                        }
+                        _ => None,
+                    })
+                    .expect("视口应有铺满窗口的背景")
+            };
+            let welcome_fill = background(&mut reader);
+            reader.open(&ctx, file.path().to_owned());
+            ready(&ctx, &mut reader);
+            let document_fill = background(&mut reader);
+            assert_eq!(document_fill, panel_fill);
+            assert_eq!(welcome_fill, document_fill);
+        }
+    }
+
+    fn wheel_input(delta: f32) -> egui::RawInput {
+        egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(Pos2::new(430.0, 280.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, delta),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn scroll_frame(
+        ctx: &egui::Context,
+        reader: &mut Reader,
+        size: Vec2,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| reader.show(ctx),
+        )
+    }
+
+    /// 通过实际图元核对两条轨道的位置，保证正文和轨道始终使用同一套边界。
+    fn painted_rails(output: &egui::FullOutput) -> (bool, Option<f32>) {
+        let mut horizontal = false;
+        let mut vertical_bottom = None;
+        for item in &output.shapes {
+            if let egui::Shape::LineSegment {
+                points: [start, end],
+                stroke,
+            } = item.shape
+                && stroke.width == 2.0
+            {
+                if start.y == end.y && start.x < end.x {
+                    horizontal = true;
+                }
+                if start.x == end.x && start.y < end.y {
+                    vertical_bottom = Some(item.clip_rect.bottom());
+                }
+            }
+        }
+        (horizontal, vertical_bottom)
+    }
+
+    fn check_scrollbar_layout(ctx: &egui::Context, reader: &mut Reader, size: Vec2) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let output = scroll_frame(
+                ctx,
+                reader,
+                size,
+                vec![egui::Event::PointerMoved((size * 0.5).to_pos2())],
+            );
+            let session = reader.session.as_ref().unwrap();
+            assert!(session.error().is_none(), "{:?}", session.error());
+            if !session.is_loading() && session.view().is_some() {
+                assert_eq!(painted_rails(&output), (true, Some(size.y - RAIL_WIDTH)));
+                return;
+            }
+            assert!(Instant::now() < deadline);
+            thread::park_timeout(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn both_rails_remain_visible_on_entry_exit_and_while_the_jump_dialog_is_open() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write!(file, "{}", "abcd".repeat(120)).unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        let size = egui::vec2(900.0, 600.0);
+        let output = scroll_frame(&ctx, &mut reader, size, vec![]);
+        let text_bounds = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().starts_with("abcd") => {
+                        Some((text.pos, shape.clip_rect))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let bounds = text_bounds(&output);
+        let dimensions = reader.dimensions;
+        assert_eq!(painted_rails(&output), (true, Some(size.y - RAIL_WIDTH)));
+        for event in [
+            egui::Event::PointerMoved(egui::pos2(0.0, 0.0)),
+            egui::Event::PointerMoved(egui::pos2(895.0, 300.0)),
+            egui::Event::PointerMoved(egui::pos2(300.0, 595.0)),
+            egui::Event::PointerMoved(egui::pos2(901.0, 300.0)),
+            egui::Event::PointerMoved(egui::pos2(420.0, 300.0)),
+            egui::Event::PointerGone,
+        ] {
+            let output = scroll_frame(&ctx, &mut reader, size, vec![event]);
+            assert_eq!(painted_rails(&output), (true, Some(size.y - RAIL_WIDTH)));
+            assert_eq!(text_bounds(&output), bounds);
+            assert_eq!(reader.dimensions, dimensions);
+            assert!(!reader.session.as_ref().unwrap().is_loading());
+        }
+        let output = scroll_frame(
+            &ctx,
+            &mut reader,
+            size,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(430.0, 42.0)),
+                key_event(Key::G, Modifiers::COMMAND),
+            ],
+        );
+        assert!(reader.jump_open);
+        assert_eq!(painted_rails(&output), (true, Some(size.y - RAIL_WIDTH)));
+        scroll_frame(
+            &ctx,
+            &mut reader,
+            size,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        check_scrollbar_layout(&ctx, &mut reader, size);
+    }
+
+    #[test]
+    fn vertical_thumb_moves_by_equal_distances_across_unequal_lines() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for line in 1..=400 {
+            if line == 187 {
+                file.write_all(&vec![b'x'; 300_000]).unwrap();
+            } else {
+                file.write_all(b"x").unwrap();
+            }
+            if line < 400 {
+                file.write_all(b"\n").unwrap();
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        let size = egui::vec2(900.0, 600.0);
+        let mut centers = Vec::new();
+        for line in [170, 180, 190, 200] {
+            reader.navigate(Navigation::Line(line));
+            ready(&ctx, &mut reader);
+            assert_eq!(
+                reader
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .view()
+                    .unwrap()
+                    .first_line_number,
+                Some(line)
+            );
+            let output = scroll_frame(&ctx, &mut reader, size, vec![]);
+            let center = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect)
+                        if shape.clip_rect.right() == size.x
+                            && rect.rect.width() < rect.rect.height()
+                            && rect.rect.width() < RAIL_WIDTH =>
+                    {
+                        Some(rect.rect.center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            centers.push(center);
+        }
+        let step = centers[1].y - centers[0].y;
+        assert!(step > 10.0);
+        for pair in centers.windows(2) {
+            assert!((pair[1].y - pair[0].y - step).abs() < 0.01);
+        }
+        let destination = centers[0];
+        click(&ctx, &mut reader, destination, egui::PointerButton::Primary);
+        ready(&ctx, &mut reader);
+        assert_eq!(
+            reader
+                .session
+                .as_ref()
+                .unwrap()
+                .view()
+                .unwrap()
+                .first_line_number,
+            Some(170)
+        );
+    }
+
+    #[test]
+    fn dragging_each_rail_survives_pointer_gone_and_release_outside() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let long = "abcdefghijklmnop".repeat(32);
+        file.write_all(vec![long.as_str(); 100].join("\n").as_bytes())
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        let size = egui::vec2(900.0, 600.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for (horizontal, start, outside) in [
+            (true, egui::pos2(90.0, 593.0), egui::pos2(905.0, 593.0)),
+            (false, egui::pos2(892.0, 5.0), egui::pos2(892.0, 605.0)),
+        ] {
+            scroll_frame(
+                &ctx,
+                &mut reader,
+                size,
+                vec![egui::Event::PointerMoved(start), button(start, true)],
+            );
+            let gone = scroll_frame(&ctx, &mut reader, size, vec![egui::Event::PointerGone]);
+            assert_eq!(painted_rails(&gone), (true, Some(size.y - RAIL_WIDTH)));
+            let moved = scroll_frame(
+                &ctx,
+                &mut reader,
+                size,
+                vec![egui::Event::PointerMoved(outside)],
+            );
+            assert_eq!(painted_rails(&moved), (true, Some(size.y - RAIL_WIDTH)));
+            ready(&ctx, &mut reader);
+            let session = reader.session.as_ref().unwrap();
+            if horizontal {
+                let view = session.view().unwrap();
+                assert!(view.horizontal_max > 0);
+                assert_eq!(view.horizontal_offset, view.horizontal_max);
+            } else {
+                assert_eq!(session.view().unwrap().first_line_number, Some(100));
+                assert_eq!(reader.marked_byte(), None);
+            }
+            scroll_frame(&ctx, &mut reader, size, vec![button(outside, false)]);
+            ready(&ctx, &mut reader);
+            scroll_frame(
+                &ctx,
+                &mut reader,
+                size,
+                vec![egui::Event::PointerMoved(start)],
+            );
+            assert!(!reader.session.as_ref().unwrap().is_loading());
+        }
+    }
+
+    #[test]
+    fn fast_vertical_drag_previews_progress_and_rejects_reversed_or_released_results() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for line in 1..=1000 {
+            writeln!(file, "行 {line}").unwrap();
+        }
+        check_fast_vertical_drag(file.path(), None);
+    }
+
+    #[test]
+    fn fast_byte_drag_paints_numbered_preview_across_ten_million_lines() {
+        use std::io::{Seek, SeekFrom};
+
+        const LENGTH: u64 = 100 << 30;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(LENGTH).unwrap();
+        file.write_all(&b"opening row\n".repeat(100)).unwrap();
+        // 首次拖动实际跨过一千万个换行，稀疏区只提供跨度中其余的字节。
+        file.seek(SeekFrom::Start(1 << 30)).unwrap();
+        let breaks = vec![b'\n'; 1_000_000];
+        for _ in 0..10 {
+            file.write_all(&breaks).unwrap();
+        }
+        let records = b"draggable row\n".repeat(4096);
+        for y in [100.0, 180.0, 300.0, 500.0] {
+            // 600 点窗口扣掉底部轨道和 16 点滑块，按下时抓取点距滑块顶部 8 点。
+            let fraction = (y - 8.0) / (600.0 - f64::from(RAIL_WIDTH) - 16.0);
+            let target = (LENGTH as f64 * fraction) as u64;
+            file.seek(SeekFrom::Start(target - records.len() as u64 / 2))
+                .unwrap();
+            file.write_all(&records).unwrap();
+        }
+        check_fast_vertical_drag(file.path(), Some(LENGTH));
+    }
+
+    fn check_fast_vertical_drag(path: &std::path::Path, byte_length: Option<u64>) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        let pause = Arc::new(AtomicBool::new(false));
+        let gated = pause.clone();
+        let (notify, notified) = mpsc::channel();
+        let ctx = egui::Context::default();
+        let session = Session::open(path.to_owned(), move || {
+            if thread::current().name() == Some("vast-reader")
+                && gated.load(Ordering::Acquire)
+                && notify.send(thread::current()).is_ok()
+            {
+                thread::park_timeout(Duration::from_secs(5));
+            }
+        })
+        .unwrap();
+        let mut reader = Reader {
+            session: Some(session),
+            ..Default::default()
+        };
+        ready(&ctx, &mut reader);
+        pause.store(true, Ordering::Release);
+        let worker = || notified.recv_timeout(Duration::from_secs(5)).unwrap();
+        let size = egui::vec2(900.0, 600.0);
+        let point = |y| egui::pos2(892.0, y);
+        let button = |y, pressed| egui::Event::PointerButton {
+            pos: point(y),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let position = |r: &Reader| {
+            let view = r.session.as_ref().unwrap().view().unwrap();
+            match byte_length {
+                Some(length) => view.anchor * 1000 / length,
+                None => view.first_line_number.unwrap(),
+            }
+        };
+
+        scroll_frame(
+            &ctx,
+            &mut reader,
+            size,
+            vec![egui::Event::PointerMoved(point(8.0)), button(8.0, true)],
+        );
+        scroll_frame(
+            &ctx,
+            &mut reader,
+            size,
+            vec![egui::Event::PointerMoved(point(100.0))],
+        );
+        let first = worker();
+        let output = scroll_frame(
+            &ctx,
+            &mut reader,
+            size,
+            vec![egui::Event::PointerMoved(point(300.0))],
+        );
+        let preview = position(&reader);
+        assert!((100..200).contains(&preview));
+        assert!(reader.session.as_ref().unwrap().is_loading());
+        if byte_length.is_some() {
+            let view = reader.session.as_ref().unwrap().view().unwrap();
+            assert_eq!(view.rows[0].text, "draggable row");
+            let number = view
+                .first_line_number
+                .or(view.estimated_first_line_number)
+                .unwrap()
+                .to_string();
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == number))
+            );
+        }
+
+        first.unpark();
+        let second = worker();
+        scroll_frame(
+            &ctx,
+            &mut reader,
+            size,
+            vec![egui::Event::PointerMoved(point(180.0))],
+        );
+        assert_eq!(position(&reader), preview, "反向拖动应淘汰过冲结果");
+
+        second.unpark();
+        let third = worker();
+        scroll_frame(
+            &ctx,
+            &mut reader,
+            size,
+            vec![
+                egui::Event::PointerMoved(point(500.0)),
+                button(500.0, false),
+            ],
+        );
+        assert_eq!(position(&reader), preview, "松手后应只等待最终目标");
+        assert!(reader.session.as_ref().unwrap().is_loading());
+        pause.store(false, Ordering::Release);
+        third.unpark();
+        ready(&ctx, &mut reader);
+        assert!((800..900).contains(&position(&reader)));
+    }
+
+    #[test]
+    fn page_keys_use_the_same_height_for_short_and_overflowing_lines() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let line = "x".repeat(60);
+        file.write_all(vec![line.as_str(); 20].join("\n").as_bytes())
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        let row_height = ctx
+            .fonts_mut(|fonts| fonts.row_height(&FontId::monospace(FONT_SIZE)))
+            .ceil()
+            + ROW_PADDING;
+        for width in [900.0, 300.0] {
+            let size = egui::vec2(width, row_height * 3.0 + 1.0);
+            check_scrollbar_layout(&ctx, &mut reader, size);
+            for (key, line) in [(Key::PageDown, 4), (Key::PageUp, 1)] {
+                scroll_frame(
+                    &ctx,
+                    &mut reader,
+                    size,
+                    vec![key_event(key, Modifiers::NONE)],
+                );
+                check_scrollbar_layout(&ctx, &mut reader, size);
+                assert_eq!(
+                    reader
+                        .session
+                        .as_ref()
+                        .unwrap()
+                        .view()
+                        .unwrap()
+                        .first_line_number,
+                    Some(line)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn both_rails_keep_their_space_across_empty_short_and_overflowing_text() {
+        for contents in [&b""[..], &[b'x'; 60]] {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            file.write_all(contents).unwrap();
+            let ctx = egui::Context::default();
+            let mut reader = Reader::default();
+            reader.open(&ctx, file.path().to_owned());
+            for width in [900.0, 300.0, 900.0, 300.0] {
+                check_scrollbar_layout(&ctx, &mut reader, egui::vec2(width, 230.0));
+            }
+        }
+    }
+
+    #[test]
+    fn only_displayed_lines_extend_the_horizontal_range_and_short_lines_preserve_the_column() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let wide = "abcdefgh".repeat(100);
+        write!(file, "a\nb\nc\n{wide}\nend").unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        // 先建立字体图集，然后选一个仅展示三行、正好预读第四行的窗口。
+        let _output = ctx.run(egui::RawInput::default(), |_| {});
+        let height = ctx
+            .fonts_mut(|fonts| fonts.row_height(&FontId::monospace(FONT_SIZE)))
+            .ceil()
+            + ROW_PADDING;
+        let size = egui::vec2(570.0, height * 3.0 + RAIL_WIDTH);
+        check_scrollbar_layout(&ctx, &mut reader, size);
+        let view = reader.session.as_ref().unwrap().view().unwrap();
+        assert_eq!(view.rows[3].width_columns, 800);
+        assert_eq!(reader.widest_visible_line, 1);
+        scroll_frame(
+            &ctx,
+            &mut reader,
+            size,
+            vec![key_event(Key::ArrowRight, Modifiers::NONE)],
+        );
+        assert!(!reader.session.as_ref().unwrap().is_loading());
+        reader.navigate(Navigation::Rows(1));
+        check_scrollbar_layout(&ctx, &mut reader, size);
+        assert_eq!(reader.widest_visible_line, 800);
+        reader.navigate(Navigation::HorizontalTo(32));
+        check_scrollbar_layout(&ctx, &mut reader, size);
+        reader.navigate(Navigation::Rows(-1));
+        check_scrollbar_layout(&ctx, &mut reader, size);
+        let view = reader.session.as_ref().unwrap().view().unwrap();
+        assert_eq!(view.horizontal_offset, 32);
+        assert!(view.rows[0].text.is_empty());
+        reader.navigate(Navigation::HorizontalTo(0));
+        check_scrollbar_layout(&ctx, &mut reader, size);
+        assert_eq!(
+            reader.session.as_ref().unwrap().view().unwrap().rows[0].text,
+            "a"
+        );
+    }
+
+    #[test]
+    fn dragging_the_vertical_thumb_keeps_the_horizontal_thumb_and_selected_column_still() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for row in 0..300 {
+            let width = match row {
+                0..50 => 320,
+                200.. => 1500,
+                _ => 4,
+            };
+            writeln!(file, "{}", "x".repeat(width)).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+        reader.navigate(Navigation::HorizontalTo(40));
+        ready(&ctx, &mut reader);
+        let size = egui::vec2(900.0, 600.0);
+        let thumb = |output: egui::FullOutput| {
+            output
+                .shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    egui::Shape::Rect(r)
+                        if r.rect.top() >= size.y - RAIL_WIDTH
+                            && r.rect.width() > r.rect.height() =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let original = thumb(scroll_frame(&ctx, &mut reader, size, vec![]));
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let start = egui::pos2(893.0, 8.0);
+        scroll_frame(
+            &ctx,
+            &mut reader,
+            size,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        for (y, lines) in [(290.0, 100..200), (510.0, 200..300)] {
+            let point = egui::pos2(start.x, y);
+            scroll_frame(
+                &ctx,
+                &mut reader,
+                size,
+                vec![egui::Event::PointerMoved(point)],
+            );
+            ready(&ctx, &mut reader);
+            let view = reader.session.as_ref().unwrap().view().unwrap();
+            assert!(lines.contains(&view.first_line_number.unwrap()));
+            assert_eq!(view.horizontal_offset, 40);
+            assert_eq!(
+                thumb(scroll_frame(&ctx, &mut reader, size, vec![])),
+                original
+            );
+        }
+        scroll_frame(
+            &ctx,
+            &mut reader,
+            size,
+            vec![button(egui::pos2(start.x, 510.0), false)],
+        );
+        ready(&ctx, &mut reader);
+        assert_eq!(reader.widest_visible_line, 1500);
+        assert_eq!(
+            reader
+                .session
+                .as_ref()
+                .unwrap()
+                .view()
+                .unwrap()
+                .horizontal_offset,
+            40
+        );
+        assert!(reader.marked_byte().is_none());
+    }
+
+    #[test]
+    fn gutter_background_covers_empty_rows_and_stops_before_the_text_and_scrollbar() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"body").unwrap();
+        let size = egui::vec2(900.0, 600.0);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let ctx = egui::Context::default();
+            ctx.set_theme(theme);
+            let mut reader = Reader::default();
+            reader.open(&ctx, file.path().to_owned());
+            ready(&ctx, &mut reader);
+            let frame = scroll_frame(&ctx, &mut reader, size, vec![]);
+            let (index, band) = frame
+                .shapes
+                .iter()
+                .enumerate()
+                .find_map(|(i, item)| {
+                    let egui::Shape::Rect(shape) = &item.shape else {
+                        return None;
+                    };
+                    (shape.rect.min == Pos2::ZERO && shape.rect.bottom() == size.y - RAIL_WIDTH)
+                        .then_some((i, shape))
+                })
+                .expect("行号栏底色应从窗口左上角延伸到横向滚动条上方");
+            let panel = ctx.style().visuals.panel_fill;
+            assert_eq!(band.fill.r(), band.fill.g());
+            assert_eq!(band.fill.g(), band.fill.b());
+            if theme == egui::Theme::Light {
+                assert!((225..panel.r()).contains(&band.fill.r()));
+            } else {
+                assert!(band.fill.r() > panel.r() && band.fill.r() < 64);
+            }
+            for label in ["1", "body"] {
+                let shape = frame.shapes[index + 1..]
+                    .iter()
+                    .find_map(|item| match &item.shape {
+                        egui::Shape::Text(shape) if shape.galley.job.text == label => Some(shape),
+                        _ => None,
+                    })
+                    .expect("行号和正文应在背景之后绘制");
+                let text = Rect::from_min_size(shape.pos, shape.galley.size());
+                if label == "1" {
+                    assert!(band.rect.contains_rect(text));
+                } else {
+                    assert!(band.rect.right() < text.left());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gutter_has_the_same_left_inset_for_one_and_two_digit_numbers() {
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        for line_count in [12, 1] {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            file.write_all(vec!["x"; line_count].join("\n").as_bytes())
+                .unwrap();
+            reader.open(&ctx, file.path().to_owned());
+            ready(&ctx, &mut reader);
+
+            let labels = painted_text(&ctx, &mut reader);
+            let center_x = |label: &str| labels.iter().find(|(text, _)| text == label).unwrap().1.x;
+            let number = line_count.to_string();
+            let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(FONT_SIZE), '0'));
+            let half_number = cell * number.len() as f32 / 2.0;
+            let left = center_x(&number) - half_number;
+            let right = center_x(&number) + half_number;
+            let text_left = center_x("x") - cell / 2.0;
+            assert!((left - ctx.content_rect().left() - 3.0).abs() < 0.5);
+            assert!((text_left - right - cell).abs() < 0.5);
+        }
+    }
+
+    #[test]
+    fn large_file_gutter_halves_the_nine_digit_margin_and_fits_the_full_label() {
+        use std::{
+            io::{Seek, SeekFrom},
+            sync::{Mutex, mpsc},
+        };
+
+        let numbers = [209_715_141_u64, 100_000_000_001];
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(100 << 30).unwrap();
+        // 首屏每行一字节，暂停索引即可在两个远端位置得到可复现的九位和十二位估算行号。
+        file.write_all(&[b'\n'; 256]).unwrap();
+        for number in numbers {
+            file.seek(SeekFrom::Start(number - 2)).unwrap();
+            file.write_all(b"\nx\n\n").unwrap();
+        }
+        let (resume, permission) = mpsc::channel();
+        let permission = Mutex::new(Some(permission));
+        let session = Session::open(file.path().into(), move || {
+            if thread::current().name() == Some("vast-index")
+                && let Some(permission) = permission.lock().unwrap().take()
+            {
+                permission.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        })
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader {
+            session: Some(session),
+            ..Default::default()
+        };
+        ready(&ctx, &mut reader);
+        let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(FONT_SIZE), '0'));
+        let mut text_left = None;
+        for number in numbers {
+            reader.navigate(Navigation::ScrollToByte(number - 1));
+            ready(&ctx, &mut reader);
+            let frame = scroll_frame(&ctx, &mut reader, egui::vec2(900.0, 600.0), vec![]);
+            let bounds = |label: &str| {
+                frame
+                    .shapes
+                    .iter()
+                    .find_map(|item| match &item.shape {
+                        egui::Shape::Text(shape) if shape.galley.job.text == label => {
+                            Some(Rect::from_min_size(shape.pos, shape.galley.size()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("缺少标签 {label}"))
+            };
+            let label = bounds(&number.to_string());
+            let marker = bounds("≈");
+            let text = bounds("x");
+            if number == numbers[0] {
+                let old_margin = 6.0 + 12.0 * cell - label.width();
+                assert!((label.left() - old_margin / 2.0).abs() <= 1.0);
+                text_left = Some(text.left());
+            }
+            assert!(marker.left() >= 0.0 && marker.right() <= label.left() + 0.5);
+            assert!(label.right() < text.left());
+            assert_eq!(text_left, Some(text.left()));
+        }
+        resume.send(()).unwrap();
+    }
+
+    #[test]
+    fn gutter_reserves_three_digits_from_the_first_page_to_the_last() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(vec!["x"; 110].join("\n").as_bytes())
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        for line in [1, 9, 10, 99, 100, 110] {
+            if line != 1 {
+                reader.navigate(Navigation::Line(line));
+            }
+            ready(&ctx, &mut reader);
+            let labels = painted_text(&ctx, &mut reader);
+            let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(FONT_SIZE), '0'));
+            let first_text = labels.iter().find(|(text, _)| text == "x").unwrap().1;
+            let expected_left = ctx.content_rect().left() + GUTTER_LEFT_PADDING + 4.0 * cell;
+            assert!(
+                (first_text.x - cell / 2.0 - expected_left).abs() < 0.5,
+                "行 {line}"
+            );
+            assert!(labels.iter().any(|(text, _)| text == &line.to_string()));
+        }
+    }
+
+    #[test]
+    fn mixed_width_text_and_byte_marker_share_the_grid_to_the_right_edge() {
+        let prefix = format!("{}\te\u{301}", "验证".repeat(9));
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write!(file, "{prefix}{}尾", "X".repeat(256)).unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::new(&ctx, Some(file.path().to_owned()));
+        ready(&ctx, &mut reader);
+        reader.navigate(Navigation::Byte(prefix.len() as u64));
+        let cell = ctx.fonts_mut(|f| f.glyph_width(&FontId::monospace(FONT_SIZE), '0'));
+        for offset in [0, 1] {
+            if offset > 0 {
+                reader.navigate(Navigation::HorizontalTo(offset));
+            }
+            ready(&ctx, &mut reader);
+            let output = scroll_frame(&ctx, &mut reader, egui::vec2(900.0, 600.0), vec![]);
+            let mut xs = Vec::new();
+            let mut marker = None;
+            let mut clip = Rect::NOTHING;
+            for item in output.shapes {
+                match item.shape {
+                    egui::Shape::Text(run) => {
+                        for placed in &run.galley.rows {
+                            for glyph in placed.glyphs.iter().filter(|g| g.chr == 'X') {
+                                xs.push(run.pos.x + placed.pos.x + glyph.pos.x);
+                                clip = item.clip_rect;
+                            }
+                        }
+                    }
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == ctx.style().visuals.selection.stroke.color
+                            && points[0].x == points[1].x =>
+                    {
+                        marker = Some(points[0].x);
+                    }
+                    _ => {}
+                }
+            }
+            // 18 个汉字、补至下一制表位及一个带组合音标的字符占用 41 列。
+            let expected_x = clip.left() + (41 - offset) as f32 * cell;
+            assert!((xs[0] - expected_x).abs() <= 1.0);
+            assert!((clip.right() - 900.0 + RAIL_WIDTH).abs() < 0.1);
+            // 最后的半列也要绘入裁切区，误差由字形的像素对齐产生。
+            assert!((xs.last().unwrap() + cell) >= clip.right() - 1.0);
+            if offset == 0 {
+                assert!((marker.unwrap() - expected_x).abs() <= 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn gutter_numbers_stay_consecutive_after_scrolling_and_jumping() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write!(file, "起始行\r\n{}\n\r结尾", "日志".repeat(160)).unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        let numbers = |reader: &mut Reader| {
+            ready(&ctx, reader);
+            painted_text(&ctx, reader)
+                .into_iter()
+                .filter_map(|(label, _)| label.parse::<u64>().ok())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(numbers(&mut reader), [1, 2, 3, 4]);
+        reader.navigate(Navigation::HorizontalTo(37));
+        assert_eq!(numbers(&mut reader), [1, 2, 3, 4]);
+        reader.navigate(Navigation::Rows(1));
+        assert_eq!(numbers(&mut reader), [2, 3, 4]);
+        reader.navigate(Navigation::Byte(200));
+        assert_eq!(numbers(&mut reader), [2, 3, 4]);
+        reader.navigate(Navigation::Line(4));
+        assert_eq!(numbers(&mut reader), [4]);
+    }
+
+    #[test]
+    fn gutter_marks_each_provisional_row_and_corrects_it_without_moving_text() {
+        use std::{
+            io::{Seek, SeekFrom},
+            sync::{Mutex, mpsc},
+        };
+
+        const FRAGMENT: u64 = 2 << 20;
+        const FINAL_ROWS: u64 = 3 << 20;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        // 第一次远跳落在长行中间，视口中只有一个可靠行首；第二次可从三行取得样本。
+        file.seek(SeekFrom::Start(FRAGMENT)).unwrap();
+        file.write_all(b"fragment\n").unwrap();
+        file.seek(SeekFrom::Start(FINAL_ROWS - 1)).unwrap();
+        file.write_all(b"\nA\nB\nC").unwrap();
+
+        let (resume, index_permission) = mpsc::channel();
+        let index_permission = Mutex::new(Some(index_permission));
+        let session = Session::open(file.path().into(), move || {
+            // 在第一次索引进度通知处暂停，确保每个状态都能经由真实的绘制入口观察到。
+            if thread::current().name() == Some("vast-index")
+                && let Some(permission) = index_permission.lock().unwrap().take()
+            {
+                permission.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        })
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader {
+            session: Some(session),
+            ..Default::default()
+        };
+        ready(&ctx, &mut reader);
+        let check_numbers = |labels: &[(String, Pos2)], first: u64, count: u64, marker: &str| {
+            let numbers: Vec<_> = labels
+                .iter()
+                .filter_map(|(text, pos)| Some((text.parse::<u64>().ok()?, *pos)))
+                .collect();
+            assert_eq!(
+                numbers.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+                (first..first + count).collect::<Vec<_>>()
+            );
+            let markers: Vec<_> = labels
+                .iter()
+                .filter(|(text, _)| matches!(text.as_str(), "≈" | "+"))
+                .collect();
+            if marker.is_empty() {
+                assert!(markers.is_empty());
+            } else {
+                assert_eq!(markers.len(), numbers.len());
+                for ((text, mark), (_, number)) in markers.into_iter().zip(numbers) {
+                    assert_eq!(text, marker);
+                    assert!(mark.x < number.x && (mark.y - number.y).abs() <= 1.0);
+                }
+            }
+        };
+        reader.navigate(Navigation::ScrollToByte(FRAGMENT));
+        ready(&ctx, &mut reader);
+        check_numbers(&painted_text(&ctx, &mut reader), 1, 2, "+");
+
+        reader.navigate(Navigation::ScrollToByte(FINAL_ROWS));
+        ready(&ctx, &mut reader);
+        let estimate = reader
+            .session
+            .as_ref()
+            .unwrap()
+            .view()
+            .unwrap()
+            .estimated_first_line_number
+            .unwrap();
+        let approximate = painted_text(&ctx, &mut reader);
+        check_numbers(&approximate, estimate, 3, "≈");
+        resume.send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let corrected = loop {
+            let labels = painted_text(&ctx, &mut reader);
+            if reader
+                .session
+                .as_ref()
+                .unwrap()
+                .view()
+                .unwrap()
+                .first_line_number
+                .is_some()
+            {
+                break labels;
+            }
+            assert!(Instant::now() < deadline, "等待视口行号校正超时");
+            thread::sleep(Duration::from_millis(1));
+        };
+        check_numbers(&corrected, 3, 3, "");
+        for row in ["A", "B", "C"] {
+            let before = approximate.iter().find(|(label, _)| label == row).unwrap();
+            let after = corrected.iter().find(|(label, _)| label == row).unwrap();
+            assert_eq!(before.1, after.1);
+        }
+    }
+
+    #[test]
+    fn horizontal_input_scrolls_long_lines_below_a_short_first_line() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let long = "0123456789abcdef".repeat(64);
+        write!(file, "a\n{long}\n{long}").unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.open(&ctx, file.path().to_owned());
+        ready(&ctx, &mut reader);
+
+        let wheel = |delta, modifiers| egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(Pos2::new(420.0, 200.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta,
+                    modifiers,
+                },
+            ],
+            ..Default::default()
+        };
+        let offset = |reader: &Reader| {
+            reader
+                .session
+                .as_ref()
+                .unwrap()
+                .view()
+                .unwrap()
+                .horizontal_offset
+        };
+        frame(
+            &ctx,
+            &mut reader,
+            wheel(egui::vec2(-24.0, 0.0), Modifiers::NONE),
+        );
+        ready(&ctx, &mut reader);
+        let first = offset(&reader);
+        assert!(first > 0);
+        frame(
+            &ctx,
+            &mut reader,
+            wheel(egui::vec2(0.0, -32.0), Modifiers::SHIFT),
+        );
+        ready(&ctx, &mut reader);
+        assert!(offset(&reader) > first);
+        let after_wheel = offset(&reader);
+
+        // 靠近底边点击和拖动，以覆盖过去落在面板外圈、无法操作轨道的位置。
+        let point = Pos2::new(780.0, ctx.content_rect().bottom() - 1.0);
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &ctx,
+            &mut reader,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(point),
+                    pointer(true),
+                    pointer(false),
+                ],
+                ..Default::default()
+            },
+        );
+        ready(&ctx, &mut reader);
+        let view = reader.session.as_ref().unwrap().view().unwrap();
+        assert!(view.horizontal_offset > after_wheel);
+        assert_eq!(view.anchor, 0);
+        assert!(view.rows[0].text.is_empty());
+        for row in &view.rows[1..] {
+            assert!(!row.text.is_empty());
+            assert!(long[view.horizontal_offset as usize..].starts_with(&row.text));
+        }
+        let at_click = view.horizontal_offset;
+        frame(
+            &ctx,
+            &mut reader,
+            egui::RawInput {
+                events: vec![pointer(true)],
+                ..Default::default()
+            },
+        );
+        let left = Pos2::new(360.0, point.y);
+        frame(
+            &ctx,
+            &mut reader,
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(left)],
+                ..Default::default()
+            },
+        );
+        frame(
+            &ctx,
+            &mut reader,
+            egui::RawInput {
+                events: vec![egui::Event::PointerButton {
+                    pos: left,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+        );
+        ready(&ctx, &mut reader);
+        let prior = offset(&reader);
+        assert!((1..at_click).contains(&prior));
+        frame(
+            &ctx,
+            &mut reader,
+            egui::RawInput {
+                events: vec![key_event(Key::ArrowLeft, Modifiers::NONE)],
+                ..Default::default()
+            },
+        );
+        ready(&ctx, &mut reader);
+        assert_eq!(offset(&reader), prior - 1);
+    }
+
+    #[test]
+    fn dropped_file_keyboard_and_jump_use_the_same_document() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all("A\t中\r\nB\nC".as_bytes()).unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        frame(
+            &ctx,
+            &mut reader,
+            egui::RawInput {
+                dropped_files: vec![egui::DroppedFile {
+                    path: Some(file.path().to_owned()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        ready(&ctx, &mut reader);
+        let first = &reader.session.as_ref().unwrap().view().unwrap().rows[0];
+        assert_eq!(first.text, "A   中");
+        assert_eq!(target_character(first, Some(7), 3), Some(4));
+        assert_eq!(target_character(first, Some(7), 6), Some(5));
+        frame(&ctx, &mut reader, wheel_input(-4.0));
+        ready(&ctx, &mut reader);
+        assert_eq!(reader.displayed_inset, 4.0);
+        assert_eq!(reader.session.as_ref().unwrap().view().unwrap().anchor, 0);
+        frame(&ctx, &mut reader, wheel_input(6.0));
+        ready(&ctx, &mut reader);
+        assert_eq!(reader.displayed_inset, 0.0);
+        frame(
+            &ctx,
+            &mut reader,
+            egui::RawInput {
+                events: vec![key_event(Key::ArrowDown, Modifiers::NONE)],
+                ..Default::default()
+            },
+        );
+        ready(&ctx, &mut reader);
+        assert_eq!(reader.session.as_ref().unwrap().view().unwrap().anchor, 7);
+        frame(
+            &ctx,
+            &mut reader,
+            egui::RawInput {
+                events: vec![key_event(Key::G, Modifiers::COMMAND)],
+                ..Default::default()
+            },
+        );
+        assert!(ctx.memory(|memory| memory.has_focus(egui::Id::new(JUMP_FIELD_ID))));
+        frame(
+            &ctx,
+            &mut reader,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::Text(":3".to_owned()),
+                    key_event(Key::Enter, Modifiers::NONE),
+                ],
+                ..Default::default()
+            },
+        );
+        ready(&ctx, &mut reader);
+        assert_eq!(reader.session.as_ref().unwrap().view().unwrap().anchor, 0);
+        assert_eq!(reader.marked_byte(), Some(9), "短文件跳行后应标记目标行");
+    }
+
+    /// 用真实滚轮事件驱动正常会话；两个采样阶段分别统计更新后视口的 CPU 帧时间和导航延迟。
+    #[test]
+    #[ignore = "写入 512 MiB 临时文件，并测量预热缓存下的发布构建"]
+    fn measure_scrolling_frames() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let block = (0..8192)
+            .map(|id| format!("{id:08}  索引构建与滚动同时执行。 UTF-8 text mixed with ASCII.\n"))
+            .collect::<String>();
+        let length: usize = 512 << 20;
+        let mut written = 0;
+        while written < length {
+            let count = (length - written).min(block.len());
+            file.write_all(&block.as_bytes()[..count]).unwrap();
+            written += count;
+        }
+        file.as_file().sync_all().unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::new(&ctx, Some(file.path().to_path_buf()));
+        ready(&ctx, &mut reader);
+        for indexing in [true, false] {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            if !indexing {
+                while !reader.session.as_ref().unwrap().progress().complete {
+                    assert!(Instant::now() < deadline, "等待索引完成超时");
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let mut frame_times = Vec::new();
+            let mut navigation_times = Vec::new();
+            for _ in 0..256 {
+                let start = Instant::now();
+                let session = reader.session.as_ref().unwrap();
+                let prior_anchor = session.view().unwrap().anchor;
+                if indexing && session.progress().complete {
+                    break;
+                }
+                frame(&ctx, &mut reader, wheel_input(-45.0));
+                let session = reader.session.as_mut().unwrap();
+                while session.is_loading() {
+                    assert!(Instant::now() < deadline, "等待读取视口超时");
+                    session.poll();
+                    thread::yield_now();
+                }
+                assert!(session.error().is_none(), "{:?}", session.error());
+                assert!(
+                    session.view().unwrap().anchor > prior_anchor,
+                    "滚轮事件未移动视口"
+                );
+                if indexing && session.progress().complete {
+                    break;
+                }
+                let render_start = Instant::now();
+                frame(&ctx, &mut reader, egui::RawInput::default());
+                frame_times.push(render_start.elapsed());
+                navigation_times.push(start.elapsed());
+            }
+            assert!(frame_times.len() >= 32, "有效滚动样本不足");
+            frame_times.sort_unstable();
+            navigation_times.sort_unstable();
+            let count = frame_times.len();
+            let p95 = (count * 95).div_ceil(100) - 1;
+            println!(
+                "{}，{count} 次滚动，排版和网格生成 P95 {:?}，滚轮至新网格 P95 {:?}",
+                if indexing {
+                    "建索引期间"
+                } else {
+                    "索引完成后"
+                },
+                frame_times[p95],
+                navigation_times[p95]
+            );
+        }
+    }
+}

@@ -1,0 +1,778 @@
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    document::{Document, PageCache},
+    line_index::LineIndex,
+    search::{SearchCounts, SearchOptions, SearchStatus, SearchWorker},
+    viewport::{HorizontalLayout, View, load_exact_view, load_view, move_rows},
+};
+
+const INDEX_WAKE_INTERVAL: Duration = Duration::from_millis(32);
+const INDEX_REPAINT_INTERVAL: Duration = Duration::from_millis(150);
+
+/// 字节从零开始，行号从一开始。相对移动的基准是最近一次导航所在的位置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Navigation {
+    Byte(u64),
+    Line(u64),
+    /// 将指定字节或逻辑行尽量置于可见区域中央。字节目标同时决定应露出的行内位置。
+    CenterByte(u64),
+    CenterLine(u64),
+    /// 只移动纵向视口，按行或按近似字节位置定位，保留当前横向列。
+    ScrollToLine(u64),
+    ScrollToByte(u64),
+    Rows(i32),
+    /// 按显示列移动整个视口。
+    Horizontal(i32),
+    /// 定位到横向滚动条上的显示列。
+    HorizontalTo(u64),
+    Refresh,
+}
+
+/// 已完成索引的连续正文范围，以字节计。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IndexProgress {
+    pub scanned: u64,
+    pub complete: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColumnOrigin {
+    Current,
+    Anchor,
+    Column(u64),
+}
+
+/// 同一批拖动只需要最后一个绝对目标，连续滚轮增量则必须累加。
+struct Request {
+    serial: u64,
+    target: Option<Navigation>,
+    row_delta: i32,
+    column_origin: ColumnOrigin,
+    column_delta: i64,
+    rows: usize,
+    columns: usize,
+}
+
+impl Request {
+    fn new(serial: u64, rows: usize, columns: usize) -> Self {
+        Self {
+            serial,
+            target: None,
+            row_delta: 0,
+            column_origin: ColumnOrigin::Current,
+            column_delta: 0,
+            rows,
+            columns,
+        }
+    }
+
+    fn push(&mut self, action: Navigation) {
+        match action {
+            Navigation::Byte(_)
+            | Navigation::Line(_)
+            | Navigation::CenterByte(_)
+            | Navigation::CenterLine(_) => {
+                self.target = Some(action);
+                self.row_delta = 0;
+                self.column_origin = ColumnOrigin::Anchor;
+                self.column_delta = 0;
+            }
+            Navigation::ScrollToLine(_) | Navigation::ScrollToByte(_) => {
+                self.target = Some(action);
+                self.row_delta = 0;
+                // 先前同批提交的横向移动继续生效，纵条不选择行内字节。
+                if self.column_origin == ColumnOrigin::Anchor {
+                    self.column_origin = ColumnOrigin::Current;
+                }
+            }
+            Navigation::Rows(delta) => {
+                self.row_delta = self.row_delta.saturating_add(delta);
+            }
+            Navigation::Horizontal(delta) => {
+                self.column_delta = self.column_delta.saturating_add(i64::from(delta));
+            }
+            Navigation::HorizontalTo(column) => {
+                self.column_origin = ColumnOrigin::Column(column);
+                self.column_delta = 0;
+            }
+            Navigation::Refresh => {}
+        }
+    }
+
+    /// 调整尺寸要保留等待中的跳转，尚未执行的滚轮步数也要带入最新请求。
+    fn merge_waiting(&mut self, waiting: Self) {
+        let refresh = self.row_delta == 0
+            && self.column_delta == 0
+            && self.column_origin == ColumnOrigin::Current;
+        if self.target.is_some() || (waiting.target.is_some() && !refresh) {
+            return;
+        }
+        self.target = waiting.target;
+        if self.column_origin == ColumnOrigin::Current {
+            self.column_origin = waiting.column_origin;
+            self.column_delta = waiting.column_delta.saturating_add(self.column_delta);
+        }
+        self.row_delta = waiting.row_delta.saturating_add(self.row_delta);
+    }
+}
+
+#[derive(Default)]
+struct Mailbox {
+    stop: bool,
+    request: Option<Request>,
+    reply: Option<(u64, io::Result<View>)>,
+    resolved_line: Option<(u64, u64)>,
+    // 读线程休眠时登记最低可用前缀，只在推进等待中的导航或行号时唤醒它。
+    wake_at_byte: Option<u64>,
+}
+
+struct DocumentMetrics {
+    document: Arc<Document>,
+    line_number_digits: u32,
+}
+
+/// 同一次纵条拖动允许逐帧预览。反向拖动后，只显示位于已显示位置和新目标之间的结果。
+#[derive(Clone, Copy)]
+struct DragPreview {
+    first_serial: u64,
+    target: Navigation,
+    dimensions: (usize, usize),
+}
+
+impl DragPreview {
+    /// 已完成视口须来自本次拖动，且位于当前画面与最新指针目标之间，反向后越过目标的结果失效。
+    fn accepts(self, serial: u64, shown: &View, next: &View) -> bool {
+        if serial < self.first_serial {
+            return false;
+        }
+        let (from, to, candidate) = match self.target {
+            Navigation::ScrollToByte(to) => (shown.anchor, to, next.anchor),
+            Navigation::ScrollToLine(to) => match (shown.first_line_number, next.first_line_number)
+            {
+                (Some(from), Some(candidate)) => (from, to, candidate),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        (from.min(to)..=from.max(to)).contains(&candidate)
+    }
+}
+
+struct Shared {
+    mailbox: Mutex<Mailbox>,
+    changed: Condvar,
+    document_metrics: OnceLock<DocumentMetrics>,
+    failure: OnceLock<String>,
+    index: LineIndex,
+    viewport_reads: AtomicU64,
+    notify: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// 每次打开独立会话并持有自己的工作线程。切换文件时旧结果只会送回旧会话。
+pub struct Session {
+    shared: Arc<Shared>,
+    search: SearchWorker,
+    serial: u64,
+    loading: bool,
+    view: Option<View>,
+    error: Option<String>,
+    drag_preview: Option<DragPreview>,
+}
+
+impl Session {
+    /// 启动本地文件会话。视口线程创建错误同步返回，后续打开、读取和索引错误通过 poll 交付。
+    /// 视口、索引与搜索线程都可能调用 notify，回调只需唤醒界面。
+    pub fn open(path: PathBuf, notify: impl Fn() + Send + Sync + 'static) -> io::Result<Self> {
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(notify);
+        let search = SearchWorker::new(notify.clone());
+        let shared = Arc::new(Shared {
+            mailbox: Mutex::new(Mailbox {
+                request: Some(Request::new(0, 48, 120)),
+                ..Default::default()
+            }),
+            changed: Condvar::new(),
+            document_metrics: OnceLock::new(),
+            failure: OnceLock::new(),
+            index: LineIndex::default(),
+            viewport_reads: AtomicU64::new(0),
+            notify,
+        });
+        let worker = shared.clone();
+        thread::Builder::new()
+            .name("vast-reader".into())
+            .spawn(move || {
+                if let Err(error) = worker.run(&path) {
+                    worker.fail(&path, error);
+                }
+            })?;
+        Ok(Self {
+            shared,
+            search,
+            serial: 0,
+            loading: true,
+            view: None,
+            error: None,
+            drag_preview: None,
+        })
+    }
+
+    /// 提交导航目标和视口尺寸，合并未执行的请求。调用线程只更新邮箱。
+    pub fn navigate(&mut self, action: Navigation, rows: usize, columns: usize) {
+        if self.shared.failure.get().is_some() {
+            return;
+        }
+        self.serial += 1;
+        self.drag_preview = match action {
+            Navigation::ScrollToByte(_) | Navigation::ScrollToLine(_) => {
+                let first_serial = self
+                    .drag_preview
+                    .filter(|previous| {
+                        std::mem::discriminant(&previous.target) == std::mem::discriminant(&action)
+                            && previous.dimensions == (rows, columns)
+                    })
+                    .map_or(self.serial, |previous| previous.first_serial);
+                Some(DragPreview {
+                    first_serial,
+                    target: action,
+                    dimensions: (rows, columns),
+                })
+            }
+            _ => None,
+        };
+        self.loading = true;
+        if action != Navigation::Refresh {
+            self.error = None;
+        }
+        let mut mailbox = self.shared.mailbox.lock().expect("请求邮箱已损坏");
+        let request = mailbox
+            .request
+            .get_or_insert_with(|| Request::new(self.serial, rows, columns));
+        request.serial = self.serial;
+        request.rows = rows;
+        request.columns = columns;
+        request.push(action);
+        self.shared.changed.notify_one();
+    }
+
+    /// 接收最新结果。旧请求即使晚到也不能覆盖当前视口。
+    pub fn poll(&mut self) {
+        self.drag_preview = None;
+        self.receive_reply();
+    }
+
+    /// 按住纵向滚动条时接收同一方向的已完成视口，最新目标仍在加载时保持加载状态。
+    pub fn poll_drag_preview(&mut self) {
+        self.receive_reply();
+    }
+
+    fn receive_reply(&mut self) {
+        if self.shared.failure.get().is_some() {
+            self.loading = false;
+            self.view = None;
+            self.search.cancel();
+            return;
+        }
+        let (reply, resolved_line) = {
+            let mut mailbox = self.shared.mailbox.lock().expect("结果邮箱已损坏");
+            (mailbox.reply.take(), mailbox.resolved_line.take())
+        };
+        if let Some((serial, result)) = reply
+            && (serial == self.serial
+                || self
+                    .drag_preview
+                    .zip(self.view.as_ref())
+                    .is_some_and(|(drag, shown)| {
+                        result
+                            .as_ref()
+                            .is_ok_and(|next| drag.accepts(serial, shown, next))
+                    }))
+        {
+            if let Some(drag) = &mut self.drag_preview {
+                drag.first_serial = serial;
+            }
+            match result {
+                Ok(view) => {
+                    self.loading = serial != self.serial || view.horizontal_pending;
+                    self.view = Some(view);
+                }
+                Err(error) => {
+                    self.loading = false;
+                    self.error = Some(error.to_string());
+                }
+            }
+        }
+        // 同一只读会话中，同一字节锚点的行号恒定。切换位置后旧补丁自然失效。
+        if let Some((anchor, number)) = resolved_line
+            && let Some(view) = &mut self.view
+            && view.anchor == anchor
+        {
+            view.first_line_number = Some(number);
+            view.estimated_first_line_number = None;
+        }
+    }
+
+    /// 返回最近一次已接受的视口。
+    pub fn view(&self) -> Option<&View> {
+        self.view.as_ref()
+    }
+    /// 返回去除 BOM 的正文长度，打开完成前为空。
+    pub fn length(&self) -> Option<u64> {
+        self.shared
+            .document_metrics
+            .get()
+            .map(|metrics| metrics.document.len())
+    }
+
+    /// 从正文逻辑字节 start 查找下一处，并在后台统计 query 在整份快照中的命中。
+    /// options 控制正则和大小写。打开或参数错误同步返回，后台错误通过 search_status 交付。
+    pub fn start_search(
+        &mut self,
+        query: &str,
+        start: u64,
+        options: SearchOptions,
+    ) -> io::Result<()> {
+        if let Some(message) = self.shared.failure.get() {
+            self.search.cancel();
+            return Err(io::Error::other(message.clone()));
+        }
+        let metrics =
+            self.shared.document_metrics.get().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::WouldBlock, "文件尚未打开，请稍后查找")
+            })?;
+        self.search
+            .start(metrics.document.clone(), query, start, options)
+    }
+
+    /// 取消本会话的查找并丢弃已有结果。可重复调用。
+    pub fn cancel_search(&mut self) {
+        self.search.cancel();
+    }
+
+    /// 返回当前请求的进度或命中区间。源文件失效时优先返回会话错误。
+    pub fn search_status(&self) -> SearchStatus {
+        match self.shared.failure.get() {
+            Some(message) => SearchStatus::Failed(message.clone()),
+            None => self.search.status(),
+        }
+    }
+
+    /// 返回当前查询的一基命中序号和全文件总数。尚未确定的值为空。
+    pub fn search_counts(&self) -> SearchCounts {
+        if self.shared.failure.get().is_some() {
+            return SearchCounts::default();
+        }
+        self.search.counts()
+    }
+    /// 返回本次打开时为最长行号预留的位数，打开完成前为空。
+    pub fn line_number_digits(&self) -> Option<u32> {
+        self.shared
+            .document_metrics
+            .get()
+            .map(|metrics| metrics.line_number_digits)
+    }
+    /// 整份快照的逻辑行数，包含末尾换行产生的空行。索引尚未完成时为空。
+    pub fn line_count(&self) -> Option<u64> {
+        self.shared.index.line_count()
+    }
+    /// 返回后台索引进度，界面可在索引完成前继续导航。
+    pub fn progress(&self) -> IndexProgress {
+        let scanned = self.shared.index.scanned();
+        IndexProgress {
+            scanned,
+            complete: self.length() == Some(scanned),
+        }
+    }
+    /// 返回导航输入错误或文件读取失败原因。
+    pub fn error(&self) -> Option<&str> {
+        self.shared
+            .failure
+            .get()
+            .map(String::as_str)
+            .or(self.error.as_deref())
+    }
+    /// 当前最新请求是否仍在处理。
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+    /// 累计视口缺页读取的字节数。行索引维护独立的顺序读取进度。
+    pub fn viewport_bytes_read(&self) -> u64 {
+        self.shared.viewport_reads.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.shared.mailbox.lock().expect("请求邮箱已损坏").stop = true;
+        self.shared.changed.notify_one();
+    }
+}
+
+/// 在所有可见逻辑行就绪后统一裁切。超出本批测量预算时返回可取消的续算请求。
+fn project_columns(
+    layout: &mut HorizontalLayout,
+    cache: &mut PageCache,
+    view: &mut View,
+    request: &Request,
+    current: u64,
+) -> io::Result<Option<Request>> {
+    let mut target = match request.column_origin {
+        ColumnOrigin::Column(target) => Some(target),
+        ColumnOrigin::Current => Some(current),
+        ColumnOrigin::Anchor => match request.target {
+            Some(Navigation::CenterByte(byte)) => {
+                Some(layout.reveal_byte(cache, view, byte, request.columns)?)
+            }
+            _ => None,
+        },
+    };
+    if request.column_delta != 0 {
+        let origin = match target {
+            Some(column) => column,
+            None => {
+                // 同一批中发生字节跳转和横滚时，先确定目标字节在局部窗口的显示列。
+                let mut initial = view.clone();
+                layout.project(cache, &mut initial, None, request.columns)?;
+                initial.horizontal_offset
+            }
+        };
+        target = Some(origin.saturating_add_signed(request.column_delta));
+    }
+    layout.project(cache, view, target, request.columns)?;
+    Ok(view.horizontal_pending.then(|| {
+        let mut retry = Request::new(request.serial, request.rows, request.columns);
+        retry.column_origin = target.map_or(ColumnOrigin::Anchor, ColumnOrigin::Column);
+        retry
+    }))
+}
+
+impl Shared {
+    /// 任一工作线程发现快照失效时同时停止两端，唤醒等待导航的界面。
+    fn fail(&self, path: &Path, error: io::Error) {
+        self.failure
+            .get_or_init(|| format!("无法继续读取 {}（{error}）", path.display()));
+        self.mailbox.lock().expect("请求邮箱已损坏").stop = true;
+        self.changed.notify_one();
+        (self.notify)();
+    }
+
+    /// 只在交付首个视口或首次导航确实需要索引后启动。每份快照至多分配一个扫描线程。
+    fn start_index(self: &Arc<Self>, document: Arc<Document>, path: &Path) -> io::Result<()> {
+        let worker = self.clone();
+        let path = path.to_owned();
+        thread::Builder::new()
+            .name("vast-index".into())
+            .spawn(move || {
+                if let Err(error) = worker.scan_document(&document) {
+                    worker.fail(&path, error);
+                }
+            })?;
+        Ok(())
+    }
+
+    /// 单线程顺序构建摘要，避免快速导航抢占索引。每块检查取消，按时间合并唤醒和重绘。
+    fn scan_document(&self, document: &Document) -> io::Result<()> {
+        let mut wake_at = Instant::now();
+        let mut repaint_at = wake_at;
+        loop {
+            let now = Instant::now();
+            let scanned = self.index.scanned();
+            let complete = scanned == document.len();
+            {
+                let mailbox = self.mailbox.lock().expect("请求邮箱已损坏");
+                if mailbox.stop {
+                    return Ok(());
+                }
+                if mailbox.wake_at_byte.is_some_and(|needed| scanned >= needed)
+                    && (complete || now >= wake_at)
+                {
+                    // 使用同一互斥锁与导航线程的条件等待配对，避免漏掉最后一次进度。
+                    self.changed.notify_one();
+                    wake_at = now + INDEX_WAKE_INTERVAL;
+                }
+            }
+            if complete || now >= repaint_at {
+                document.validate()?;
+                (self.notify)();
+                repaint_at = now + INDEX_REPAINT_INTERVAL;
+            }
+            if complete {
+                return Ok(());
+            }
+            self.index.scan_next(document)?;
+        }
+    }
+
+    fn run(self: &Arc<Self>, path: &Path) -> io::Result<()> {
+        let document = Arc::new(Document::open(path)?);
+        let length = document.len();
+        let line_number_digits = self.index.initial_line_number_digits(&document)?;
+        self.document_metrics.get_or_init(|| DocumentMetrics {
+            document: document.clone(),
+            line_number_digits,
+        });
+        let mut cache = PageCache::new(document.clone());
+        let mut anchor = 0;
+        let mut horizontal = HorizontalLayout::default();
+        let mut column = 0;
+        let mut pending_request: Option<Request> = None;
+        let mut known_line = None;
+        let mut opening_line_sample = None;
+        let mut pending_line_anchor = None;
+        let mut index_to_start = (self.index.scanned() < length).then(|| document.clone());
+        // 横向渐进测量可立即继续，依赖换行索引的请求等前缀推进后再试。
+        let mut retry_after = None;
+        loop {
+            let mut mailbox = self.mailbox.lock().expect("请求邮箱已损坏");
+            let (next, waiting, scanned) = loop {
+                if mailbox.stop {
+                    return Ok(());
+                }
+                let scanned = self.index.scanned();
+                let retry_ready = pending_request.is_some()
+                    && retry_after.is_none_or(|previous| scanned > previous || scanned == length);
+                if mailbox.request.is_some() || retry_ready {
+                    break (mailbox.request.take(), pending_request.take(), scanned);
+                }
+                if pending_line_anchor.is_some_and(|anchor| scanned >= anchor) {
+                    break (None, None, scanned);
+                }
+                mailbox.wake_at_byte = match (pending_request.as_ref(), pending_line_anchor) {
+                    (Some(_), _) => Some(scanned.saturating_add(1)),
+                    (None, anchor) => anchor,
+                };
+                mailbox = self.changed.wait(mailbox).expect("请求邮箱已损坏");
+                mailbox.wake_at_byte = None;
+            };
+            drop(mailbox);
+
+            // 等待行号的过程中，尺寸变化保留跳转目标，新的用户导航可以取消等待。
+            let request = match (next, waiting) {
+                (Some(mut next), Some(pending)) => {
+                    next.merge_waiting(pending);
+                    Some(next)
+                }
+                (next, pending) => next.or(pending),
+            };
+            if let Some(request) = request {
+                // 输入越界是可恢复错误，源文件或 I/O 错误则使整份快照失效。
+                let reply = match self.build_view(&document, &mut cache, anchor, &request) {
+                    Ok(None) => {
+                        retry_after = Some(scanned);
+                        None
+                    }
+                    Ok(Some(mut view)) => {
+                        anchor = view.anchor;
+                        view.first_line_number = match request.target {
+                            Some(Navigation::Line(line) | Navigation::ScrollToLine(line))
+                                if request.row_delta == 0 =>
+                            {
+                                Some(line)
+                            }
+                            _ => self.index.line_number_at(&document, anchor, known_line)?,
+                        };
+                        pending_line_anchor = match view.first_line_number {
+                            Some(number) => {
+                                known_line = Some((anchor, number));
+                                None
+                            }
+                            None => Some(anchor),
+                        };
+                        // 长行的下一行可能超出局部探测范围。已知位置直接补屏，
+                        // 前缀尚未扫到时先交付可读部分，继续对同一视口渐进补齐。
+                        if self.fill_indexed_rows(&document, &mut cache, &mut view, &request)? {
+                            retry_after = Some(scanned);
+                            pending_request =
+                                Some(Request::new(request.serial, request.rows, request.columns));
+                        }
+                        if anchor == 0 {
+                            // 首屏通常比文件末尾的残余几行更有代表性，复用它无需额外读盘。
+                            opening_line_sample = view.line_sample().or(opening_line_sample);
+                        } else if view.first_line_number.is_none() {
+                            view.estimated_first_line_number = self.index.estimate_line_number(
+                                anchor,
+                                opening_line_sample.or_else(|| view.line_sample()),
+                            )?;
+                        }
+                        if let Some(retry) = project_columns(
+                            &mut horizontal,
+                            &mut cache,
+                            &mut view,
+                            &request,
+                            column,
+                        )? {
+                            pending_request = Some(retry);
+                            retry_after = None;
+                        }
+                        column = view.horizontal_offset;
+                        Some(Ok(view))
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::InvalidInput => Some(Err(error)),
+                    Err(error) => return Err(error),
+                };
+                if let Some(reply) = reply {
+                    self.viewport_reads
+                        .store(cache.bytes_read(), Ordering::Relaxed);
+                    self.mailbox.lock().expect("结果邮箱已损坏").reply =
+                        Some((request.serial, reply));
+                    (self.notify)();
+                } else {
+                    pending_request = Some(request);
+                }
+            }
+            if let Some(snapshot) = index_to_start.take() {
+                self.start_index(snapshot, path)?;
+            }
+            if let Some(anchor) = pending_line_anchor
+                && self.index.scanned() >= anchor
+            {
+                document.validate()?;
+                if let Some(number) = self.index.line_number_at(&document, anchor, known_line)? {
+                    known_line = Some((anchor, number));
+                    self.mailbox.lock().expect("结果邮箱已损坏").resolved_line = known_line;
+                    pending_line_anchor = None;
+                    (self.notify)();
+                }
+            }
+        }
+    }
+
+    /// 扩展视口到指定行数。返回 true 表示仍有行需要等待稀疏索引。
+    fn fill_indexed_rows(
+        &self,
+        document: &Document,
+        cache: &mut PageCache,
+        view: &mut View,
+        request: &Request,
+    ) -> io::Result<bool> {
+        let rows = crate::viewport::visible_row_count(request.rows);
+        while view.rows.len() < rows {
+            let Some(last) = view.rows.last().filter(|row| row.continues_right) else {
+                break;
+            };
+            if self.navigation_waiting() {
+                break;
+            }
+            let Some(next) = self.index.move_lines(document, last.start, 1)? else {
+                return Ok(true);
+            };
+            if next <= last.start {
+                break;
+            }
+            let remaining = rows - view.rows.len();
+            let extra = load_exact_view(cache, next, remaining, request.columns)?;
+            view.rows.extend(extra.rows);
+        }
+        Ok(false)
+    }
+
+    fn build_view(
+        &self,
+        document: &Document,
+        cache: &mut PageCache,
+        current: u64,
+        request: &Request,
+    ) -> io::Result<Option<View>> {
+        let mut anchor = match request.target {
+            Some(
+                Navigation::Line(line)
+                | Navigation::ScrollToLine(line)
+                | Navigation::CenterLine(line),
+            ) => match self.index.locate(document, line)? {
+                Some(offset) => offset,
+                None => return Ok(None),
+            },
+            Some(
+                Navigation::Byte(offset)
+                | Navigation::ScrollToByte(offset)
+                | Navigation::CenterByte(offset),
+            ) if offset > document.len() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "字节位置超出文件范围",
+                ));
+            }
+            Some(Navigation::Byte(offset) | Navigation::CenterByte(offset)) => offset,
+            Some(Navigation::ScrollToByte(offset)) => {
+                crate::viewport::scroll_anchor(cache, offset)?
+            }
+            _ => current,
+        };
+        document.validate()?;
+        if matches!(
+            request.target,
+            Some(Navigation::CenterByte(_) | Navigation::CenterLine(_))
+        ) {
+            let target = crate::viewport::aligned(cache, anchor)?;
+            let above = crate::viewport::rows_above_target(cache, target, request.rows)?;
+            anchor = if above == 0 {
+                crate::viewport::scroll_anchor(cache, target)?
+            } else {
+                let (nearby, needs_index) = move_rows(cache, target, -above)?;
+                if needs_index {
+                    // 大文件未索引到目标时，也立即呈现已找到的上文和目标字节。
+                    self.index
+                        .move_lines(document, target, -above)?
+                        .unwrap_or(nearby)
+                } else {
+                    nearby
+                }
+            };
+        }
+        if matches!(request.target, Some(Navigation::Byte(_))) {
+            let initial = load_view(cache, anchor, request.rows, request.columns)?;
+            if request.row_delta == 0 {
+                return Ok(Some(initial));
+            }
+            anchor = initial.anchor;
+        }
+        if request.row_delta != 0 {
+            let (nearby, needs_index) = move_rows(cache, anchor, request.row_delta)?;
+            anchor = if needs_index {
+                match self.index.move_lines(document, anchor, request.row_delta)? {
+                    // 最后一行中的水平片段向下滚动时应停在原处，不能倒退到行首。
+                    Some(offset) if request.row_delta > 0 && offset <= anchor => anchor,
+                    Some(offset) => offset,
+                    None => return Ok(None),
+                }
+            } else {
+                nearby
+            };
+        }
+        load_exact_view(cache, anchor, request.rows, request.columns).map(Some)
+    }
+
+    fn navigation_waiting(&self) -> bool {
+        let mailbox = self.mailbox.lock().expect("请求邮箱已损坏");
+        mailbox.stop || mailbox.request.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_scroll_keeps_unfinished_steps_and_an_absolute_jump_supersedes_them() {
+        let mut first = Request::new(1, 12, 60);
+        first.push(Navigation::Rows(1));
+        let mut next = Request::new(2, 12, 60);
+        next.push(Navigation::Rows(3));
+        next.merge_waiting(first);
+        assert_eq!(next.row_delta, 4);
+        let mut jump = Request::new(3, 12, 60);
+        jump.push(Navigation::Byte(400));
+        jump.merge_waiting(next);
+        assert_eq!(jump.target, Some(Navigation::Byte(400)));
+        assert_eq!(jump.row_delta, 0);
+    }
+}

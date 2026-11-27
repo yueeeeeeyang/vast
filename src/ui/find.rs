@@ -1,0 +1,328 @@
+//! 非模态查找。每次提交绑定查询文字和匹配模式，输入停顿后自动更新。
+
+mod repeat;
+mod toolbar;
+
+use std::{ops::Range, time::Duration};
+
+use eframe::egui::{self, Align2, Key, Vec2};
+use vast::{SearchCounts, SearchOptions, SearchStatus, Session};
+
+use toolbar::{Counter, Toolbar, mode_button};
+
+const TYPE_DELAY: Duration = Duration::from_millis(180);
+const FIELD_ID: &str = "查找文字";
+pub(super) const AREA_ID: &str = "查找浮层";
+
+#[derive(Default)]
+pub(super) struct FindBar {
+    query: String,
+    pub(super) hit: Option<Range<u64>>,
+    options: SearchOptions,
+    search_at: Option<f64>,
+    offer_wrap: bool,
+    start_error: Option<String>,
+    needs_focus: bool,
+    at_bottom: bool,
+    bounds: Option<egui::Rect>,
+    enter_repeat: repeat::EnterRepeat,
+}
+
+pub(super) enum Action {
+    None,
+    Reveal(u64),
+    Close,
+}
+
+/// 只观察按下时的事件坐标，保留同一次点击供正文、滚动条或右键菜单处理。
+fn pressed_outside(ctx: &egui::Context, rect: egui::Rect) -> bool {
+    ctx.input(|input| {
+        input.raw.events.iter().any(|event| match event {
+            egui::Event::PointerButton {
+                pos, pressed: true, ..
+            }
+            | egui::Event::Touch {
+                pos,
+                phase: egui::TouchPhase::Start,
+                ..
+            } => !rect.contains(*pos),
+            _ => false,
+        })
+    })
+}
+
+impl FindBar {
+    /// 将焦点交给搜索框。首次显示时 egui 可能仍在测量浮层尺寸。
+    pub(super) fn focus(&mut self, ctx: &egui::Context) {
+        self.needs_focus = true;
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(FIELD_ID)));
+    }
+
+    /// 浮层消失时释放键盘焦点，使方向键可直接再次滚动正文。
+    pub(super) fn surrender_focus(ctx: &egui::Context) {
+        ctx.memory_mut(|memory| memory.surrender_focus(egui::Id::new(FIELD_ID)));
+    }
+
+    /// 命中被浮层盖住时切换到另一端，仍为正文保留全部显示行。
+    pub(super) fn avoid_covering(&mut self, ctx: &egui::Context) {
+        self.at_bottom = !self.at_bottom;
+        ctx.request_repaint();
+    }
+
+    /// 绘制靠右的查找框。current 是新查询的正文起点，返回本帧唯一的导航或关闭动作。
+    pub(super) fn show(
+        &mut self,
+        ctx: &egui::Context,
+        session: &mut Session,
+        current: u64,
+    ) -> Action {
+        // 按下时用户看到的是上一帧的位置，浮层即将避让命中时也按该位置命中测试。
+        if self.bounds.is_some_and(|rect| pressed_outside(ctx, rect)) {
+            return Action::Close;
+        }
+        let (anchor, inset) = if self.at_bottom {
+            (Align2::RIGHT_BOTTOM, -20.0)
+        } else {
+            (Align2::RIGHT_TOP, 10.0)
+        };
+        let output = egui::Area::new(egui::Id::new(AREA_ID))
+            .pivot(anchor)
+            .anchor(anchor, Vec2::new(-16.0, inset))
+            .movable(false)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(6)
+                    .corner_radius(9)
+                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 3],
+                        blur: 12,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(if ui.visuals().dark_mode {
+                            48
+                        } else {
+                            22
+                        }),
+                    })
+                    .show(ui, |ui| self.controls(ui, session, current))
+                    .inner
+            });
+        let rect = output.response.rect;
+        if self.bounds.replace(rect).is_none() && pressed_outside(ctx, rect) {
+            return Action::Close;
+        }
+        output.inner
+    }
+
+    /// 先处理修改和提交，再领取结果，避免旧命中在用户修改输入的同一帧触发跳转。
+    fn controls(&mut self, ui: &mut egui::Ui, session: &mut Session, current: u64) -> Action {
+        ui.set_max_width((ui.ctx().content_rect().width() - 36.0).max(1.0));
+        let bar = Toolbar::layout(ui, session.length().unwrap_or(0));
+        if self.needs_focus && ui.is_visible() {
+            ui.memory_mut(|memory| memory.request_focus(egui::Id::new(FIELD_ID)));
+            self.needs_focus = false;
+        }
+        let field = bar.text_edit(ui, &mut self.query);
+        let case_clicked = mode_button(
+            ui,
+            bar.case_button,
+            "Aa",
+            "区分大小写",
+            self.options.case_sensitive,
+        )
+        .clicked();
+        let regex_clicked = mode_button(
+            ui,
+            bar.regex_button,
+            ".*",
+            "使用正则表达式",
+            self.options.regex,
+        )
+        .clicked();
+        let mode_changed = case_clicked || regex_clicked;
+        if case_clicked {
+            self.options.case_sensitive = !self.options.case_sensitive;
+        }
+        if regex_clicked {
+            self.options.regex = !self.options.regex;
+        }
+        let now = ui.input(|i| i.time);
+        let origin = self
+            .hit
+            .as_ref()
+            .filter(|_| mode_changed)
+            .map_or(current, |hit| hit.start);
+        if field.changed() || mode_changed {
+            self.enter_repeat.reset();
+            session.cancel_search();
+            self.hit = None;
+            self.start_error = None;
+            self.offer_wrap = false;
+            self.search_at = (!self.query.is_empty()).then_some(now + TYPE_DELAY.as_secs_f64());
+        }
+        let status = session.search_status();
+        let wrap = status == SearchStatus::NotFound && self.offer_wrap;
+        let awaiting_hit = matches!(status, SearchStatus::Found(_)) && self.hit.is_none();
+        let enabled = !self.query.is_empty()
+            && !matches!(status, SearchStatus::Running { .. })
+            && !awaiting_hit;
+        // 输入法确认候选字时文本框仍有焦点，这次回车只交给文本输入。
+        let navigation_counts = session.search_counts();
+        let only_hit = navigation_counts.current == Some(1) && navigation_counts.total == Some(1);
+        let repeat_ready = !session.is_loading()
+            && (self.hit.is_some() && matches!(status, SearchStatus::Found(_)) && !only_hit
+                || wrap && navigation_counts.total != Some(0));
+        let enter = self
+            .enter_repeat
+            .advance(ui.ctx(), !field.has_focus(), repeat_ready);
+        let due = self.search_at.is_some_and(|at| at <= now);
+        if enabled && (enter.is_some() || due || mode_changed) {
+            let repeat_wrap = enter == Some(repeat::Advance::Repeat)
+                && navigation_counts.current.is_some()
+                && navigation_counts.current == navigation_counts.total;
+            let start = if wrap || repeat_wrap {
+                0
+            } else {
+                self.hit.as_ref().map_or(origin, |hit| hit.end)
+            };
+            // 文件末尾的零宽匹配也能继续查找，即使文档长度为零。
+            self.offer_wrap = start != 0 || self.hit.is_some();
+            self.hit = None;
+            self.search_at = None;
+            self.start_error = session
+                .start_search(&self.query, start, self.options)
+                .err()
+                .map(|e| e.to_string());
+            if enter.is_some() || mode_changed {
+                field.request_focus();
+            }
+        } else if mode_changed || field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            field.request_focus();
+        }
+        if let Some(at) = self.search_at {
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64((at - now).max(0.0)));
+        }
+        let status = session.search_status();
+        let counts = session.search_counts();
+        let counter = count_display(
+            &counts,
+            &status,
+            self.search_at.is_some(),
+            self.query.is_empty() || self.start_error.is_some(),
+        );
+        let hint = match status {
+            SearchStatus::Running { scanned, total } => format!("已扫描 {scanned} / {total} 字节"),
+            _ => "当前命中序号 / 全文命中总数".to_owned(),
+        };
+        bar.show_count(ui, counter, &hint);
+        if let Some(error) = &self.start_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+            return Action::None;
+        }
+        match status {
+            SearchStatus::Found(range) if self.hit.is_none() => {
+                let offset = range.start;
+                self.hit = Some(range);
+                return Action::Reveal(offset);
+            }
+            SearchStatus::NotFound => {
+                ui.weak(if self.offer_wrap {
+                    "已到末尾，按 Enter 从头查找"
+                } else {
+                    "未找到匹配"
+                });
+            }
+            SearchStatus::Failed(error) => {
+                self.hit = None;
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            _ => {}
+        }
+        Action::None
+    }
+}
+
+/// 区分等待输入、正在统计和已完成，只有实际进行中的统计才显示加载动画。
+fn count_display(
+    counts: &SearchCounts,
+    status: &SearchStatus,
+    pending: bool,
+    inactive: bool,
+) -> Counter {
+    if inactive || pending || matches!(status, SearchStatus::Idle | SearchStatus::Failed(_)) {
+        return Counter {
+            text: "— / —".to_owned(),
+            loading: false,
+        };
+    }
+    if counts.total == Some(0) {
+        return Counter {
+            text: "0 / 0".to_owned(),
+            loading: false,
+        };
+    }
+    let current = if matches!(status, SearchStatus::Found(_)) {
+        counts
+            .current
+            .map_or_else(|| "—".to_owned(), |number| number.to_string())
+    } else {
+        "—".to_owned()
+    };
+    match counts.total {
+        Some(total) => Counter {
+            text: format!("{current} / {total}"),
+            loading: false,
+        },
+        None => Counter {
+            text: format!("{current} /"),
+            loading: true,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spinner_tracks_background_counting_independently_of_navigation() {
+        let unknown = SearchCounts::default();
+        let running = SearchStatus::Running {
+            scanned: 42,
+            total: 100,
+        };
+        for status in [
+            &running,
+            &SearchStatus::NotFound,
+            &SearchStatus::Found(4..7),
+        ] {
+            let counter = count_display(&unknown, status, false, false);
+            assert!(counter.loading);
+            assert_eq!(counter.text, "— /");
+        }
+        for (status, pending, inactive) in [
+            (SearchStatus::Idle, false, false),
+            (
+                SearchStatus::Failed("无法读取文件".to_owned()),
+                false,
+                false,
+            ),
+            (running.clone(), true, false),
+            (running, false, true),
+        ] {
+            let counter = count_display(&unknown, &status, pending, inactive);
+            assert!(!counter.loading);
+            assert_eq!(counter.text, "— / —");
+        }
+        let counts = SearchCounts {
+            current: None,
+            total: Some(0),
+        };
+        let empty = count_display(&counts, &SearchStatus::NotFound, false, false);
+        assert!(!empty.loading);
+        assert_eq!(empty.text, "0 / 0");
+    }
+}

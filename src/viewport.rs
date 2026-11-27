@@ -1,0 +1,549 @@
+//! 只在文档锚点附近寻找行界和解码，超长行的水平片段也具有独立的字节起点。
+
+mod horizontal;
+use crate::document::PageCache;
+use crate::encoding::{self, OffsetMap};
+use crate::position::{DocumentOffset, WindowOffset};
+pub(crate) use horizontal::HorizontalLayout;
+use memchr::{memchr2, memrchr2};
+use std::{io, ops::Range};
+
+// 无索引的局部行导航只探测邻近区间，防止无换行输入把一次滚轮事件变成全文扫描。
+const LINE_PROBE: usize = 64 * 1024;
+const MAX_ROWS: usize = 512;
+const MAX_COLUMNS: usize = 2048;
+const UTF8_CONTEXT: usize = 4;
+
+/// 固定单次视口的行数预算，索引补屏与首次排版使用同一上限。
+pub(crate) fn visible_row_count(rows: usize) -> usize {
+    rows.clamp(1, MAX_ROWS)
+}
+
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub start: u64,
+    pub text: String,
+    /// 完整显示列右侧的首个字形，只用于填充视口边缘的剩余像素。
+    pub right_preview: Option<char>,
+    pub continues_left: bool,
+    pub continues_right: bool,
+    /// 本行已经发现的可浏览列宽，供界面按实际显示的行拓展横向范围。
+    pub width_columns: u64,
+    pub invalid: Vec<Range<u64>>,
+    pub leading_clip: usize,
+    // 垂直行锚点和初始宽度测量独立于随后投影得到的显示片段。
+    origin: u64,
+    source_continues_left: bool,
+    end: Option<u64>,
+    measured_bytes: usize,
+    measured_width: u64,
+    map: OffsetMap,
+    line_break_bytes: usize,
+    // 片段右侧的半个字形或行尾换行也能命中，两者都未写入 text。
+    edge_bytes: usize,
+    edge_columns: usize,
+}
+
+impl Row {
+    /// 将显示片段内的 UTF-8 边界映射回文档；位于展示替换符内部或越界时返回空。
+    pub fn document_offset(&self, offset: WindowOffset) -> Option<DocumentOffset> {
+        self.map.document_offset(self.start, &self.text, offset)
+    }
+
+    /// 返回本片段覆盖的文档字节及对应显示列，均为半开区间。片段外或空范围返回空。
+    pub fn project_range(&self, range: &Range<u64>) -> Option<(Range<u64>, Range<usize>)> {
+        let text_end = self.document_offset(WindowOffset(self.text.len()))?.0;
+        let covered = range.start.max(self.start)..range.end.min(text_end + self.edge_bytes as u64);
+        if covered.is_empty() {
+            return None;
+        }
+        let mut matched: Option<Range<usize>> = None;
+        let mut source_start = self.start;
+        let mut unit_column = 0;
+        let mut column = 0;
+        let mut base = 0..1;
+        for (at, glyph) in self.text.char_indices() {
+            column += encoding::display_columns(glyph);
+            let Some(end) = self.document_offset(WindowOffset(at + glyph.len_utf8())) else {
+                // 一个制表符的中间空格没有源字节边界，等到最后一个空格再处理。
+                continue;
+            };
+            if column > unit_column {
+                base = unit_column..column;
+            }
+            if range.start < end.0 && source_start < range.end {
+                // 零宽组合符覆盖前一个基字符的显示格。
+                matched.get_or_insert_with(|| base.clone()).end = base.end;
+            }
+            if end.0 >= range.end {
+                return matched.map(|columns| (covered, columns));
+            }
+            source_start = end.0;
+            unit_column = column;
+        }
+        if self.edge_bytes > 0 && range.end > text_end {
+            if self.edge_columns > 0 {
+                base = column..column + self.edge_columns;
+            }
+            matched.get_or_insert_with(|| base.clone()).end = base.end;
+        }
+        matched.map(|columns| (covered, columns))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct View {
+    pub anchor: u64,
+    /// 顶行的一基逻辑行号，横向裁切保留此值。前缀尚未索引时为空。
+    pub first_line_number: Option<u64>,
+    /// 未确认前缀时的顶行估计值，仅用于带近似标记的显示，不参与定位。
+    pub estimated_first_line_number: Option<u64>,
+    pub rows: Vec<Row>,
+    pub horizontal_offset: u64,
+    /// 此会话已读取行的最大列宽减去当前视口宽度；包含为滚动预读的行。
+    pub horizontal_max: u64,
+    pub horizontal_pending: bool,
+}
+
+impl View {
+    /// 从完整行首之间取得字节数和换行数。行内起点和横向裁切偏移不能用于估算行距。
+    pub(crate) fn line_sample(&self) -> Option<(u64, u64)> {
+        let rows = match self.rows.split_first()? {
+            (first, rest) if first.source_continues_left => rest,
+            _ => &self.rows,
+        };
+        let bytes = rows.last()?.origin.checked_sub(rows.first()?.origin)?;
+        (bytes > 0).then_some((bytes, (rows.len() - 1) as u64))
+    }
+}
+
+/// 在文档中确定可解码的字符起点，CRLF 中的 LF 与前方 CR 属于同一个换行。
+pub(crate) fn aligned(cache: &mut PageCache, anchor: u64) -> io::Result<u64> {
+    let anchor = anchor.min(cache.len());
+    let base = anchor.saturating_sub(UTF8_CONTEXT as u64);
+    let bytes = cache.read(base, 2 * UTF8_CONTEXT)?;
+    let mut at = encoding::unit_start(&bytes, (anchor - base) as usize);
+    if at > 0 && bytes.get(at) == Some(&b'\n') && bytes[at - 1] == b'\r' {
+        at -= 1;
+    }
+    Ok(base + at as u64)
+}
+
+/// 计算目标上方应展示的行数。预读行不占屏幕，遇到文件尾时用上文补满余下空间。
+pub(crate) fn rows_above_target(
+    cache: &mut PageCache,
+    target: u64,
+    requested_rows: usize,
+) -> io::Result<i32> {
+    let visible = visible_row_count(requested_rows).saturating_sub(1).max(1);
+    let above = (visible - 1) / 2;
+    let mut position = target;
+    let mut window = LineWindow::new(cache, target)?;
+    for remaining in (above + 1..visible).rev() {
+        let (line, next) = window.line(cache, position)?;
+        match next {
+            Some(next) => position = next,
+            None if position + line.len() as u64 == cache.len() => return Ok(remaining as i32),
+            // 超长行的末尾超出本次探测范围，按常规中点立即展示目标。
+            None => break,
+        }
+    }
+    Ok(above as i32)
+}
+
+/// 纵条的字节目标只决定顶行。若局部找不到行首，直接以可解码片段为基准，保证远跳有界。
+pub(crate) fn scroll_anchor(cache: &mut PageCache, target: u64) -> io::Result<u64> {
+    let target = aligned(cache, target)?;
+    let base = target.saturating_sub(LINE_PROBE as u64);
+    let prefix = cache.read(base, (target - base) as usize)?;
+    Ok(memrchr2(b'\r', b'\n', &prefix)
+        .map(|end| base + end as u64 + 1)
+        .unwrap_or(if base == 0 { 0 } else { target }))
+}
+
+/// 从任意文档字节生成视口。目标所在行的前缀能够容纳时，连同行首一起显示。
+pub(crate) fn load_view(
+    cache: &mut PageCache,
+    anchor: u64,
+    rows: usize,
+    columns: usize,
+) -> io::Result<View> {
+    let columns = columns.clamp(1, MAX_COLUMNS);
+    let anchor = aligned(cache, anchor)?;
+    // 每列最多容纳两个零宽或普通字符，每个 UTF-8 标量最多占四个字节。
+    let base = anchor.saturating_sub((8 * columns + UTF8_CONTEXT) as u64);
+    let at = (anchor - base) as usize;
+    let context = cache.read(base, at + UTF8_CONTEXT)?;
+    let start = memrchr2(b'\r', b'\n', &context[..at])
+        .map(|i| i + 1)
+        .or((base == 0).then_some(0));
+    let visible_start = if anchor == cache.len() || encoding::break_width(&context, at) > 0 {
+        encoding::suffix_start(&context, at, columns)
+    } else if let Some(start) = start {
+        let visible = encoding::prefix_length(&context[start..], columns);
+        if start + visible > at { start } else { at }
+    } else {
+        at
+    };
+    load_exact_view(cache, base + visible_start as u64, rows, columns)
+}
+
+/// 从已选定的水平片段或行首构建视口。存储失效或读取失败沿调用栈返回。
+pub(crate) fn load_exact_view(
+    cache: &mut PageCache,
+    anchor: u64,
+    rows: usize,
+    columns: usize,
+) -> io::Result<View> {
+    let rows = visible_row_count(rows);
+    let columns = columns.clamp(1, MAX_COLUMNS);
+    let anchor = aligned(cache, anchor)?;
+    let continues_left =
+        anchor > 0 && !matches!(cache.read(anchor - 1, 1)?.first(), Some(b'\n' | b'\r'));
+    let mut view = View {
+        anchor,
+        first_line_number: (anchor == 0).then_some(1),
+        estimated_first_line_number: None,
+        rows: Vec::with_capacity(rows),
+        horizontal_offset: 0,
+        horizontal_max: 0,
+        horizontal_pending: false,
+    };
+    let mut position = anchor;
+    let mut window = LineWindow::new(cache, anchor)?;
+    for row_number in 0..rows {
+        let (line, next) = window.line(cache, position)?;
+        let shown = encoding::prefix_length(line, columns);
+        let decoded = encoding::decode(&line[..shown], position, 0);
+        let end = position + line.len() as u64;
+        let line_break_bytes = next.map_or(0, |next| (next - end) as usize);
+        let (right_preview, edge_bytes, edge_columns) =
+            encoding::preview_glyph(&line[shown..], decoded.end_column, line_break_bytes);
+        let end = (next.is_some() || end == cache.len()).then_some(end);
+        // 已经读到普通长行的行尾时，一次测准宽度，拖动滚动条即可抵达末列。
+        let measure_limit = if end.is_some() && line.len() <= 16 * 1024 {
+            line.len()
+        } else {
+            (columns * 4)
+                .max(512)
+                .min(
+                    line.len()
+                        .saturating_sub(if end.is_none() { UTF8_CONTEXT } else { 0 }),
+                )
+        };
+        let (measured_bytes, measured_width) = encoding::measure(line, measure_limit, 0, u64::MAX);
+        view.rows.push(Row {
+            width_columns: 0,
+            origin: position,
+            source_continues_left: row_number == 0 && continues_left,
+            end,
+            measured_bytes,
+            measured_width,
+            leading_clip: 0,
+            start: position,
+            text: decoded.text,
+            right_preview,
+            line_break_bytes,
+            edge_bytes,
+            edge_columns,
+            continues_left: row_number == 0 && continues_left,
+            continues_right: shown < line.len()
+                || (next.is_none() && position + (line.len() as u64) < cache.len()),
+            invalid: decoded.invalid,
+            map: decoded.map,
+        });
+        let Some(next) = next else {
+            break;
+        };
+        position = next;
+    }
+    Ok(view)
+}
+
+/// 多行共用一次局部读取，末字节用作换行前瞻，避免把跨窗口的 CRLF 拆成两行。
+struct LineWindow {
+    base: u64,
+    bytes: Vec<u8>,
+}
+
+impl LineWindow {
+    fn new(cache: &mut PageCache, position: u64) -> io::Result<Self> {
+        Ok(Self {
+            base: position,
+            bytes: cache.read(position, LINE_PROBE + 1)?,
+        })
+    }
+
+    /// 返回这一行当前能读到的有限前缀，以及已查明的下一行逻辑起点。
+    fn line<'a>(
+        &'a mut self,
+        cache: &mut PageCache,
+        position: u64,
+    ) -> io::Result<(&'a [u8], Option<u64>)> {
+        let mut at = (position - self.base) as usize;
+        let mut limit = self.probe_limit(cache.len());
+        if at > 0
+            && self.base + (self.bytes.len() as u64) < cache.len()
+            && (at >= limit || memchr2(b'\r', b'\n', &self.bytes[at..limit]).is_none())
+        {
+            *self = Self::new(cache, position)?;
+            at = 0;
+            limit = self.probe_limit(cache.len());
+        }
+        let prefix = &self.bytes[at..limit];
+        if let Some(end) = memchr2(b'\r', b'\n', prefix) {
+            let width = encoding::break_width(&self.bytes, at + end);
+            return Ok((&prefix[..end], Some(position + (end + width) as u64)));
+        }
+        Ok((prefix, None))
+    }
+
+    fn probe_limit(&self, length: u64) -> usize {
+        self.bytes.len() - usize::from(self.base + (self.bytes.len() as u64) < length)
+    }
+}
+
+/// 沿邻近行界移动并返回锚点；第二个值表示遇到超长行，需要从原请求通过行索引补齐。
+pub(crate) fn move_rows(cache: &mut PageCache, anchor: u64, delta: i32) -> io::Result<(u64, bool)> {
+    let mut position = aligned(cache, anchor)?;
+    let steps = delta.unsigned_abs();
+    // 合并后的快速滚动可能跨越数千行，交由稀疏索引精确完成。
+    if steps > MAX_ROWS as u32 {
+        return Ok((position, true));
+    }
+    if delta > 0 {
+        let mut window = LineWindow::new(cache, position)?;
+        for _ in 0..steps {
+            let (prefix, next) = window.line(cache, position)?;
+            let Some(next) = next else {
+                return Ok((position, position + (prefix.len() as u64) < cache.len()));
+            };
+            position = next;
+        }
+    } else if delta < 0 {
+        let mut end = position;
+        let mut base = end.saturating_sub(LINE_PROBE as u64);
+        let mut bytes = cache.read(base, (end - base) as usize)?;
+        for _ in 0..steps {
+            let mut at = (position - base) as usize;
+            // 若已走到当前探测块前端，用锚点重新定位，避免漏掉跨块的前一行。
+            if base > 0 && end != position && previous_start(&bytes[..at], base).is_none() {
+                end = position;
+                base = end.saturating_sub(LINE_PROBE as u64);
+                bytes = cache.read(base, (end - base) as usize)?;
+                at = bytes.len();
+            }
+            let Some(previous) = previous_start(&bytes[..at], base) else {
+                return Ok((position, true));
+            };
+            if previous == position {
+                break;
+            }
+            position = previous;
+        }
+    }
+    Ok((position, false))
+}
+
+/// 给定锚点之前的字节，先跨过当前行开头，再定位前一行开头。
+fn previous_start(prefix: &[u8], base: u64) -> Option<u64> {
+    let Some(mut separator) = memrchr2(b'\r', b'\n', prefix) else {
+        return (base == 0).then_some(0);
+    };
+    if separator > 0 && prefix[separator] == b'\n' && prefix[separator - 1] == b'\r' {
+        separator -= 1;
+    }
+    memrchr2(b'\r', b'\n', &prefix[..separator])
+        .map(|prev| base + (prev + 1) as u64)
+        .or((base == 0).then_some(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::Document;
+    use std::{
+        io::{Seek, SeekFrom, Write},
+        sync::Arc,
+    };
+    use tempfile::NamedTempFile;
+
+    fn setup(bytes: &[u8]) -> (NamedTempFile, PageCache) {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(bytes).unwrap();
+        let cache = PageCache::new(Arc::new(Document::open(file.path()).unwrap()));
+        (file, cache)
+    }
+
+    #[test]
+    fn jumps_scrolls_and_preserves_empty_lines() {
+        let (_file, mut cache) = setup("α\r\n中\r\n\nB\rC\n".as_bytes());
+        let view = load_view(&mut cache, 5, 10, 12).unwrap();
+        assert_eq!(view.anchor, 4);
+        assert_eq!(
+            view.rows
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<Vec<_>>(),
+            ["中", "", "B", "C", ""]
+        );
+        assert_eq!(move_rows(&mut cache, 0, 3).unwrap(), (10, false));
+        assert_eq!(move_rows(&mut cache, 10, -3).unwrap(), (0, false));
+        assert_eq!(load_view(&mut cache, 3, 1, 10).unwrap().anchor, 0);
+        let eof = cache.len();
+        assert_eq!(load_view(&mut cache, eof, 5, 10).unwrap().rows[0].text, "");
+        let (_file, mut empty) = setup(b"");
+        assert_eq!(load_view(&mut empty, 10, 12, 80).unwrap().rows[0].text, "");
+    }
+
+    #[test]
+    fn jumps_to_every_byte_including_malformed_utf8_and_maps_source_offsets() {
+        let (_file, mut cache) = setup(b"head\n\xE2\x82X\t\xf0\x9f\x98\x80\n");
+        let view = load_view(&mut cache, 6, 1, 30).unwrap();
+        let row = &view.rows[0];
+        assert_eq!(row.start, 5);
+        assert_eq!(row.text, "�X  😀");
+        assert_eq!(row.invalid, vec![5..7]);
+        assert_eq!(
+            row.document_offset(WindowOffset(3)),
+            Some(DocumentOffset(7))
+        );
+        let length = cache.len();
+        for target in 0..length {
+            let window = load_view(&mut cache, target, 1, 3).unwrap();
+            let row = &window.rows[0];
+            let end = row.document_offset(WindowOffset(row.text.len())).unwrap().0;
+            assert!(row.start <= target && target <= end);
+        }
+    }
+
+    #[test]
+    fn projects_source_matches_over_tabs_wide_and_zero_width_glyphs() {
+        let mut bytes = "A\t中\u{301}".as_bytes().to_vec();
+        bytes.extend_from_slice(b"\xffx\r\n\nz");
+        let (_file, mut cache) = setup(&bytes);
+        let view = load_view(&mut cache, 0, 3, 20).unwrap();
+        let row = &view.rows[0];
+        assert_eq!(row.project_range(&(1..2)), Some((1..2, 1..4)));
+        assert_eq!(row.project_range(&(2..5)), Some((2..5, 4..6)));
+        assert_eq!(row.project_range(&(5..7)), Some((5..7, 4..6)));
+        assert_eq!(row.project_range(&(7..9)), Some((7..9, 6..8)));
+        assert_eq!(row.project_range(&(10..11)), Some((10..11, 8..9)));
+        let across = 8..13;
+        assert_eq!(row.project_range(&across), Some((8..11, 7..9)));
+        assert_eq!(view.rows[1].project_range(&across), Some((11..12, 0..1)));
+        assert_eq!(view.rows[2].project_range(&across), Some((12..13, 0..1)));
+        assert_eq!(row.project_range(&(11..12)), None);
+        assert_eq!(row.project_range(&(1..1)), None);
+        assert_eq!(view.rows[2].project_range(&(13..14)), None);
+    }
+
+    #[test]
+    fn projects_partial_matches_at_both_horizontal_edges() {
+        let (_file, mut cache) = setup("ab\t中xyz\nq\n".as_bytes());
+        let mut view = load_exact_view(&mut cache, 0, 3, 3).unwrap();
+        let row = &view.rows[0];
+        // 只画得下制表符的一部分，仍按其完整列宽裁切。
+        assert_eq!(row.project_range(&(1..6)), Some((1..3, 1..4)));
+        let mut layout = HorizontalLayout::default();
+        layout.project(&mut cache, &mut view, Some(3), 3).unwrap();
+        let row = &view.rows[0];
+        assert_eq!((row.text.as_str(), row.leading_clip), ("  中", 1));
+        assert_eq!(row.project_range(&(1..7)), Some((2..7, 0..5)));
+        assert_eq!(row.project_range(&(0..2)), None);
+        // 短行的换行已随横滚离开视口。
+        assert_eq!(view.rows[1].project_range(&(11..12)), None);
+        layout.project(&mut cache, &mut view, Some(5), 3).unwrap();
+        let row = &view.rows[0];
+        assert_eq!(row.leading_clip, 1);
+        assert_eq!(row.project_range(&(3..6)), Some((3..6, 0..2)));
+    }
+
+    #[test]
+    fn requests_the_index_only_when_a_row_exceeds_the_local_probe() {
+        let mut bytes = b"short\n".to_vec();
+        bytes.resize(3 * LINE_PROBE, b'x');
+        bytes.extend_from_slice(b"\nlast");
+        let (_file, mut cache) = setup(&bytes);
+        assert_eq!(move_rows(&mut cache, 0, 2).unwrap(), (6, true));
+        assert_eq!(
+            move_rows(&mut cache, 0, (MAX_ROWS + 1) as i32).unwrap(),
+            (0, true)
+        );
+        let last = 3 * LINE_PROBE as u64 + 1;
+        assert_eq!(move_rows(&mut cache, last, -1).unwrap(), (last, true));
+        assert_eq!(move_rows(&mut cache, last, 1).unwrap(), (last, false));
+        assert_eq!(move_rows(&mut cache, 0, -1).unwrap(), (0, false));
+    }
+
+    #[test]
+    fn preserves_crlf_at_the_last_probe_byte() {
+        let mut bytes = vec![b'x'; LINE_PROBE - 1];
+        bytes.extend_from_slice(b"\r\nnext\n");
+        let (_file, mut cache) = setup(&bytes);
+        let view = load_exact_view(&mut cache, 0, 3, 8).unwrap();
+        assert_eq!(view.rows.len(), 3);
+        assert_eq!(view.rows[1].text, "next");
+        assert_eq!(view.rows[2].text, "");
+        assert_eq!(
+            move_rows(&mut cache, 0, 2).unwrap(),
+            (bytes.len() as u64, false)
+        );
+    }
+
+    #[test]
+    fn samples_only_complete_line_intervals_independent_of_horizontal_clipping() {
+        let (_file, mut cache) = setup("abcdef\r\n甲\n\nzz".as_bytes());
+        let mut whole = load_exact_view(&mut cache, 0, 4, 1).unwrap();
+        assert_eq!(whole.line_sample(), Some((13, 3)));
+        HorizontalLayout::default()
+            .project(&mut cache, &mut whole, Some(2), 1)
+            .unwrap();
+        assert_eq!(whole.line_sample(), Some((13, 3)));
+        let fragment = load_exact_view(&mut cache, 4, 3, 1).unwrap();
+        assert_eq!(fragment.line_sample(), Some((4, 1)));
+        let single = load_exact_view(&mut cache, 4, 2, 1).unwrap();
+        assert_eq!(single.line_sample(), None);
+    }
+
+    #[test]
+    fn clips_wide_rows_and_keeps_horizontal_offsets() {
+        let (_file, mut cache) = setup("一二三四五六\n尾".as_bytes());
+        let first = load_view(&mut cache, 0, 2, 4).unwrap();
+        assert_eq!(first.rows[0].text, "一二");
+        assert!(first.rows[0].continues_right);
+        let mut second = first;
+        HorizontalLayout::default()
+            .project(&mut cache, &mut second, Some(2), 4)
+            .unwrap();
+        assert_eq!(second.rows[0].text, "二三");
+        assert!(second.rows[0].continues_left);
+        assert_eq!(second.anchor, 0);
+        let jump = load_view(&mut cache, 7, 1, 4).unwrap();
+        assert_eq!(jump.anchor, 6);
+        assert_eq!(jump.rows[0].text, "三四");
+        assert_eq!(
+            jump.rows[0].document_offset(WindowOffset(3)),
+            Some(DocumentOffset(9))
+        );
+    }
+
+    #[test]
+    fn jumps_near_eof_in_a_huge_line_without_reading_its_prefix() {
+        let mut file = NamedTempFile::new().unwrap();
+        let large = (160_u64 << 30) + 113;
+        file.seek(SeekFrom::Start(large)).unwrap();
+        file.write_all(b"TARGET\r\ntail").unwrap();
+        let mut cache = PageCache::new(Arc::new(Document::open(file.path()).unwrap()));
+        let distant = load_view(&mut cache, large, 2, 48).unwrap();
+        assert_eq!(distant.anchor, large);
+        assert_eq!(distant.rows[0].text, "TARGET");
+        assert_eq!(distant.rows[1].text, "tail");
+        assert!(cache.bytes_read() < 1024 * 1024);
+        let eof = cache.len();
+        assert_eq!(
+            load_view(&mut cache, eof, 1, 80).unwrap().rows[0].text,
+            "tail"
+        );
+    }
+}
