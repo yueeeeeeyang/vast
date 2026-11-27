@@ -1,6 +1,7 @@
 use std::{collections::VecDeque, io, path::Path, sync::Arc};
 
 use crate::{
+    edit::EditSnapshot,
     encoding::utf8_header_len,
     position::{DocumentOffset, SourceOffset},
     storage::Source,
@@ -9,10 +10,13 @@ use crate::{
 const PAGE_BYTES: usize = 64 * 1024;
 const CACHE_PAGES: usize = 32;
 
-/// 第一阶段的只读快照只包含一个源区间。正文的零偏移位于文件头之后。
-pub(crate) struct Document {
-    source: Source,
-    body_start: SourceOffset,
+/// 磁盘视口与编辑快照共享同一逻辑字节读取接口；两种快照的正文都不含文件头。
+pub(crate) enum Document {
+    Source {
+        source: Arc<Source>,
+        body_start: SourceOffset,
+    },
+    Edited(EditSnapshot),
 }
 
 impl Document {
@@ -23,15 +27,24 @@ impl Document {
         let length = source.len().min(prefix.len() as u64) as usize;
         source.read_exact(SourceOffset(0), &mut prefix[..length])?;
         let body_start = SourceOffset(utf8_header_len(&prefix[..length])? as u64);
-        Ok(Self { source, body_start })
+        Ok(Self::Source {
+            source: Arc::new(source),
+            body_start,
+        })
     }
 
     pub(crate) fn len(&self) -> u64 {
-        self.source.len() - self.body_start.0
+        match self {
+            Self::Source { source, body_start } => source.len() - body_start.0,
+            Self::Edited(snapshot) => snapshot.len(),
+        }
     }
 
     pub(crate) fn validate(&self) -> io::Result<()> {
-        self.source.validate()
+        match self {
+            Self::Source { source, .. } => source.validate(),
+            Self::Edited(_) => Ok(()),
+        }
     }
 
     /// 按逻辑位置读取，尾部截短到正文边界。底层提前 EOF 会作为错误上报。
@@ -48,11 +61,15 @@ impl Document {
         if start.0 > self.len() || bytes.len() as u64 > self.len() - start.0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "读取范围超出正文",
+                "Read range is outside the document",
             ));
         }
-        self.source
-            .read_exact(SourceOffset(self.body_start.0 + start.0), bytes)
+        match self {
+            Self::Source { source, body_start } => {
+                source.read_exact(SourceOffset(body_start.0 + start.0), bytes)
+            }
+            Self::Edited(snapshot) => snapshot.read_exact(start.0, bytes),
+        }
     }
 }
 

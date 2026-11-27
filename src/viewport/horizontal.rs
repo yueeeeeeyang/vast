@@ -350,6 +350,8 @@ impl HorizontalLayout {
                 ),
                 _ => width.locate(cache, displayed)?,
             };
+            let unknown_prefix = fragment.map_or(row.source_continues_left, |part| part.more_left);
+            row.first_display_column = (!unknown_prefix).then_some(point.column);
             view.horizontal_pending |= !ready;
             let limit = (8 * columns + 32) as u64;
             let length = (width.end.unwrap_or(cache.len()) - point.byte).min(limit) as usize;
@@ -473,6 +475,9 @@ mod tests {
         assert_eq!(view.horizontal_offset, 3);
         assert_eq!((view.rows[0].start, view.rows[0].leading_clip), (1, 2));
         assert_eq!(view.rows[0].text, "   abcd");
+        assert_eq!(view.rows[0].first_display_column(), Some(1));
+        assert_eq!(view.rows[1].first_display_column(), Some(2));
+        assert_eq!(view.rows[2].first_display_column(), Some(1));
         assert_eq!(view.rows[0].document_offset(WindowOffset(3)).unwrap().0, 2);
         assert_eq!(
             (view.rows[1].text.as_str(), view.rows[1].leading_clip),
@@ -494,6 +499,7 @@ mod tests {
         layout.project(&mut cache, &mut view, None, 80).unwrap();
         assert_eq!(view.anchor, target);
         assert_eq!(view.rows[0].start, target);
+        assert_eq!(view.rows[0].first_display_column(), None);
         assert!(view.rows[0].text.starts_with("中MARK"));
         let hit = target..target + "中MARK".len() as u64;
         assert_eq!(view.rows[0].project_range(&hit), Some((hit, 0..6)));

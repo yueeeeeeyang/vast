@@ -33,6 +33,21 @@ fn go(session: &mut Session, navigation: Navigation) {
 }
 
 #[test]
+fn a_far_read_only_view_reports_invalid_utf8_before_the_index_reaches_it() {
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(b"\xef\xbb\xbf").unwrap();
+    let offset = 100u64 << 30;
+    file.seek(SeekFrom::Start(3 + offset - 1)).unwrap();
+    file.write_all(b"\nabc\xff\r\n").unwrap();
+    let mut session = open(file.path());
+    go(&mut session, Navigation::Byte(offset));
+    assert!(!session.view().unwrap().rows[0].invalid.is_empty());
+    let format = session.file_format().unwrap();
+    assert!(format.has_utf8_bom && format.has_invalid_utf8);
+    assert!(!format.complete);
+}
+
+#[test]
 fn centered_navigation_uses_visible_lines_and_fills_the_last_page() {
     let mut file = NamedTempFile::new().unwrap();
     let text = (1..=90).map(|n| format!("第{n}行\r\n")).collect::<String>();

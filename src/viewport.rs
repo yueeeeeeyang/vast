@@ -31,6 +31,8 @@ pub struct Row {
     pub width_columns: u64,
     pub invalid: Vec<Range<u64>>,
     pub leading_clip: usize,
+    // 按行首计算的首个完整字形起点；远跳时若只有局部列原点，不能把它当作绝对列。
+    first_display_column: Option<u64>,
     // 垂直行锚点和初始宽度测量独立于随后投影得到的显示片段。
     origin: u64,
     source_continues_left: bool,
@@ -45,6 +47,28 @@ pub struct Row {
 }
 
 impl Row {
+    /// 返回已读到的下一行的文档字节起点。末行或尚未读到换行的片段返回空。
+    pub fn next_line_start(&self) -> Option<u64> {
+        self.end
+            .filter(|_| self.line_break_bytes > 0)
+            .map(|end| end + self.line_break_bytes as u64)
+    }
+
+    /// 返回 text 第一个字形相对逻辑行首的零基显示列，无法确认行首时返回空值。
+    pub fn first_display_column(&self) -> Option<u64> {
+        self.first_display_column
+    }
+
+    /// 正文未截断时，横向裁切的显示行仍可直接给出完整逻辑行及换行范围。
+    pub(crate) fn known_line_at(&self, byte: u64) -> Option<Range<u64>> {
+        if self.source_continues_left {
+            return None;
+        }
+        let end = self.end?;
+        let range = self.origin..end + self.line_break_bytes as u64;
+        (range.contains(&byte) || (byte == end && self.line_break_bytes == 0)).then_some(range)
+    }
+
     /// 将显示片段内的 UTF-8 边界映射回文档；位于展示替换符内部或越界时返回空。
     pub fn document_offset(&self, offset: WindowOffset) -> Option<DocumentOffset> {
         self.map.document_offset(self.start, &self.text, offset)
@@ -240,6 +264,7 @@ pub(crate) fn load_exact_view(
             measured_bytes,
             measured_width,
             leading_clip: 0,
+            first_display_column: (!(row_number == 0 && continues_left)).then_some(0),
             start: position,
             text: decoded.text,
             right_preview,
@@ -386,6 +411,13 @@ mod tests {
                 .map(|r| r.text.as_str())
                 .collect::<Vec<_>>(),
             ["中", "", "B", "C", ""]
+        );
+        assert_eq!(
+            view.rows
+                .iter()
+                .map(Row::next_line_start)
+                .collect::<Vec<_>>(),
+            [Some(9), Some(10), Some(12), Some(14), None]
         );
         assert_eq!(move_rows(&mut cache, 0, 3).unwrap(), (10, false));
         assert_eq!(move_rows(&mut cache, 10, -3).unwrap(), (0, false));

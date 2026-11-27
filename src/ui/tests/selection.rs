@@ -1,0 +1,506 @@
+use super::*;
+use egui::{Event, PointerButton};
+use std::{
+    io::{Seek, SeekFrom},
+    ops::Range,
+    path::Path,
+};
+
+const WINDOW: Vec2 = Vec2::new(900.0, 600.0);
+
+fn open_path(path: &Path) -> (egui::Context, Reader) {
+    let ctx = egui::Context::default();
+    let mut reader = Reader::default();
+    reader.open(&ctx, path.to_owned());
+    ready(&ctx, &mut reader);
+    (ctx, reader)
+}
+
+fn open(contents: &str, read_only: bool) -> (tempfile::NamedTempFile, egui::Context, Reader) {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(contents.as_bytes()).unwrap();
+    if read_only {
+        // 使用含非法字节的日志，验证目标行临近编码错误时也能正常选择。
+        file.write_all(b"\n\xff").unwrap();
+    }
+    let (ctx, reader) = open_path(file.path());
+    assert_eq!(reader.session.as_ref().unwrap().is_editable(), !read_only);
+    (file, ctx, reader)
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+/// 单词命中按实际绘出的字符格定位，覆盖点在末字右半格时仍应选中那个单词。
+fn point_on_column(ctx: &egui::Context, reader: &mut Reader, row: &str, column: f32) -> Pos2 {
+    let (_, middle) = painted_text(ctx, reader)
+        .into_iter()
+        .find(|(text, _)| text == row)
+        .unwrap_or_else(|| panic!("指定的正文行未绘制：{row}"));
+    let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(FONT_SIZE), '0'));
+    middle + egui::vec2((column - row.len() as f32 / 2.0) * cell, 0.0)
+}
+
+fn wait_for(ctx: &egui::Context, reader: &mut Reader, condition: impl Fn(&Reader) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !condition(reader) {
+        assert!(
+            Instant::now() < deadline,
+            "等待选区或视口更新超时，选区 {:?}，视口 {:?}，提示 {:?}",
+            reader.editor.cursor.selection(),
+            reader
+                .session
+                .as_ref()
+                .and_then(Session::view)
+                .map(|v| (v.anchor, v.horizontal_offset)),
+            reader.notice
+        );
+        scroll_frame(ctx, reader, WINDOW, vec![]);
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn await_range(ctx: &egui::Context, reader: &mut Reader, range: Range<u64>) {
+    wait_for(ctx, reader, |r| r.editor.cursor.selection() == range);
+}
+
+fn assert_clipboard(output: &egui::FullOutput, expected: &str) {
+    assert!(
+        output
+            .platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(text) if text == expected)),
+        "剪贴板缺少预期文本 {expected:?}"
+    );
+}
+
+#[test]
+fn word_and_line_clicks_select_the_same_document_bytes_in_both_modes() {
+    let row = "rust alpha_beta next";
+    let content = format!("head\r\n{row}\r\nlast");
+    for read_only in [false, true] {
+        let (_file, ctx, mut reader) = open(&content, read_only);
+        let position = point_on_column(&ctx, &mut reader, row, 14.8);
+        for _ in 0..2 {
+            click(&ctx, &mut reader, position, PointerButton::Primary);
+        }
+        await_range(&ctx, &mut reader, 11..21);
+        let output = scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::Copy]);
+        assert_clipboard(&output, "alpha_beta");
+        assert!(output.shapes.iter().any(|shape|
+            matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == ctx.style().visuals.selection.bg_fill && rect.rect.contains(position))
+        ));
+
+        click(&ctx, &mut reader, position, PointerButton::Primary);
+        await_range(&ctx, &mut reader, 6..28);
+        let output = scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::Copy]);
+        assert_clipboard(&output, "rust alpha_beta next\r\n");
+
+        if read_only {
+            find_input(
+                &ctx,
+                &mut reader,
+                vec![
+                    Event::Text("修改".into()),
+                    Event::Paste("粘贴".into()),
+                    key_event(Key::Backspace, Modifiers::NONE),
+                    Event::Cut,
+                ],
+            );
+            let session = reader.session.as_ref().unwrap();
+            assert_eq!(session.revision(), 0);
+            assert_eq!(session.read_text(0..content.len() as u64).unwrap(), content);
+
+            let (_, invalid) = painted_text(&ctx, &mut reader)
+                .into_iter()
+                .find(|(text, _)| text == "�")
+                .expect("正文应显示非法 UTF-8 字节");
+            for _ in 0..2 {
+                click(&ctx, &mut reader, invalid, PointerButton::Primary);
+            }
+            let start = content.len() as u64 + 1;
+            await_range(&ctx, &mut reader, start..start + 1);
+            assert_clipboard(
+                &scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::Copy]),
+                "�",
+            );
+            assert_eq!(
+                reader
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .read_bytes(start..start + 1)
+                    .unwrap(),
+                [0xff]
+            );
+        }
+    }
+}
+
+fn position(reader: &Reader) -> (u64, u64) {
+    let view = reader.session.as_ref().unwrap().view().unwrap();
+    (view.anchor, view.horizontal_offset)
+}
+
+#[test]
+fn edge_drag_paints_partial_rows_and_stops_on_release_in_both_modes() {
+    let first = "first visible row";
+    let content = format!("{first}\n{}", "another row\n".repeat(90));
+    for read_only in [false, true] {
+        let (_file, ctx, mut reader) = open(&content, read_only);
+        let start = point_on_column(&ctx, &mut reader, first, 3.0);
+        let below = egui::pos2(
+            start.x,
+            WINDOW.y - FALLBACK_STATUS_HEIGHT - RAIL_WIDTH - 1.0,
+        );
+        let above = egui::pos2(start.x, -30.0);
+        let y_of_first = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(shape) if shape.galley.text() == first => Some(shape.pos.y),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let initial = scroll_frame(
+            &ctx,
+            &mut reader,
+            WINDOW,
+            vec![Event::PointerMoved(start), button(start, true)],
+        );
+        let anchor = reader.editor.cursor.anchor;
+        // 文件起点停住；从下边缘进入后，首行要先发生可见的像素位移，再交给后台翻至下一行。
+        scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerMoved(above)]);
+        assert_eq!(reader.wheel_remainder.y, 0.0);
+        scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerMoved(below)]);
+        let held = scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
+        assert_eq!(position(&reader).0, 0);
+        let row_height = ctx
+            .fonts_mut(|fonts| fonts.row_height(&FontId::monospace(FONT_SIZE)))
+            .ceil()
+            + ROW_PADDING;
+        let moved = y_of_first(&initial) - y_of_first(&held);
+        assert!(
+            moved > 0.0 && moved < row_height,
+            "实际移动 {moved}，行高 {row_height}"
+        );
+        assert_eq!(reader.editor.cursor.anchor, anchor);
+        assert!(reader.editor.cursor.head > anchor);
+        scroll_frame(&ctx, &mut reader, WINDOW, vec![button(below, false)]);
+        let inset = reader.displayed_inset;
+        scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
+        assert_eq!(reader.displayed_inset, inset);
+    }
+}
+
+#[test]
+fn held_drag_aligns_the_last_row_with_the_bottom_of_the_viewport() {
+    let (_file, ctx, mut reader) = open(&"line\n".repeat(32), false);
+    let row_height = ctx
+        .fonts_mut(|fonts| fonts.row_height(&FontId::monospace(FONT_SIZE)))
+        .ceil()
+        + ROW_PADDING;
+    let view_height = WINDOW.y - FALLBACK_STATUS_HEIGHT - RAIL_WIDTH;
+    let start = egui::pos2(130.0, 100.0);
+    let below = egui::pos2(start.x, WINDOW.y + row_height * 4.0);
+    scroll_frame(
+        &ctx,
+        &mut reader,
+        WINDOW,
+        vec![Event::PointerMoved(start), button(start, true)],
+    );
+    scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerMoved(below)]);
+    wait_for(&ctx, &mut reader, |r| {
+        let session = r.session.as_ref().unwrap();
+        let rows_left =
+            session.line_count().unwrap() - session.view().unwrap().first_line_number.unwrap() + 1;
+        (rows_left as f32 * row_height - r.displayed_inset - view_height).abs() < 0.01
+    });
+    let settled = (position(&reader), reader.displayed_inset);
+    for _ in 0..12 {
+        scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
+        assert!(!reader.session.as_ref().unwrap().is_loading());
+        assert_eq!((position(&reader), reader.displayed_inset), settled);
+    }
+}
+
+#[test]
+fn gutter_clicks_leave_the_view_and_selection_in_place_and_wheel_still_scrolls() {
+    let row = "start word end";
+    let contents = format!("{row}\n").repeat(120);
+    for read_only in [false, true] {
+        let (_file, ctx, mut reader) = open(&contents, read_only);
+        reader.navigate(Navigation::Line(40));
+        ready(&ctx, &mut reader);
+        let text = point_on_column(&ctx, &mut reader, row, 7.0);
+        for _ in 0..2 {
+            click(&ctx, &mut reader, text, PointerButton::Primary);
+        }
+        let original = position(&reader);
+        let selected = reader.editor.cursor.selection();
+        let focus = ctx.memory(|m| m.focused()).expect("正文应已获得焦点");
+        assert_eq!(
+            reader
+                .session
+                .as_ref()
+                .unwrap()
+                .read_text(selected.clone())
+                .unwrap(),
+            "word"
+        );
+        let gutter = painted_text(&ctx, &mut reader)
+            .into_iter()
+            .find(|(text, _)| text == "44")
+            .expect("第 44 行应在当前视口")
+            .1;
+        for button in [
+            PointerButton::Primary,
+            PointerButton::Primary,
+            PointerButton::Primary,
+            PointerButton::Secondary,
+        ] {
+            click(&ctx, &mut reader, gutter, button);
+            ready(&ctx, &mut reader);
+            assert_eq!(position(&reader), original);
+            assert_eq!(reader.editor.cursor.selection(), selected);
+            assert!(ctx.memory(|m| m.has_focus(focus)), "点击行号应保留正文焦点");
+            assert!(reader.marked_byte().is_none());
+            assert!(
+                !painted_text(&ctx, &mut reader)
+                    .iter()
+                    .any(|(text, _)| text == "Open File…")
+            );
+        }
+        scroll_frame(
+            &ctx,
+            &mut reader,
+            WINDOW,
+            vec![
+                Event::PointerMoved(gutter),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -90.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        ready(&ctx, &mut reader);
+        assert!(position(&reader).0 > original.0);
+        assert_eq!(reader.editor.cursor.selection(), selected);
+    }
+}
+
+#[test]
+fn holding_and_reversing_a_vertical_drag_scrolls_and_extends_in_both_modes() {
+    let content = "abcdefghij ".repeat(6) + "\n";
+    for read_only in [false, true] {
+        let (_file, ctx, mut reader) = open(&content.repeat(240), read_only);
+        reader.navigate(Navigation::Line(60));
+        ready(&ctx, &mut reader);
+        let top = position(&reader).0;
+        let start = egui::pos2(210.0, 150.0);
+        let below = egui::pos2(
+            start.x,
+            WINDOW.y - FALLBACK_STATUS_HEIGHT - RAIL_WIDTH - 1.0,
+        );
+        let above = egui::pos2(start.x, -28.0);
+        scroll_frame(
+            &ctx,
+            &mut reader,
+            WINDOW,
+            vec![Event::PointerMoved(start), button(start, true)],
+        );
+        let anchor = reader.editor.cursor.anchor;
+        assert!(anchor > top);
+        scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerMoved(below)]);
+        wait_for(&ctx, &mut reader, |r| position(r).0 > top);
+        let scrolled = position(&reader).0;
+        let selected = reader.editor.cursor.head;
+        wait_for(&ctx, &mut reader, |r| {
+            position(r).0 > scrolled && r.editor.cursor.head > selected
+        });
+        assert_eq!(reader.editor.cursor.anchor, anchor);
+
+        scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerMoved(above)]);
+        // 离开系统窗口后可以先收到 PointerGone，主键松开前目标仍是最后看到的边缘。
+        scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerGone]);
+        wait_for(&ctx, &mut reader, |r| {
+            position(r).0 < top && r.editor.cursor.head < anchor
+        });
+        assert_eq!(reader.editor.cursor.anchor, anchor);
+        scroll_frame(&ctx, &mut reader, WINDOW, vec![button(above, false)]);
+        ready(&ctx, &mut reader);
+        let settled = (position(&reader), reader.editor.cursor.selection());
+        for _ in 0..16 {
+            scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
+        }
+        assert_eq!(
+            (position(&reader), reader.editor.cursor.selection()),
+            settled
+        );
+        assert!(!reader.session.as_ref().unwrap().is_dirty());
+    }
+}
+
+#[test]
+fn dragging_beyond_horizontal_text_edges_extends_the_range_of_a_long_line() {
+    let text = "0123456789".repeat(500);
+    for read_only in [false, true] {
+        let (_file, ctx, mut reader) = open(&text, read_only);
+        let start = egui::pos2(160.0, 8.0);
+        let right = egui::pos2(WINDOW.x + 30.0, start.y);
+        scroll_frame(
+            &ctx,
+            &mut reader,
+            WINDOW,
+            vec![Event::PointerMoved(start), button(start, true)],
+        );
+        let anchor = reader.editor.cursor.anchor;
+        scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerMoved(right)]);
+        wait_for(&ctx, &mut reader, |r| position(r).1 > 6);
+        let first = reader.editor.cursor.head;
+        wait_for(&ctx, &mut reader, |r| r.editor.cursor.head > first);
+        assert!(reader.editor.cursor.head > anchor);
+        let left = egui::pos2(-30.0, start.y);
+        scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerMoved(left)]);
+        wait_for(&ctx, &mut reader, |r| {
+            position(r).1 == 0 && r.editor.cursor.head == 0
+        });
+        scroll_frame(&ctx, &mut reader, WINDOW, vec![button(left, false)]);
+        assert_eq!(reader.editor.cursor.selection(), 0..anchor);
+    }
+}
+
+#[test]
+fn triple_click_after_a_far_jump_selects_a_full_line_at_its_u64_offset() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    let start = 100u64 << 30;
+    let row = "stream word boundary";
+    file.as_file().set_len(start + 4096).unwrap();
+    file.write_all("start\n".repeat(96).as_bytes()).unwrap();
+    file.seek(SeekFrom::Start(start - 1)).unwrap();
+    write!(file, "\n{row}\r\nend\n").unwrap();
+    let (ctx, mut reader) = open_path(file.path());
+    assert!(!reader.session.as_ref().unwrap().is_editable());
+    reader.navigate(Navigation::ScrollToByte(start + 7));
+    ready(&ctx, &mut reader);
+    let point = point_on_column(&ctx, &mut reader, row, 8.0);
+    for _ in 0..3 {
+        click(&ctx, &mut reader, point, PointerButton::Primary);
+    }
+    await_range(&ctx, &mut reader, start..start + row.len() as u64 + 2);
+    let output = scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::Copy]);
+    assert_clipboard(&output, &format!("{row}\r\n"));
+}
+
+#[test]
+fn an_immediate_edit_and_save_after_double_click_replace_the_whole_clipped_word() {
+    let word = "abcdefgh".repeat(32 * 1024);
+    let text = format!("left {word} right\n");
+    let (file, ctx, mut reader) = open(&text, false);
+    reader.navigate(Navigation::HorizontalTo(200));
+    ready(&ctx, &mut reader);
+    assert_eq!(position(&reader).1, 200);
+    let pos = egui::pos2(220.0, 8.0);
+    click(&ctx, &mut reader, pos, PointerButton::Primary);
+    scroll_frame(
+        &ctx,
+        &mut reader,
+        WINDOW,
+        vec![
+            button(pos, true),
+            button(pos, false),
+            Event::Text("X".into()),
+            key_event(Key::S, Modifiers::COMMAND),
+        ],
+    );
+    // 用户可以马上点击别处；已交付的文字和保存请求都应作用于刚才双击的完整单词。
+    click(
+        &ctx,
+        &mut reader,
+        egui::pos2(125.0, 8.0),
+        PointerButton::Primary,
+    );
+    wait_for(&ctx, &mut reader, |r| {
+        let session = r.session.as_ref().unwrap();
+        session.revision() > 0 && !session.is_dirty()
+    });
+    let session = reader.session.as_ref().unwrap();
+    let length = session.length().unwrap();
+    assert_eq!(session.read_text(0..length).unwrap(), "left X right\n");
+    assert_eq!(
+        std::fs::read_to_string(file.path()).unwrap(),
+        "left X right\n"
+    );
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::Z, Modifiers::COMMAND)],
+    );
+    let session = reader.session.as_ref().unwrap();
+    assert!(session.is_dirty());
+    assert_eq!(
+        session.read_text(0..session.length().unwrap()).unwrap(),
+        text
+    );
+}
+
+#[test]
+fn a_new_click_cancels_the_pending_selection_of_a_giant_line() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(b"header\nlong line").unwrap();
+    file.as_file().set_len(100_u64 << 30).unwrap();
+    let (ctx, mut reader) = open_path(file.path());
+    let first = point_on_column(&ctx, &mut reader, "header", 1.0);
+    let height = ctx
+        .fonts_mut(|fonts| fonts.row_height(&FontId::monospace(FONT_SIZE)))
+        .ceil()
+        + ROW_PADDING;
+    let second = first + egui::vec2(0.0, height);
+    for _ in 0..3 {
+        click(&ctx, &mut reader, second, PointerButton::Primary);
+    }
+    assert!(reader.editor.selection_pending());
+    let gutter = painted_text(&ctx, &mut reader)
+        .into_iter()
+        .find(|(text, _)| text == "2")
+        .expect("巨行的行号应当可见")
+        .1;
+    click(&ctx, &mut reader, gutter, PointerButton::Primary);
+    assert!(
+        reader.editor.selection_pending(),
+        "点击行号应保留尚在定位的选区"
+    );
+    // 把界面时钟推进到提示延迟之后，保留后台的真实文件读取与释放行为。
+    let now = ctx.input(|input| input.time);
+    frame(
+        &ctx,
+        &mut reader,
+        egui::RawInput {
+            time: Some(now + 0.5),
+            ..Default::default()
+        },
+    );
+    assert!(
+        painted_text(&ctx, &mut reader)
+            .into_iter()
+            .any(|(text, _)| text == "Resolving selection…")
+    );
+    click(&ctx, &mut reader, first, PointerButton::Primary);
+    assert!(!reader.editor.selection_pending());
+    assert!(reader.editor.cursor.selection().is_empty());
+    assert!(
+        painted_text(&ctx, &mut reader)
+            .into_iter()
+            .all(|(text, _)| text != "Resolving selection…")
+    );
+}

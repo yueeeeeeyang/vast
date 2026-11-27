@@ -24,7 +24,7 @@ const CONTEXT: u64 = 4;
 const MAX_NFA_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) enum MatchProgram {
-    Literal(Finder<'static>),
+    Literal(Box<Finder<'static>>),
     Pattern(Box<Pattern>),
 }
 
@@ -42,11 +42,11 @@ impl MatchProgram {
         if query.is_empty() || query.len() > super::MAX_QUERY_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "搜索文字不能为空，且 UTF-8 长度不能超过 1 MiB",
+                "Enter a search query between 1 byte and 1 MiB in UTF-8",
             ));
         }
         if !options.regex && options.case_sensitive {
-            return Ok(Self::Literal(Finder::new(query).into_owned()));
+            return Ok(Self::Literal(Box::new(Finder::new(query).into_owned())));
         }
         let source = if options.regex {
             query.into()
@@ -67,7 +67,7 @@ impl MatchProgram {
             .map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("无法编译搜索表达式（{error}）"),
+                    format!("Could not compile the search pattern: {error}"),
                 )
             })?;
         let stream = if max_width.is_none() {
@@ -82,7 +82,7 @@ impl MatchProgram {
                     .map_err(|error| {
                         io::Error::new(
                             io::ErrorKind::InvalidInput,
-                            format!("无法编译跨块表达式（{error}）"),
+                            format!("Could not compile the streaming search pattern: {error}"),
                         )
                     })?,
             )
@@ -127,7 +127,7 @@ impl MatchProgram {
         if start > document.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "搜索起点超出正文",
+                "Search start position is outside the document",
             ));
         }
         document.validate()?;
@@ -231,46 +231,15 @@ impl MatchProgram {
 
 /// 仅返回表达式中的错误位置和原因，避免把整段用户输入复制进界面提示。
 fn syntax_error(error: regex_syntax::Error) -> io::Error {
-    use regex_syntax::{ast::ErrorKind as Parse, hir::ErrorKind as Translate};
-    let (position, reason) = match error {
-        regex_syntax::Error::Parse(error) => {
-            let reason = match error.kind() {
-                Parse::ClassUnclosed => "字符组缺少 ]",
-                Parse::GroupUnclosed => "分组缺少 )",
-                Parse::GroupUnopened => "多余的 )",
-                Parse::ClassRangeInvalid | Parse::ClassRangeLiteral => "字符范围无效",
-                Parse::RepetitionMissing => "重复符号前缺少表达式",
-                Parse::RepetitionCountUnclosed => "重复次数缺少 }",
-                Parse::RepetitionCountInvalid | Parse::RepetitionCountDecimalEmpty => {
-                    "重复次数无效"
-                }
-                Parse::EscapeUnrecognized
-                | Parse::EscapeUnexpectedEof
-                | Parse::ClassEscapeInvalid => "转义符无效",
-                Parse::UnsupportedBackreference => "不支持反向引用",
-                Parse::UnsupportedLookAround => "不支持前瞻或后顾断言",
-                Parse::FlagUnrecognized => "未知的模式标记",
-                Parse::NestLimitExceeded(_) => "表达式嵌套过深",
-                _ => "语法无效",
-            };
-            (error.span().start, reason)
-        }
-        regex_syntax::Error::Translate(error) => {
-            let reason = match error.kind() {
-                Translate::InvalidUtf8 => "模式可能匹配非法 UTF-8 字节",
-                Translate::UnicodePropertyNotFound | Translate::UnicodePropertyValueNotFound => {
-                    "未知的 Unicode 属性"
-                }
-                _ => "表达式无效",
-            };
-            (error.span().start, reason)
-        }
-        _ => return io::Error::new(io::ErrorKind::InvalidInput, "正则表达式无效"),
+    let (position, reason) = match &error {
+        regex_syntax::Error::Parse(error) => (error.span().start, error.kind().to_string()),
+        regex_syntax::Error::Translate(error) => (error.span().start, error.kind().to_string()),
+        _ => return io::Error::new(io::ErrorKind::InvalidInput, "Invalid regex"),
     };
     io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "正则表达式第 {} 行第 {} 列有误（{reason}）",
+            "Invalid regex at line {}, column {}: {reason}",
             position.line, position.column
         ),
     )
@@ -529,8 +498,8 @@ mod tests {
         .err()
         .unwrap()
         .to_string();
-        assert!(error.contains("第 2051 列"));
-        assert!(error.contains("字符组缺少 ]"));
+        assert!(error.contains("line 1, column 2051"));
+        assert!(error.contains("unclosed character class"));
         assert!(!error.contains('甲'));
     }
 

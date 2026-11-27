@@ -41,14 +41,14 @@ pub(super) fn install_chinese_font(ctx: &egui::Context) -> io::Result<()> {
                 if bytes.len() as u64 > MAX_FONT_BYTES {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "字体文件超过 128 MiB",
+                        "Font file exceeds 128 MiB.",
                     ));
                 }
                 // egui 默认在字体首次使用时中止无效字体的解析；先用同一解析器返回可显示的错误。
                 ab_glyph::FontRef::try_from_slice(&bytes).map_err(|err| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("无法解析字体 {}，{err}", path.display()),
+                        format!("Could not load font {}: {err}", path.display()),
                     )
                 })?;
                 ctx.set_fonts(fallback_definitions(&path, bytes));
@@ -58,14 +58,14 @@ pub(super) fn install_chinese_font(ctx: &egui::Context) -> io::Result<()> {
             Err(err) => {
                 return Err(io::Error::new(
                     err.kind(),
-                    format!("读取字体 {} 失败，{err}", path.display()),
+                    format!("Could not read font {}: {err}", path.display()),
                 ));
             }
         }
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "缺少中文字体，请用 VAST_CJK_FONT 指定中文字体文件",
+        "No Chinese font found. Set VAST_CJK_FONT to a font file that supports Chinese text.",
     ))
 }
 

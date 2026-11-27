@@ -17,7 +17,7 @@ pub(crate) fn utf8_header_len(prefix: &[u8]) -> io::Result<usize> {
         if prefix.starts_with(signature) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("暂不支持 {encoding} 编码，请选择 UTF-8 文件"),
+                format!("Unsupported encoding: {encoding}. Open a UTF-8 file."),
             ));
         }
     }
@@ -100,7 +100,8 @@ pub fn display_columns(glyph: char) -> usize {
     }
 }
 
-fn columns_for(glyph: char, column: usize) -> usize {
+/// 从给定显示列起测量原字符，光标与视口使用相同的制表位。
+pub fn display_columns_at(glyph: char, column: usize) -> usize {
     if glyph == '\t' {
         TAB_COLUMNS - column % TAB_COLUMNS
     } else {
@@ -119,7 +120,7 @@ pub(crate) fn measure(bytes: &[u8], byte_budget: usize, column: u64, target: u64
     let mut cells = column;
     while at < bytes.len().min(byte_budget) && cells < target {
         let unit = first_unit(&bytes[at..]);
-        let width = columns_for(unit.glyph, (cells % TAB_COLUMNS as u64) as usize) as u64;
+        let width = display_columns_at(unit.glyph, (cells % TAB_COLUMNS as u64) as usize) as u64;
         if cells.saturating_add(width) > target {
             break;
         }
@@ -143,7 +144,7 @@ pub(crate) fn prefix_at(bytes: &[u8], columns: usize, column: u64) -> usize {
             break;
         }
         let unit = first_unit(&bytes[used..]);
-        let width = columns_for(unit.glyph, phase + cells);
+        let width = display_columns_at(unit.glyph, phase + cells);
         if used > 0 && cells + width > columns {
             break;
         }
@@ -163,7 +164,7 @@ pub(crate) fn suffix_start(bytes: &[u8], end: usize, columns: usize) -> usize {
         }
         let prev = unit_start(bytes, start - 1);
         let unit = first_unit(&bytes[prev..]);
-        let width = columns_for(unit.glyph, 0);
+        let width = display_columns_at(unit.glyph, 0);
         if start < end && cells + width > columns {
             break;
         }
@@ -240,7 +241,7 @@ pub(crate) fn preview_glyph(
     (
         Some(display_glyph(unit.glyph)),
         unit.bytes,
-        columns_for(unit.glyph, column),
+        display_columns_at(unit.glyph, column),
     )
 }
 
@@ -256,7 +257,7 @@ pub(crate) fn decode(bytes: &[u8], start: u64, column: u64) -> Decoded {
     while at < bytes.len() {
         let unit = first_unit(&bytes[at..]);
         let display = decoded.text.len();
-        let width = columns_for(unit.glyph, decoded.end_column);
+        let width = display_columns_at(unit.glyph, decoded.end_column);
         if unit.glyph == '\t' {
             decoded.text.extend(std::iter::repeat_n(' ', width));
         } else {

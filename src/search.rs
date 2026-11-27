@@ -125,14 +125,14 @@ impl SearchWorker {
             self.cancel();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "搜索文字不能为空，且 UTF-8 长度不能超过 1 MiB",
+                "Enter a search query between 1 byte and 1 MiB in UTF-8",
             ));
         }
         if start > document.len() {
             self.cancel();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "搜索起点超出正文",
+                "Search start position is outside the document",
             ));
         }
         if !self.started {
@@ -141,7 +141,7 @@ impl SearchWorker {
                 .name("vast-search".into())
                 .spawn(move || shared.run())
                 .map_err(|error| {
-                    io::Error::new(error.kind(), format!("无法启动搜索线程（{error}）"))
+                    io::Error::new(error.kind(), format!("Could not start the search: {error}"))
                 })?;
             self.started = true;
         }

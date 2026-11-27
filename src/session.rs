@@ -1,9 +1,15 @@
+mod caret_position;
+mod editing;
+mod selection;
+pub use caret_position::CaretPositionTask;
+pub use selection::{SelectionTask, SelectionUnit};
+
 use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -11,8 +17,11 @@ use std::{
 
 use crate::{
     document::{Document, PageCache},
+    edit::{EDIT_LIMIT_BYTES, EditHistory, EditSnapshot},
     line_index::LineIndex,
+    position::DocumentOffset,
     search::{SearchCounts, SearchOptions, SearchStatus, SearchWorker},
+    storage::Source,
     viewport::{HorizontalLayout, View, load_exact_view, load_view, move_rows},
 };
 
@@ -132,6 +141,7 @@ struct Mailbox {
     request: Option<Request>,
     reply: Option<(u64, io::Result<View>)>,
     resolved_line: Option<(u64, u64)>,
+    edited_document: Option<Arc<Document>>,
     // 读线程休眠时登记最低可用前缀，只在推进等待中的导航或行号时唤醒它。
     wake_at_byte: Option<u64>,
 }
@@ -139,6 +149,8 @@ struct Mailbox {
 struct DocumentMetrics {
     document: Arc<Document>,
     line_number_digits: u32,
+    editable: Result<EditSnapshot, &'static str>,
+    source: Arc<Source>,
 }
 
 /// 同一次纵条拖动允许逐帧预览。反向拖动后，只显示位于已显示位置和新目标之间的结果。
@@ -175,11 +187,13 @@ struct Shared {
     failure: OnceLock<String>,
     index: LineIndex,
     viewport_reads: AtomicU64,
+    editing: AtomicBool,
     notify: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// 每次打开独立会话并持有自己的工作线程。切换文件时旧结果只会送回旧会话。
 pub struct Session {
+    path: PathBuf,
     shared: Arc<Shared>,
     search: SearchWorker,
     serial: u64,
@@ -187,12 +201,20 @@ pub struct Session {
     view: Option<View>,
     error: Option<String>,
     drag_preview: Option<DragPreview>,
+    history: Option<EditHistory>,
+    edited_document: Option<Arc<Document>>,
+    saved_source: Option<Arc<Source>>,
+    saved_revision: Option<u64>,
+    dimensions: (usize, usize),
+    edit_anchor: u64,
+    pub(crate) save_in_progress: Arc<AtomicBool>,
 }
 
 impl Session {
     /// 启动本地文件会话。视口线程创建错误同步返回，后续打开、读取和索引错误通过 poll 交付。
     /// 视口、索引与搜索线程都可能调用 notify，回调只需唤醒界面。
     pub fn open(path: PathBuf, notify: impl Fn() + Send + Sync + 'static) -> io::Result<Self> {
+        let path = std::path::absolute(path)?;
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(notify);
         let search = SearchWorker::new(notify.clone());
         let shared = Arc::new(Shared {
@@ -205,17 +227,21 @@ impl Session {
             failure: OnceLock::new(),
             index: LineIndex::default(),
             viewport_reads: AtomicU64::new(0),
+            editing: AtomicBool::new(false),
             notify,
         });
         let worker = shared.clone();
+        let worker_path = path.clone();
         thread::Builder::new()
             .name("vast-reader".into())
             .spawn(move || {
-                if let Err(error) = worker.run(&path) {
-                    worker.fail(&path, error);
+                if let Err(error) = worker.run(&worker_path) {
+                    let mailbox = worker.mailbox.lock().expect("请求邮箱已损坏");
+                    worker.fail(&worker_path, error, mailbox);
                 }
             })?;
         Ok(Self {
+            path,
             shared,
             search,
             serial: 0,
@@ -223,6 +249,13 @@ impl Session {
             view: None,
             error: None,
             drag_preview: None,
+            history: None,
+            edited_document: None,
+            saved_source: None,
+            saved_revision: Some(0),
+            dimensions: (48, 120),
+            edit_anchor: 0,
+            save_in_progress: Arc::default(),
         })
     }
 
@@ -231,6 +264,7 @@ impl Session {
         if self.shared.failure.get().is_some() {
             return;
         }
+        self.dimensions = (rows, columns);
         self.serial += 1;
         self.drag_preview = match action {
             Navigation::ScrollToByte(_) | Navigation::ScrollToLine(_) => {
@@ -303,6 +337,10 @@ impl Session {
             match result {
                 Ok(view) => {
                     self.loading = serial != self.serial || view.horizontal_pending;
+                    // 远跳可先于顺序索引到达非法字节，状态栏应立即反映已知的解码异常。
+                    if view.rows.iter().any(|row| !row.invalid.is_empty()) {
+                        self.shared.index.mark_invalid_utf8();
+                    }
                     self.view = Some(view);
                 }
                 Err(error) => {
@@ -312,7 +350,8 @@ impl Session {
             }
         }
         // 同一只读会话中，同一字节锚点的行号恒定。切换位置后旧补丁自然失效。
-        if let Some((anchor, number)) = resolved_line
+        if self.edited_document.is_none()
+            && let Some((anchor, number)) = resolved_line
             && let Some(view) = &mut self.view
             && view.anchor == anchor
         {
@@ -321,16 +360,34 @@ impl Session {
         }
     }
 
+    /// 返回打开时使用的绝对路径，保留用户选择的符号链接名称。
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// 返回最近一次已接受的视口。
     pub fn view(&self) -> Option<&View> {
         self.view.as_ref()
     }
     /// 返回去除 BOM 的正文长度，打开完成前为空。
     pub fn length(&self) -> Option<u64> {
-        self.shared
-            .document_metrics
-            .get()
-            .map(|metrics| metrics.document.len())
+        self.current_document().map(|document| document.len())
+    }
+
+    fn not_ready() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "The file is still opening. Try again shortly.",
+        )
+    }
+
+    fn current_document(&self) -> Option<&Arc<Document>> {
+        self.edited_document.as_ref().or_else(|| {
+            self.shared
+                .document_metrics
+                .get()
+                .map(|metrics| &metrics.document)
+        })
     }
 
     /// 从正文逻辑字节 start 查找下一处，并在后台统计 query 在整份快照中的命中。
@@ -345,12 +402,11 @@ impl Session {
             self.search.cancel();
             return Err(io::Error::other(message.clone()));
         }
-        let metrics =
-            self.shared.document_metrics.get().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::WouldBlock, "文件尚未打开，请稍后查找")
-            })?;
-        self.search
-            .start(metrics.document.clone(), query, start, options)
+        let document = self
+            .current_document()
+            .cloned()
+            .ok_or_else(Self::not_ready)?;
+        self.search.start(document, query, start, options)
     }
 
     /// 取消本会话的查找并丢弃已有结果。可重复调用。
@@ -375,17 +431,26 @@ impl Session {
     }
     /// 返回本次打开时为最长行号预留的位数，打开完成前为空。
     pub fn line_number_digits(&self) -> Option<u32> {
-        self.shared
-            .document_metrics
-            .get()
-            .map(|metrics| metrics.line_number_digits)
+        let initial = self.shared.document_metrics.get()?.line_number_digits;
+        Some(self.history.as_ref().map_or(initial, |history| {
+            initial.max(history.current.line_count().ilog10() + 1)
+        }))
     }
     /// 整份快照的逻辑行数，包含末尾换行产生的空行。索引尚未完成时为空。
     pub fn line_count(&self) -> Option<u64> {
+        if let Some(history) = &self.history {
+            return Some(history.current.line_count());
+        }
         self.shared.index.line_count()
     }
     /// 返回后台索引进度，界面可在索引完成前继续导航。
     pub fn progress(&self) -> IndexProgress {
+        if let Some(document) = &self.edited_document {
+            return IndexProgress {
+                scanned: document.len(),
+                complete: true,
+            };
+        }
         let scanned = self.shared.index.scanned();
         IndexProgress {
             scanned,
@@ -457,10 +522,11 @@ fn project_columns(
 
 impl Shared {
     /// 任一工作线程发现快照失效时同时停止两端，唤醒等待导航的界面。
-    fn fail(&self, path: &Path, error: io::Error) {
+    fn fail(&self, path: &Path, error: io::Error, mut mailbox: MutexGuard<'_, Mailbox>) {
         self.failure
-            .get_or_init(|| format!("无法继续读取 {}（{error}）", path.display()));
-        self.mailbox.lock().expect("请求邮箱已损坏").stop = true;
+            .get_or_init(|| format!("Could not read {}: {error}", path.display()));
+        mailbox.stop = true;
+        drop(mailbox);
         self.changed.notify_one();
         (self.notify)();
     }
@@ -473,7 +539,10 @@ impl Shared {
             .name("vast-index".into())
             .spawn(move || {
                 if let Err(error) = worker.scan_document(&document) {
-                    worker.fail(&path, error);
+                    let mailbox = worker.mailbox.lock().expect("请求邮箱已损坏");
+                    if !worker.editing.load(Ordering::Acquire) {
+                        worker.fail(&path, error, mailbox);
+                    }
                 }
             })?;
         Ok(())
@@ -484,6 +553,9 @@ impl Shared {
         let mut wake_at = Instant::now();
         let mut repaint_at = wake_at;
         loop {
+            if self.editing.load(Ordering::Acquire) {
+                return Ok(());
+            }
             let now = Instant::now();
             let scanned = self.index.scanned();
             let complete = scanned == document.len();
@@ -513,13 +585,51 @@ impl Shared {
     }
 
     fn run(self: &Arc<Self>, path: &Path) -> io::Result<()> {
-        let document = Arc::new(Document::open(path)?);
+        let mut document = Arc::new(Document::open(path)?);
         let length = document.len();
+        let Document::Source { source, body_start } = document.as_ref() else {
+            unreachable!("打开文件应得到磁盘快照")
+        };
+        // 先按含 BOM 的文件大小分流，超限文件直接保留只读、按需读取路径。
+        let editable = if source.len() > EDIT_LIMIT_BYTES {
+            Err("File exceeds 64 MiB")
+        } else if source.is_read_only()? {
+            Err("File permissions are read-only")
+        } else {
+            let bytes = document.read(DocumentOffset(0), length as usize)?;
+            let snapshot = std::str::from_utf8(&bytes)
+                .map(|text| EditSnapshot::new(text, body_start.0 != 0))
+                .map_err(|_| {
+                    self.index.mark_invalid_utf8();
+                    "File contains invalid UTF-8"
+                });
+            document.validate()?;
+            snapshot
+        };
         let line_number_digits = self.index.initial_line_number_digits(&document)?;
         self.document_metrics.get_or_init(|| DocumentMetrics {
             document: document.clone(),
+            source: source.clone(),
+            editable,
             line_number_digits,
         });
+        loop {
+            let Err(error) = self.read_views(document.clone(), path) else {
+                return Ok(());
+            };
+            let mailbox = self.mailbox.lock().expect("请求邮箱已损坏");
+            if let Some(replacement) = &mailbox.edited_document {
+                // 编辑或保存可能先于旧视口的读盘结束，新快照仍能独立处理已排队的导航。
+                document = replacement.clone();
+            } else {
+                self.fail(path, error, mailbox);
+                return Ok(());
+            }
+        }
+    }
+
+    fn read_views(self: &Arc<Self>, mut document: Arc<Document>, path: &Path) -> io::Result<()> {
+        let length = document.len();
         let mut cache = PageCache::new(document.clone());
         let mut anchor = 0;
         let mut horizontal = HorizontalLayout::default();
@@ -528,7 +638,9 @@ impl Shared {
         let mut known_line = None;
         let mut opening_line_sample = None;
         let mut pending_line_anchor = None;
-        let mut index_to_start = (self.index.scanned() < length).then(|| document.clone());
+        let mut index_to_start = (matches!(&*document, Document::Source { .. })
+            && self.index.scanned() < length)
+            .then(|| document.clone());
         // 横向渐进测量可立即继续，依赖换行索引的请求等前缀推进后再试。
         let mut retry_after = None;
         loop {
@@ -553,7 +665,22 @@ impl Shared {
                 mailbox = self.changed.wait(mailbox).expect("请求邮箱已损坏");
                 mailbox.wake_at_byte = None;
             };
+            let replacement = mailbox.edited_document.take();
             drop(mailbox);
+            let waiting = if let Some(replacement) = replacement {
+                document = replacement;
+                cache = PageCache::new(document.clone());
+                horizontal = HorizontalLayout::default();
+                anchor = 0;
+                known_line = None;
+                opening_line_sample = None;
+                pending_line_anchor = None;
+                retry_after = None;
+                index_to_start = None;
+                None
+            } else {
+                waiting
+            };
 
             // 等待行号的过程中，尺寸变化保留跳转目标，新的用户导航可以取消等待。
             let request = match (next, waiting) {
@@ -698,7 +825,7 @@ impl Shared {
             ) if offset > document.len() => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "字节位置超出文件范围",
+                    "Byte offset is outside the file",
                 ));
             }
             Some(Navigation::Byte(offset) | Navigation::CenterByte(offset)) => offset,

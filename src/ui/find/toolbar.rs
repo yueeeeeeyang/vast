@@ -6,8 +6,8 @@ use eframe::egui::{
 };
 
 use super::FIELD_ID;
+use crate::ui::dialog::{FIELD_HEIGHT, paint_field};
 
-const HEIGHT: f32 = 32.0;
 const ICON_WIDTH: f32 = 26.0;
 const FIELD_WIDTH: f32 = 240.0;
 const COUNTER_GAP: f32 = 8.0;
@@ -38,7 +38,7 @@ impl Toolbar {
         );
         let available = ui.ctx().content_rect().width() - 36.0 - COUNTER_GAP;
         let width = FIELD_WIDTH.min(available - largest.size().x).max(1.0);
-        let (field, _) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::hover());
+        let (field, _) = ui.allocate_exact_size(vec2(width, FIELD_HEIGHT), Sense::hover());
         let slot = |right: f32, width: f32| {
             Rect::from_min_max(
                 pos2(right - width, field.top()),
@@ -57,24 +57,9 @@ impl Toolbar {
     /// 输入框和模式开关共享一个轮廓。输入区单独接受键盘输入，按钮保持可独立聚焦。
     pub(super) fn text_edit(&self, ui: &mut Ui, query: &mut String) -> Response {
         let field_id = egui::Id::new(FIELD_ID);
-        let has_focus = ui.memory(|memory| memory.has_focus(field_id));
-        let visuals = ui.visuals();
-        let border = if has_focus {
-            visuals
-                .extreme_bg_color
-                .lerp_to_gamma(super::super::ink_color(ui.visuals().dark_mode), 0.50)
-        } else {
-            visuals.widgets.noninteractive.bg_stroke.color
-        };
-        ui.painter().rect(
-            self.field,
-            6.0,
-            visuals.extreme_bg_color,
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
+        paint_field(ui, self.field, field_id);
         let lens = pos2(self.field.left() + 13.0, self.field.center().y - 1.0);
-        let stroke = Stroke::new(1.4_f32, visuals.weak_text_color());
+        let stroke = Stroke::new(1.4_f32, ui.visuals().weak_text_color());
         ui.painter().circle_stroke(lens, 4.2, stroke);
         ui.painter()
             .line_segment([lens + vec2(3.2, 3.2), lens + vec2(6.2, 6.2)], stroke);
@@ -86,7 +71,7 @@ impl Toolbar {
             field,
             egui::TextEdit::singleline(query)
                 .id(field_id)
-                .hint_text("查找文字")
+                .hint_text("Find")
                 .font(FontId::proportional(14.0))
                 .frame(false)
                 .margin(0)
@@ -99,7 +84,7 @@ impl Toolbar {
     pub(super) fn show_count(&self, ui: &mut Ui, counter: Counter, hint: &str) -> Response {
         let color = ui.visuals().text_color();
         let hint = if counter.loading {
-            format!("{hint}，总数统计中")
+            format!("{hint} · Counting matches…")
         } else {
             hint.to_owned()
         };
@@ -114,7 +99,7 @@ impl Toolbar {
         };
         let rect = Rect::from_min_size(
             self.field.right_top() + vec2(COUNTER_GAP, 0.0),
-            vec2(galley.size().x + spinner_width, HEIGHT),
+            vec2(galley.size().x + spinner_width, FIELD_HEIGHT),
         );
         let response = ui.allocate_rect(rect, Sense::hover());
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, label.as_str()));

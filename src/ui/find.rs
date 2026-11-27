@@ -81,7 +81,10 @@ impl FindBar {
             return Action::Close;
         }
         let (anchor, inset) = if self.at_bottom {
-            (Align2::RIGHT_BOTTOM, -20.0)
+            (
+                Align2::RIGHT_BOTTOM,
+                -20.0 - super::window_metrics::status_bar_height(ctx),
+            )
         } else {
             (Align2::RIGHT_TOP, 10.0)
         };
@@ -91,21 +94,7 @@ impl FindBar {
             .movable(false)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(ui.visuals().panel_fill)
-                    .inner_margin(6)
-                    .corner_radius(9)
-                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 3],
-                        blur: 12,
-                        spread: 0,
-                        color: egui::Color32::from_black_alpha(if ui.visuals().dark_mode {
-                            48
-                        } else {
-                            22
-                        }),
-                    })
+                super::dialog::surface(ui.visuals())
                     .show(ui, |ui| self.controls(ui, session, current))
                     .inner
             });
@@ -129,7 +118,7 @@ impl FindBar {
             ui,
             bar.case_button,
             "Aa",
-            "区分大小写",
+            "Match case",
             self.options.case_sensitive,
         )
         .clicked();
@@ -137,7 +126,7 @@ impl FindBar {
             ui,
             bar.regex_button,
             ".*",
-            "使用正则表达式",
+            "Use regular expression",
             self.options.regex,
         )
         .clicked();
@@ -214,8 +203,10 @@ impl FindBar {
             self.query.is_empty() || self.start_error.is_some(),
         );
         let hint = match status {
-            SearchStatus::Running { scanned, total } => format!("已扫描 {scanned} / {total} 字节"),
-            _ => "当前命中序号 / 全文命中总数".to_owned(),
+            SearchStatus::Running { scanned, total } => {
+                format!("Scanned {scanned} of {total} bytes")
+            }
+            _ => "Current match / total matches".to_owned(),
         };
         bar.show_count(ui, counter, &hint);
         if let Some(error) = &self.start_error {
@@ -230,9 +221,9 @@ impl FindBar {
             }
             SearchStatus::NotFound => {
                 ui.weak(if self.offer_wrap {
-                    "已到末尾，按 Enter 从头查找"
+                    "End of file. Press Enter to search from the start."
                 } else {
-                    "未找到匹配"
+                    "No matches"
                 });
             }
             SearchStatus::Failed(error) => {

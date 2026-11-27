@@ -7,28 +7,28 @@ pub(super) fn parse_jump(input: &str, length: u64) -> Result<Navigation, &'stati
         return decimal(line)
             .filter(|&line| line > 0)
             .map(Navigation::CenterLine)
-            .ok_or("行号必须是从 1 开始的整数");
+            .ok_or("Enter a whole line number starting at 1.");
     }
     if let Some(percent) = input.strip_suffix('%') {
         let (whole, fraction) = percent.split_once('.').unwrap_or((percent, ""));
-        let whole = decimal(whole).ok_or("请输入 0% 至 100% 的百分比")?;
+        let whole = decimal(whole).ok_or("Enter a percentage from 0% to 100%.")?;
         if whole > 100
             || fraction.len() > 9
             || !fraction.bytes().all(|byte| byte.is_ascii_digit())
             || percent.ends_with('.')
         {
-            return Err("百分比范围是 0% 至 100%，最多保留九位小数");
+            return Err("Enter 0% to 100% with up to nine decimal places.");
         }
         let scale = 10_u128.pow(fraction.len() as u32);
         let fraction = if fraction.is_empty() {
             0
         } else {
-            decimal(fraction).ok_or("百分比小数部分无效")?
+            decimal(fraction).ok_or("Invalid decimal part of the percentage.")?
         };
         let numerator = u128::from(whole) * scale + u128::from(fraction);
         let denominator = 100 * scale;
         if numerator > denominator {
-            return Err("百分比超过 100%");
+            return Err("The percentage exceeds 100%.");
         }
         // 字节位置可能超过浮点数的精确整数范围，百分比按有理数直接换算。
         return Ok(Navigation::CenterByte(
@@ -40,15 +40,15 @@ pub(super) fn parse_jump(input: &str, length: u64) -> Result<Navigation, &'stati
         .or_else(|| input.strip_prefix("0X"))
     {
         if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err("十六进制字节位置无效");
+            return Err("Invalid hexadecimal byte offset.");
         }
         u64::from_str_radix(hex, 16).ok()
     } else {
         decimal(input)
     }
-    .ok_or("请输入字节位置、百分比或以冒号开头的行号")?;
+    .ok_or("Enter a byte offset, percentage, or line number prefixed with a colon.")?;
     if offset > length {
-        return Err("字节位置超过正文长度");
+        return Err("The byte offset is beyond the end of the file.");
     }
     Ok(Navigation::CenterByte(offset))
 }

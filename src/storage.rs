@@ -1,4 +1,4 @@
-use std::fs::{File, Metadata};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -20,20 +20,54 @@ impl Source {
         if !path.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "请选择普通文件",
+                "Choose a regular file",
             ));
         }
-        let file = File::open(path)?;
+        let source = Self::from_file(path, File::open(path)?)?;
+        source.validate()?;
+        Ok(source)
+    }
+
+    /// 从已打开的文件记录其身份，允许临时文件在原子替换前建立新的保存基线。
+    pub(crate) fn from_file(path: &Path, file: File) -> io::Result<Self> {
         let metadata = file.metadata()?;
-        let source = Self {
+        Ok(Self {
             identity: same_file::Handle::from_file(file.try_clone()?)?,
             path: path.to_owned(),
             modified: metadata.modified()?,
             length: metadata.len(),
             file,
-        };
-        source.validate()?;
-        Ok(source)
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn is_read_only(&self) -> io::Result<bool> {
+        if self.file.metadata()?.permissions().readonly() {
+            return Ok(true);
+        }
+        // 权限位不足以判断当前用户的 ACL、挂载卷或 Windows 共享模式。只申请句柄，保留内容。
+        match OpenOptions::new().write(true).open(&self.path) {
+            Ok(_) => Ok(false),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                Ok(true)
+            }
+            #[cfg(windows)]
+            Err(error)
+                if error.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32) =>
+            {
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn len(&self) -> u64 {
@@ -49,7 +83,7 @@ impl Source {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "文件已在外部更改，请重新打开",
+                "The file changed on disk. Reopen it to continue.",
             ));
         }
         Ok(())
@@ -70,12 +104,33 @@ impl Source {
             if count == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "读取提前结束，文件可能已截断",
+                    "Unexpected end of file. The file may have been truncated.",
                 ));
             }
             offset.0 += count as u64;
             bytes = &mut bytes[count..];
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detecting_read_only_files_preserves_their_contents() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("只读.txt");
+        std::fs::write(&path, b"view only").unwrap();
+        let source = Source::open(&path).unwrap();
+        assert!(!source.is_read_only().unwrap());
+        let original = path.metadata().unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        assert!(source.is_read_only().unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"view only");
+        std::fs::set_permissions(&path, original).unwrap();
     }
 }

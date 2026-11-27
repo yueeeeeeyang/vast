@@ -1,14 +1,17 @@
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use memchr::{memchr_iter, memchr2_iter};
 
 use crate::document::Document;
-use crate::encoding::break_width;
+use crate::encoding::{break_width, unit_start};
+use crate::format::{FileFormat, LineEnding};
 use crate::position::DocumentOffset;
 
 const BLOCK_BYTES: usize = 1024 * 1024;
+const INVALID_UTF8: u8 = 1 << 3;
+const FORMAT_COMPLETE: u8 = 1 << 4;
 
 /// 每块只保留一个累计换行数，内存增长与文件块数成正比。
 #[derive(Default)]
@@ -16,9 +19,26 @@ pub(crate) struct LineIndex {
     cumulative_breaks: Mutex<Vec<u64>>,
     scanned_bytes: AtomicU64,
     total_lines: OnceLock<u64>,
+    format_flags: AtomicU8,
 }
 
 impl LineIndex {
+    /// 以同一次原子读取返回已验证的格式，轮询状态栏不会等待磁盘或索引锁。
+    pub(crate) fn file_format(&self, has_utf8_bom: bool) -> FileFormat {
+        let flags = self.format_flags.load(Ordering::Acquire);
+        FileFormat {
+            has_utf8_bom,
+            has_invalid_utf8: flags & INVALID_UTF8 != 0,
+            line_ending: LineEnding::from_mask(flags),
+            complete: flags & FORMAT_COMPLETE != 0,
+        }
+    }
+
+    /// 创建编辑快照或解码视口时已经发现非法字节，可直接将结果交给只读会话。
+    pub(crate) fn mark_invalid_utf8(&self) {
+        self.format_flags.fetch_or(INVALID_UTF8, Ordering::Release);
+    }
+
     /// 在打开时确定行号所需的十进制位数。读取失败通过会话的打开错误上报。
     pub(crate) fn initial_line_number_digits(&self, document: &Document) -> io::Result<u32> {
         let length = document.len();
@@ -75,7 +95,7 @@ impl LineIndex {
     fn prefixes(&self) -> io::Result<MutexGuard<'_, Vec<u64>>> {
         self.cumulative_breaks
             .lock()
-            .map_err(|_| io::Error::other("行索引状态不可用"))
+            .map_err(|_| io::Error::other("The line index is unavailable"))
     }
 
     /// 扫描当前文档的下一块，读盘失败不推进进度，到达文件末尾后重复调用有效。
@@ -84,11 +104,16 @@ impl LineIndex {
         if start >= document.len() {
             if document.len() == 0 {
                 self.total_lines.get_or_init(|| 1);
+                self.format_flags
+                    .fetch_or(FORMAT_COMPLETE, Ordering::Release);
             }
             return Ok(());
         }
         let block = IndexBlock::read(document, start)?;
-        let count = block.count_breaks();
+        let (count, mut flags) = block.break_summary();
+        if self.format_flags.load(Ordering::Relaxed) & INVALID_UTF8 == 0 && !block.is_valid_utf8() {
+            flags |= INVALID_UTF8;
+        }
 
         // 读盘和计数均在锁外，只有发布摘要时会与跳行查询短暂竞争。
         let mut prefixes = self.prefixes()?;
@@ -98,7 +123,9 @@ impl LineIndex {
             let end = start + block.len as u64;
             if end == document.len() {
                 self.total_lines.get_or_init(|| total + 1);
+                flags |= FORMAT_COMPLETE;
             }
+            self.format_flags.fetch_or(flags, Ordering::Release);
             self.scanned_bytes.store(end, Ordering::Release);
         }
         Ok(())
@@ -106,9 +133,12 @@ impl LineIndex {
 
     /// 将从 1 开始的行号转为逻辑字节位置。待扫描返回空值，非法或越界行号返回错误。
     pub(crate) fn locate(&self, document: &Document, line: u64) -> io::Result<Option<u64>> {
-        let preceding_breaks = line
-            .checked_sub(1)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "行号从 1 开始"))?;
+        if let Document::Edited(snapshot) = document {
+            return snapshot.line_start(line).map(Some);
+        }
+        let preceding_breaks = line.checked_sub(1).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Line numbers start at 1")
+        })?;
         if preceding_breaks == 0 {
             return Ok(Some(0));
         }
@@ -120,7 +150,7 @@ impl LineIndex {
                 return if self.scanned() == document.len() {
                     Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "行号超出文档范围",
+                        "Line number is outside the document",
                     ))
                 } else {
                     Ok(None)
@@ -133,7 +163,10 @@ impl LineIndex {
         let start = block_index as u64 * BLOCK_BYTES as u64;
         let block = IndexBlock::read(document, start)?;
         let end = block.break_ends().nth(ordinal).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "文件内容与已建立的行索引不一致")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The file contents no longer match the line index",
+            )
         })?;
         Ok(Some(start + end as u64))
     }
@@ -146,10 +179,13 @@ impl LineIndex {
         anchor: u64,
         previous: Option<(u64, u64)>,
     ) -> io::Result<Option<u64>> {
+        if let Document::Edited(snapshot) = document {
+            return snapshot.line_number(anchor).map(Some);
+        }
         if anchor > document.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "行锚点超出文档范围",
+                "Line position is outside the document",
             ));
         }
         let block = (anchor / BLOCK_BYTES as u64) as usize;
@@ -184,16 +220,19 @@ impl LineIndex {
             return Ok(Some(line));
         }
         let (from, to) = (at.min(anchor), at.max(anchor));
-        let breaks = IndexBlock::read_range(document, from, (to - from) as usize)?.count_breaks();
+        let (breaks, _) =
+            IndexBlock::read_range(document, from, (to - from) as usize)?.break_summary();
         let number = if at < anchor {
             line.checked_add(breaks)
         } else {
             line.checked_sub(breaks)
         };
-        number
-            .filter(|&n| n > 0)
-            .map(Some)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "文件换行与已知行号不一致"))
+        number.filter(|&n| n > 0).map(Some).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The line breaks no longer match the line index",
+            )
+        })
     }
 
     /// 从锚点所在逻辑行移动到相对行首，读至多两个索引块。前缀未扫完返回空值。
@@ -207,6 +246,12 @@ impl LineIndex {
         let Some(current) = self.line_number_at(document, anchor, None)? else {
             return Ok(None);
         };
+        if let Document::Edited(snapshot) = document {
+            let number = current
+                .saturating_add_signed(i64::from(delta))
+                .clamp(1, snapshot.line_count());
+            return snapshot.line_start(number).map(Some);
+        }
         let (known_last, complete) = {
             let prefixes = self.prefixes()?;
             (
@@ -224,47 +269,74 @@ impl LineIndex {
 
 struct IndexBlock {
     bytes: Vec<u8>,
+    from: usize,
     len: usize,
 }
 
 impl IndexBlock {
-    /// 多读一个字节辨认块尾 CR，确保跨块 CRLF 的结束位置归属 LF 所在块。
+    /// 跨块 CRLF 归属 LF 所在块，多字节字符归属最后一个字节所在块。
     fn read(document: &Document, start: u64) -> io::Result<Self> {
         Self::read_range(document, start, BLOCK_BYTES)
     }
 
-    /// 只读本次需要计数的区间与换行前瞻，局部滚动可小至几个字节。
+    /// 两侧最多借三个上下文字节以验证 UTF-8 边界；局部行号查询同样只读所需区间。
     fn read_range(document: &Document, start: u64, maximum: usize) -> io::Result<Self> {
-        let remaining = document
-            .len()
-            .checked_sub(start)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "行索引位置超出文档长度"))?;
+        let remaining = document.len().checked_sub(start).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The line index points past the end of the document",
+            )
+        })?;
         let len = remaining.min(maximum as u64) as usize;
-        let with_lookahead = remaining.min((maximum + 1) as u64) as usize;
-        let bytes = document.read(DocumentOffset(start), with_lookahead)?;
-        if bytes.len() != with_lookahead {
+        let from = start.min(3) as usize;
+        let read_len = from + remaining.min((maximum + 3) as u64) as usize;
+        let bytes = document.read(DocumentOffset(start - from as u64), read_len)?;
+        if bytes.len() != read_len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "建立或查询行索引时文件长度变化",
+                "The file size changed while the line index was in use",
             ));
         }
-        Ok(Self { bytes, len })
+        Ok(Self { bytes, from, len })
     }
 
-    /// 顺序扫描只计数，常见的纯 LF 文件可由 memchr 批量计算。
-    fn count_breaks(&self) -> u64 {
-        let body = &self.bytes[..self.len];
+    fn is_valid_utf8(&self) -> bool {
+        let start = unit_start(&self.bytes, self.from);
+        let end = unit_start(&self.bytes, self.from + self.len);
+        std::str::from_utf8(&self.bytes[start..end]).is_ok()
+    }
+
+    /// 单次统计行数和格式；成对的 CR/LF 跨过块边界时只把完整一对记在 LF 所在块。
+    fn break_summary(&self) -> (u64, u8) {
+        let bytes = &self.bytes[self.from..];
+        let body = &bytes[..self.len];
         let lf = memchr_iter(b'\n', body).count();
-        let lone_cr = memchr_iter(b'\r', body)
-            .filter(|&offset| break_width(&self.bytes, offset) == 1)
-            .count();
-        (lf + lone_cr) as u64
+        let mut lone_cr = 0;
+        let mut pairs = 0;
+        for offset in memchr_iter(b'\r', body) {
+            if break_width(bytes, offset) == 1 {
+                lone_cr += 1;
+            } else {
+                pairs += 1;
+            }
+        }
+        if body.last() == Some(&b'\r') && bytes.get(self.len) == Some(&b'\n') {
+            pairs -= 1;
+        }
+        if body.first() == Some(&b'\n') && self.bytes[..self.from].last() == Some(&b'\r') {
+            pairs += 1;
+        }
+        (
+            (lf + lone_cr) as u64,
+            LineEnding::mask(lf > pairs, pairs > 0, lone_cr > 0),
+        )
     }
 
     /// 枚举块内终止符之后的位置，以便在目标块内精确定位行首。
     fn break_ends(&self) -> impl Iterator<Item = usize> + '_ {
-        memchr2_iter(b'\r', b'\n', &self.bytes[..self.len])
-            .filter(|&offset| self.bytes[offset] == b'\n' || break_width(&self.bytes, offset) == 1)
+        let bytes = &self.bytes[self.from..];
+        memchr2_iter(b'\r', b'\n', &bytes[..self.len])
+            .filter(|&offset| bytes[offset] == b'\n' || break_width(bytes, offset) == 1)
             .map(|offset| offset + 1)
     }
 }
@@ -282,6 +354,53 @@ mod tests {
         file.write_all(bytes).unwrap();
         let document = Document::open(file.path()).unwrap();
         (file, document)
+    }
+
+    #[test]
+    fn format_distinguishes_pending_empty_mixed_and_cross_block_crlf() {
+        let mut bytes = vec![b'x'; BLOCK_BYTES - 1];
+        bytes.extend_from_slice(b"\r\nA\r\n");
+        for (suffix, expected) in [
+            (&b""[..], LineEnding::CrLf),
+            (b"\n", LineEnding::Mixed),
+            (b"\r", LineEnding::Mixed),
+        ] {
+            let (_file, doc) = document(&[bytes.as_slice(), suffix].concat());
+            let index = LineIndex::default();
+            index.scan_next(&doc).unwrap();
+            assert_eq!(index.file_format(false).line_ending, LineEnding::None);
+            assert!(!index.file_format(false).complete);
+            index.scan_next(&doc).unwrap();
+            assert_eq!(index.file_format(false).line_ending, expected);
+            assert!(index.file_format(false).complete);
+        }
+        let (_file, empty) = document(b"");
+        let index = LineIndex::default();
+        index.scan_next(&empty).unwrap();
+        assert_eq!(index.file_format(false).line_ending, LineEnding::None);
+        assert!(index.file_format(false).complete);
+    }
+
+    #[test]
+    fn utf8_validation_handles_split_scalars_and_truncated_input() {
+        for (scalar, invalid) in [
+            ("海".as_bytes(), false),
+            ("🌊".as_bytes(), false),
+            (&b"\xf0\x9f\x8c"[..], true),
+            (b"\xe0\x80\x80", true),
+            (b"\xff", true),
+        ] {
+            for prefix_bytes in 0..scalar.len() {
+                let mut bytes = vec![b'x'; BLOCK_BYTES - prefix_bytes];
+                bytes.extend_from_slice(scalar);
+                let (_file, doc) = document(&bytes);
+                let index = LineIndex::default();
+                while index.scanned() < doc.len() {
+                    index.scan_next(&doc).unwrap();
+                }
+                assert_eq!(index.file_format(false).has_invalid_utf8, invalid);
+            }
+        }
     }
 
     #[test]

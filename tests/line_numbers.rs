@@ -11,7 +11,7 @@ use std::{
 };
 
 use tempfile::NamedTempFile;
-use vast::{Navigation, Session};
+use vast::{Navigation, SearchOptions, SearchStatus, Session};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -135,6 +135,86 @@ fn truncating_during_independent_indexing_invalidates_the_idle_view() {
         assert!(Instant::now() < deadline, "后台索引未上报快照截断");
         thread::park_timeout(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn old_index_and_query_cannot_invalidate_an_edited_snapshot() {
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(b"old\r\nend").unwrap();
+    file.as_file().set_len(2 << 20).unwrap();
+    let (mut session, scanner) = pause_initial_index(file.path(), || {});
+    wait_until(&mut session, |s| !s.is_loading());
+    session
+        .start_search("old", 0, SearchOptions::default())
+        .unwrap();
+    session.replace(0..3, "新\n行").unwrap();
+    assert_eq!(session.search_status(), SearchStatus::Idle);
+    // 恢复旧索引时磁盘已被截断；视口、搜索和撤销继续读取独立的文本快照。
+    file.as_file().set_len(0).unwrap();
+    scanner.unpark();
+    session
+        .start_search("行", 0, SearchOptions::default())
+        .unwrap();
+    session.navigate(Navigation::Line(2), 1, 8);
+    wait_until(&mut session, |s| {
+        !s.is_loading() && s.search_counts().total.is_some()
+    });
+    assert_eq!(session.search_status(), SearchStatus::Found(4..7));
+    assert_eq!(session.search_counts().total, Some(1));
+    assert_eq!(session.view().unwrap().rows[0].text, "行");
+    assert_eq!(session.view().unwrap().first_line_number, Some(2));
+    assert_eq!(session.undo().unwrap(), Some(3));
+    assert_eq!(session.search_status(), SearchStatus::Idle);
+    session.navigate(Navigation::Line(1), 1, 8);
+    wait_until(&mut session, |s| !s.is_loading());
+    assert_eq!(session.view().unwrap().rows[0].text, "old");
+}
+
+#[test]
+fn external_change_before_first_edit_preserves_the_clean_session() {
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(b"old").unwrap();
+    let mut session = Session::open(file.path().to_owned(), || {}).unwrap();
+    wait_until(&mut session, |s| !s.is_loading());
+    file.write_all(b" outside").unwrap();
+    assert!(session.replace(0..3, "mine").is_err());
+    assert!(!session.is_dirty());
+    assert_eq!(session.revision(), 0);
+    assert_eq!(std::fs::read(file.path()).unwrap(), b"old outside");
+}
+
+#[test]
+fn a_late_disk_read_error_restarts_the_viewport_on_the_edited_snapshot() {
+    const DESTINATION: u64 = 3 << 20;
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(b"first\nold\n").unwrap();
+    file.seek(SeekFrom::Start(DESTINATION - 1)).unwrap();
+    file.write_all(b"\nlast").unwrap();
+    let (held, blocked) = mpsc::channel();
+    let hold = Arc::new(AtomicBool::new(false));
+    let worker_hold = hold.clone();
+    let (mut session, scanner) = pause_initial_index(file.path(), move || {
+        if worker_hold.swap(false, Ordering::AcqRel) && held.send(thread::current()).is_ok() {
+            thread::park_timeout(TEST_TIMEOUT);
+        }
+    });
+    wait_until(&mut session, |s| !s.is_loading());
+    hold.store(true, Ordering::Release);
+    session.navigate(Navigation::Byte(DESTINATION), 1, 16);
+    let reader = blocked.recv_timeout(TEST_TIMEOUT).unwrap();
+    wait_until(&mut session, |s| !s.is_loading());
+    assert!(session.view().unwrap().first_line_number.is_none());
+    scanner.unpark();
+    wait_until(&mut session, |s| s.progress().complete);
+    session.replace(6..9, "新").unwrap();
+    session.navigate(Navigation::Line(2), 1, 16);
+    // 旧读线程恢复时会校验磁盘，给上一帧补充行号。这次失败不能关闭新版本。
+    file.as_file().set_len(0).unwrap();
+    reader.unpark();
+    wait_until(&mut session, |s| !s.is_loading());
+    assert_eq!(session.view().unwrap().rows[0].text, "新");
+    assert_eq!(session.view().unwrap().first_line_number, Some(2));
+    assert!(session.is_dirty());
 }
 
 #[test]
