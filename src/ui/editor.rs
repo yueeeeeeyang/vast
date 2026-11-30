@@ -3,7 +3,7 @@
 use std::io;
 
 use eframe::egui::{self, Event, ImeEvent, Key, Rect, Response, Ui};
-use vast::{Row, Session};
+use vast::{Row, SelectionTask, Session};
 
 use super::edit_cursor::{Cursor, Motion, row_column};
 
@@ -19,9 +19,37 @@ pub(super) struct Editor {
     preedit: Option<String>,
     pointer: pointer::PointerSelection,
     copy_when_selected: bool,
+    clipboard_read: Option<SelectionTask<String>>,
 }
 
 impl Editor {
+    pub(super) fn clipboard_read_pending(&self) -> bool {
+        self.clipboard_read.is_some()
+    }
+
+    /// 新复制手势优先，即使目标是查找输入框或新选区尚在解析也要放弃旧结果。
+    pub(super) fn cancel_clipboard_read(&mut self) {
+        self.clipboard_read = None;
+    }
+
+    /// 在本帧的文件切换和输入处理后才向系统剪贴板交付，避免旧请求覆盖新复制的内容。
+    pub(super) fn poll_clipboard(
+        &mut self,
+        ctx: &egui::Context,
+        session: &Session,
+    ) -> io::Result<()> {
+        if let Some(result) = self
+            .clipboard_read
+            .as_ref()
+            .and_then(|task| task.poll(session))
+        {
+            self.clipboard_read = None;
+            ctx.copy_text(result?);
+            ctx.request_repaint();
+        }
+        Ok(())
+    }
+
     /// 离开正文时撤回候选串和指针捕获，已选中的文档范围可以随后恢复。
     pub(super) fn blur(&mut self) {
         self.suspend_input();
@@ -135,7 +163,7 @@ impl Editor {
             }
             pane.request_focus();
         }
-        if editable && self.active && pane.has_focus() {
+        if editable && pane.has_focus() {
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
                     pane.id,
@@ -185,6 +213,7 @@ impl Editor {
                 self.replace(session, &value)?;
             }
             Event::Copy | Event::Cut if self.preedit.is_none() => {
+                self.cancel_clipboard_read();
                 let range = self.cursor.selection();
                 if !range.is_empty() {
                     if range.end - range.start > vast::EDIT_LIMIT_BYTES {
@@ -193,12 +222,18 @@ impl Editor {
                             "Selection exceeds 64 MiB. Select less text to copy.",
                         ));
                     }
+                    if !session.is_editable()
+                        && session
+                            .file_format()
+                            .is_none_or(|file| file.encoding.is_gb())
+                    {
+                        self.clipboard_read = Some(session.copy_selection(range)?);
+                        return Ok(());
+                    }
                     let value = if session.is_editable() {
                         session.read_text(range)?
                     } else {
-                        String::from_utf8(session.read_bytes(range)?).unwrap_or_else(|error| {
-                            String::from_utf8_lossy(error.as_bytes()).into_owned()
-                        })
+                        session.read_display_text(range)?
                     };
                     if matches!(event, Event::Cut) {
                         self.replace(session, "")?;

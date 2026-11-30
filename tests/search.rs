@@ -7,7 +7,7 @@ use std::{
 };
 
 use tempfile::NamedTempFile;
-use vast::{Navigation, SearchCounts, SearchOptions, SearchStatus, Session};
+use vast::{Navigation, SearchCounts, SearchOptions, SearchStatus, Session, TextEncoding};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -24,8 +24,13 @@ fn wait_until(session: &mut Session, timeout: Duration, ready: impl Fn(&Session)
 }
 
 fn open(path: &Path) -> Session {
+    open_as(path, None)
+}
+
+fn open_as(path: &Path, encoding: Option<TextEncoding>) -> Session {
     let consumer = thread::current();
-    let mut session = Session::open(path.to_owned(), move || consumer.unpark()).unwrap();
+    let mut session =
+        Session::open_with_encoding(path.to_owned(), encoding, move || consumer.unpark()).unwrap();
     wait_until(&mut session, TIMEOUT, |s| !s.is_loading());
     assert!(session.error().is_none(), "{:?}", session.error());
     session
@@ -329,14 +334,14 @@ fn invalid_request_and_source_replacement_do_not_reuse_a_previous_match() {
 #[test]
 fn failed_open_reports_its_cause_when_a_search_is_requested() {
     let mut file = NamedTempFile::new().unwrap();
-    file.write_all(b"\xff\xfeA\0").unwrap();
+    file.write_all(b"\0\0\xfe\xff\0\0\0A").unwrap();
     let consumer = thread::current();
     let mut session = Session::open(file.path().to_owned(), move || consumer.unpark()).unwrap();
     wait_until(&mut session, TIMEOUT, |s| !s.is_loading());
     let error = session
         .start_search("A", 0, SearchOptions::default())
         .unwrap_err();
-    assert!(error.to_string().contains("UTF-16LE"));
+    assert!(error.to_string().contains("UTF-32BE"));
     assert_eq!(
         session.search_status(),
         SearchStatus::Failed(error.to_string())
@@ -450,4 +455,189 @@ fn measure_regex_counts_in_full_log() {
         "首个正则命中耗时 {first_elapsed:?}，统计 {expected} 处共耗时 {counted:?}，定位最后一处耗时 {:?}",
         seeking.elapsed()
     );
+}
+
+/// 单次仅准备一份 256 MiB 稠密样本。记录中含代理对和多字节中文，可独立推导全局序号与命中范围。
+#[test]
+#[ignore = "发布构建测量稠密 UTF-16LE/BE 搜索，各临时写入 256 MiB"]
+fn measure_dense_utf16_search() {
+    let records = 1_u64 << 20;
+    let regex = SearchOptions {
+        regex: true,
+        case_sensitive: false,
+    };
+    for little in [true, false] {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(if little { &[0xff, 0xfe] } else { &[0xfe, 0xff] })
+            .unwrap();
+        let mut block = Vec::new();
+        for i in 0..1024 {
+            let mut line = if i == 1023 { "ERROR" } else { "INFO " }.to_owned();
+            line.push_str(" 记录😀 search navigation 本地文件 ");
+            line.push_str(&"a".repeat(127 - line.encode_utf16().count()));
+            line.push('\n');
+            block.extend(line.encode_utf16().flat_map(|word| {
+                if little {
+                    word.to_le_bytes()
+                } else {
+                    word.to_be_bytes()
+                }
+            }));
+        }
+        assert_eq!(block.len(), 256 * 1024);
+        for _ in 0..records / 1024 {
+            file.write_all(&block).unwrap();
+        }
+        file.as_file().sync_all().unwrap();
+        let mut session = open(file.path());
+        let length = records * 256;
+        assert_eq!(session.length(), Some(length));
+        let start = Instant::now();
+        session
+            .start_search("不存在的词元", 0, SearchOptions::default())
+            .unwrap();
+        assert_eq!(result(&mut session, TIMEOUT), SearchStatus::NotFound);
+        assert_eq!(counts(&mut session).total, Some(0));
+        let literal_scan = start.elapsed();
+        let start = Instant::now();
+        session
+            .start_search("^error 记录😀", length - (64 << 10), regex)
+            .unwrap();
+        let last = length - 256;
+        assert_eq!(
+            result(&mut session, TIMEOUT),
+            SearchStatus::Found(last..last + 20)
+        );
+        let nearby = start.elapsed();
+        assert_eq!(
+            counts(&mut session),
+            SearchCounts {
+                current: Some(1024),
+                total: Some(1024)
+            }
+        );
+        println!(
+            "256 MiB UTF-16{}，字面量全扫 {literal_scan:?}，正则远端首个命中 {nearby:?}，正则全量计数 {:?}",
+            if little { "LE" } else { "BE" },
+            start.elapsed()
+        );
+    }
+}
+
+#[test]
+fn gb_search_counts_aliases_and_excludes_multibyte_trails_after_a_far_jump() {
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(b"\x80 0\n").unwrap();
+    let last = 71_u64 << 20;
+    file.seek(SeekFrom::Start(last)).unwrap();
+    file.write_all(b"\x81\x41\xa2\xe3 A").unwrap();
+    for encoding in [TextEncoding::Gbk, TextEncoding::Gb18030] {
+        let mut session = open_as(file.path(), Some(encoding));
+        for (query, offset, expected, rank, total, options) in [
+            (
+                "€",
+                last + 1,
+                last + 2..last + 4,
+                2,
+                2,
+                SearchOptions::default(),
+            ),
+            (
+                "A",
+                last + 1,
+                last + 5..last + 6,
+                1,
+                1,
+                SearchOptions::default(),
+            ),
+            (
+                "€|0",
+                last,
+                last + 2..last + 4,
+                3,
+                3,
+                SearchOptions {
+                    regex: true,
+                    case_sensitive: true,
+                },
+            ),
+        ] {
+            session.start_search(query, offset, options).unwrap();
+            assert_eq!(result(&mut session, TIMEOUT), SearchStatus::Found(expected));
+            assert_eq!(
+                counts(&mut session),
+                SearchCounts {
+                    current: Some(rank),
+                    total: Some(total)
+                }
+            );
+        }
+        session
+            .start_search("💩", last, SearchOptions::default())
+            .unwrap();
+        assert_eq!(result(&mut session, TIMEOUT), SearchStatus::NotFound);
+    }
+}
+
+/// 固定 256 字节的中英混排列，GB18030 另外写入四字节补充字符，按原字节核对近尾命中。
+#[test]
+#[ignore = "发布构建测量 GBK/GB18030 的稠密搜索，每种编码写满 256 MiB"]
+fn measure_dense_gb_search() {
+    let length = 256u64 << 20;
+    for encoding in [TextEncoding::Gbk, TextEncoding::Gb18030] {
+        let mut file = NamedTempFile::new().unwrap();
+        let mut block = Vec::new();
+        for row in 0..1024 {
+            let start = block.len();
+            block.extend_from_slice(if row == 1023 { b"ERROR " } else { b"INFO  " });
+            block.extend_from_slice(b"\xbc\xc7\xc2\xbc");
+            if encoding == TextEncoding::Gb18030 {
+                block.extend_from_slice(b"\x94\x39\xda\x33");
+            }
+            block.extend_from_slice(b" search navigation \xb1\xbe\xb5\xd8\xce\xc4\xbc\xfe ");
+            block.resize(start + 255, b'a');
+            block.push(b'\n');
+        }
+        for _ in 0..1024 {
+            file.write_all(&block).unwrap();
+        }
+        file.as_file().sync_all().unwrap();
+        let mut session = open_as(file.path(), Some(encoding));
+        assert_eq!(session.length(), Some(length));
+        let first = Instant::now();
+        session
+            .start_search("不存在的词元", 0, SearchOptions::default())
+            .unwrap();
+        assert_eq!(result(&mut session, TIMEOUT), SearchStatus::NotFound);
+        assert_eq!(counts(&mut session).total, Some(0));
+        let full = first.elapsed();
+        let first = Instant::now();
+        session
+            .start_search(
+                "^error 记录",
+                length - (64 << 10),
+                SearchOptions {
+                    regex: true,
+                    case_sensitive: false,
+                },
+            )
+            .unwrap();
+        let hit = length - 256;
+        assert_eq!(
+            result(&mut session, TIMEOUT),
+            SearchStatus::Found(hit..hit + 10)
+        );
+        let seek = first.elapsed();
+        assert_eq!(
+            counts(&mut session),
+            SearchCounts {
+                current: Some(1024),
+                total: Some(1024)
+            }
+        );
+        println!(
+            "256 MiB {encoding:?}，无匹配中文全文查找 {full:?}，近尾首个正则命中 {seek:?}，正则全量计数 {:?}",
+            first.elapsed()
+        );
+    }
 }

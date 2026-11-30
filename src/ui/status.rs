@@ -73,13 +73,14 @@ impl CaretStatus {
     }
 }
 
-fn encoding_label(format: FileFormat) -> &'static str {
-    match (format.has_utf8_bom, format.has_invalid_utf8) {
-        (true, true) => "UTF-8 BOM (invalid bytes)",
-        (false, true) => "UTF-8 (invalid bytes)",
-        (true, false) => "UTF-8 BOM",
-        (false, false) => "UTF-8",
-    }
+fn encoding_label(format: FileFormat) -> String {
+    let bom = if format.has_bom { " BOM" } else { "" };
+    let invalid = if format.has_invalid_encoding {
+        " (invalid bytes)"
+    } else {
+        ""
+    };
+    format!("{}{bom}{invalid}", format.encoding.name())
 }
 
 fn line_ending_label(format: FileFormat) -> &'static str {
@@ -172,8 +173,11 @@ impl Reader {
         );
         bold_label(&mut strip, format.map_or("EOL —", line_ending_label))
             .on_hover_text("Line endings");
-        bold_label(&mut strip, format.map_or("Encoding —", encoding_label))
-            .on_hover_text("File encoding");
+        bold_label(
+            &mut strip,
+            &format.map_or_else(|| "Encoding —".to_owned(), encoding_label),
+        )
+        .on_hover_text("File encoding");
         if session.is_editable() {
             bold_label(&mut strip, "Editable");
         } else {

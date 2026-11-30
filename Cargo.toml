@@ -17,6 +17,7 @@ same-file = "1"
 tempfile = "3.27"
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
+encoding_rs = { version = "0.8.35", features = ["fast-gb-hanzi-encode"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

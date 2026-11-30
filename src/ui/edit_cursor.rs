@@ -1,10 +1,11 @@
-//! 可编辑 UTF-8 正文中的光标和选区。位置均为去除 BOM 后的逻辑字节。
+//! 可编辑正文中的光标和选区。位置均为去除 BOM 后的逻辑字节。
 
 use std::{io, ops::Range};
 
 use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
 use vast::{Row, Session, WindowOffset, display_columns, display_columns_at};
 
+#[cfg(test)]
 const WINDOW: u64 = 8 * 1024;
 
 #[derive(Clone, Copy)]
@@ -228,7 +229,10 @@ impl Line {
         let (end, ending) = if number < count {
             let next = doc.line_start(number + 1)?.ok_or_else(not_ready)?;
             let ending = ending_before(doc, next)?;
-            (next - ending.len() as u64, Some(ending))
+            (
+                next - doc.edit_snapshot()?.encoding().try_encoded_len(ending)?,
+                Some(ending),
+            )
         } else {
             (length(doc)?, None)
         };
@@ -243,45 +247,24 @@ impl Line {
 }
 
 fn ending_before(doc: &Session, next: u64) -> io::Result<&'static str> {
-    let bytes = doc.read_bytes(next.saturating_sub(2)..next)?;
-    match bytes.as_slice() {
-        [.., b'\r', b'\n'] => Ok("\r\n"),
-        [.., b'\n'] => Ok("\n"),
-        [.., b'\r'] => Ok("\r"),
+    let snapshot = doc.edit_snapshot()?;
+    let end = snapshot.utf8_offset(next)?;
+    let preceding = |distance| -> io::Result<Option<u8>> {
+        let Some(at) = end.checked_sub(distance) else {
+            return Ok(None);
+        };
+        let (chunk, base) = snapshot.utf8_chunk(at)?;
+        Ok(Some(chunk.as_bytes()[(at - base) as usize]))
+    };
+    match (preceding(2)?, preceding(1)?) {
+        (Some(b'\r'), Some(b'\n')) => Ok("\r\n"),
+        (_, Some(b'\n')) => Ok("\n"),
+        (_, Some(b'\r')) => Ok("\r"),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "The indexed line is missing its preceding line break.",
         )),
     }
-}
-
-/// 两端按 UTF-8 标量向内收紧；调用者以返回的真实块端点续读，避免切页丢字符。
-fn window(doc: &Session, range: Range<u64>) -> io::Result<(u64, String)> {
-    let mut bytes = doc.read_bytes(range.clone())?;
-    if bytes.len() as u64 != range.end - range.start {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "Could not read the entire edit range.",
-        ));
-    }
-    let mut start = range.start;
-    if start != 0 {
-        let skip = bytes.iter().take_while(|&&b| b & 0xc0 == 0x80).count();
-        if skip > 3 {
-            return Err(invalid_utf8());
-        }
-        bytes.drain(..skip);
-        start += skip as u64;
-    }
-    if let Err(error) = std::str::from_utf8(&bytes) {
-        if error.error_len().is_some() || range.end == length(doc)? {
-            return Err(invalid_utf8());
-        }
-        bytes.truncate(error.valid_up_to());
-    }
-    String::from_utf8(bytes)
-        .map(|text| (start, text))
-        .map_err(|_| invalid_utf8())
 }
 
 #[derive(Clone, Copy)]
@@ -294,31 +277,23 @@ enum Step {
 
 /// 字素可跨越任意多块；使用分段游标只为实际需要的前后文续读，普通左右键只读附近一块。
 fn boundary(doc: &Session, offset: u64, mut step: Step) -> io::Result<u64> {
-    let len = length(doc)?;
-    if offset > len {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "The cursor is outside the document.",
-        ));
+    let snapshot = doc.edit_snapshot()?;
+    let at = snapshot.utf8_offset(offset)?;
+    let len = snapshot.utf8_len();
+    if (at == len && !matches!(step, Step::Previous)) || (at == 0 && !matches!(step, Step::Next)) {
+        return snapshot.document_offset(at);
     }
-    if (offset == len && !matches!(step, Step::Previous))
-        || (offset == 0 && !matches!(step, Step::Next))
-    {
-        return Ok(offset);
-    }
-    let (mut start, mut text) = window(
-        doc,
-        offset.saturating_sub(WINDOW / 2)..(offset + WINDOW / 2).min(len),
-    )?;
-    let mut local = (offset - start) as usize;
-    while !text.is_char_boundary(local) {
-        local -= 1;
-    }
-    let mut cursor = GraphemeCursor::new(start as usize + local, len as usize, true);
+    let mut cursor = GraphemeCursor::new(at as usize, len as usize, true);
+    let mut lookup = if matches!(step, Step::Previous) {
+        at.saturating_sub(1)
+    } else {
+        at
+    };
     loop {
+        let (chunk, base) = snapshot.utf8_chunk(lookup)?;
         let result = match step {
-            Step::Floor | Step::Ceil => match cursor.is_boundary(&text, start as usize) {
-                Ok(true) => return Ok(cursor.cur_cursor() as u64),
+            Step::Floor | Step::Ceil => match cursor.is_boundary(chunk, base as usize) {
+                Ok(true) => return snapshot.document_offset(cursor.cur_cursor() as u64),
                 Ok(false) => {
                     step = if matches!(step, Step::Floor) {
                         Step::Previous
@@ -329,23 +304,18 @@ fn boundary(doc: &Session, offset: u64, mut step: Step) -> io::Result<u64> {
                 }
                 Err(need) => Err(need),
             },
-            Step::Previous => cursor.prev_boundary(&text, start as usize),
-            Step::Next => cursor.next_boundary(&text, start as usize),
+            Step::Previous => cursor.prev_boundary(chunk, base as usize),
+            Step::Next => cursor.next_boundary(chunk, base as usize),
         };
         match result {
-            Ok(Some(at)) => return Ok(at as u64),
-            Ok(None) => return Ok(cursor.cur_cursor() as u64),
-            Err(GraphemeIncomplete::NextChunk) => {
-                let next = start + text.len() as u64;
-                (start, text) = window(doc, next..(next + WINDOW).min(len))?;
+            Ok(position) => {
+                return snapshot.document_offset(position.unwrap_or(cursor.cur_cursor()) as u64);
             }
-            Err(GraphemeIncomplete::PrevChunk) => {
-                (start, text) = window(doc, start.saturating_sub(WINDOW)..start)?;
-            }
+            Err(GraphemeIncomplete::NextChunk) => lookup = base + chunk.len() as u64,
+            Err(GraphemeIncomplete::PrevChunk) => lookup = base - 1,
             Err(GraphemeIncomplete::PreContext(at)) => {
-                let at = at as u64;
-                let (base, prefix) = window(doc, at.saturating_sub(WINDOW)..at)?;
-                cursor.provide_context(&prefix, base as usize);
+                let (previous, start) = snapshot.utf8_chunk(at as u64 - 1)?;
+                cursor.provide_context(&previous[..at - start as usize], start as usize);
             }
             Err(GraphemeIncomplete::InvalidOffset) => return Err(invalid_utf8()),
         }
@@ -354,13 +324,13 @@ fn boundary(doc: &Session, offset: u64, mut step: Step) -> io::Result<u64> {
 
 /// 只读取两个逻辑位置之间的显示列，不为超长行分配连续字符串。
 fn advance_columns(doc: &Session, range: Range<u64>, mut column: usize) -> io::Result<usize> {
-    let mut start = range.start;
-    while start < range.end {
-        let (_, text) = window(doc, start..(start + WINDOW).min(range.end))?;
-        if text.is_empty() {
-            return Err(invalid_utf8());
-        }
-        start += text.len() as u64;
+    let snapshot = doc.edit_snapshot()?;
+    let end = snapshot.utf8_offset(range.end)?;
+    let mut at = snapshot.utf8_offset(range.start)?;
+    while at < end {
+        let (chunk, base) = snapshot.utf8_chunk(at)?;
+        let text = &chunk[(at - base) as usize..chunk.len().min((end - base) as usize)];
+        at += text.len() as u64;
         if text.is_ascii() && !text.as_bytes().contains(&b'\t') {
             column += text.len();
         } else {
@@ -374,24 +344,24 @@ fn advance_columns(doc: &Session, range: Range<u64>, mut column: usize) -> io::R
 
 /// 先按显示格定位，再在完整字素的两端取离目标列更近的一端。
 fn byte_at_column(doc: &Session, range: Range<u64>, target: usize) -> io::Result<u64> {
-    let mut start = range.start;
+    let snapshot = doc.edit_snapshot()?;
+    let end = snapshot.utf8_offset(range.end)?;
+    let mut start = snapshot.utf8_offset(range.start)?;
     let mut column = 0;
-    while start < range.end {
-        let (_, text) = window(doc, start..(start + WINDOW).min(range.end))?;
-        if text.is_empty() {
-            return Err(invalid_utf8());
-        }
+    while start < end {
+        let (chunk, base) = snapshot.utf8_chunk(start)?;
+        let text = &chunk[(start - base) as usize..chunk.len().min((end - base) as usize)];
         if text.is_ascii() && !text.as_bytes().contains(&b'\t') {
             if target < column + text.len() {
                 let at = start + (target - column) as u64;
-                return boundary(doc, at, Step::Floor);
+                return boundary(doc, snapshot.document_offset(at)?, Step::Floor);
             }
             column += text.len();
         } else {
             for (offset, ch) in text.char_indices() {
                 let width = display_columns_at(ch, column);
                 if target < column + width {
-                    let at = start + offset as u64;
+                    let at = snapshot.document_offset(start + offset as u64)?;
                     let left = boundary(doc, at, Step::Floor)?;
                     let right = boundary(doc, left, Step::Next)?;
                     let left_col = column - advance_columns(doc, left..at, 0)?;

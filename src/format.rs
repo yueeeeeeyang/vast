@@ -1,4 +1,5 @@
 //! 文件头和当前正文的格式。只读文件从行索引已读的块中归纳，编辑快照保留精确计数。
+use crate::encoding::TextEncoding;
 
 /// 当前正文中实际出现的行尾；空文件和单行无换行文件均为 None。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,11 +28,12 @@ impl LineEnding {
     }
 }
 
-/// 读取器始终按 UTF-8 解码。complete 之前，换行及非法字节信息仅覆盖已经检查的内容。
+/// complete 之前，换行及非法编码信息仅覆盖已经检查的内容。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileFormat {
-    pub has_utf8_bom: bool,
-    pub has_invalid_utf8: bool,
+    pub encoding: TextEncoding,
+    pub has_bom: bool,
+    pub has_invalid_encoding: bool,
     pub line_ending: LineEnding,
     pub complete: bool,
 }

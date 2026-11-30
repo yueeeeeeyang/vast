@@ -1,11 +1,16 @@
-use std::{collections::VecDeque, io, path::Path, sync::Arc};
+mod gb_boundaries;
+pub(crate) use gb_boundaries::{GbBoundaries, STRIDE as GB_STRIDE};
+use std::{collections::VecDeque, io, sync::Arc};
 
 use crate::{
     edit::EditSnapshot,
-    encoding::utf8_header_len,
+    encoding::{TextEncoding, detect, detect_bom},
     position::{DocumentOffset, SourceOffset},
     storage::Source,
 };
+
+#[cfg(test)]
+use std::path::Path;
 
 const PAGE_BYTES: usize = 64 * 1024;
 const CACHE_PAGES: usize = 32;
@@ -15,27 +20,87 @@ pub(crate) enum Document {
     Source {
         source: Arc<Source>,
         body_start: SourceOffset,
+        encoding: TextEncoding,
+        boundaries: GbBoundaries,
     },
     Edited(EditSnapshot),
 }
 
 impl Document {
-    /// 只检查文件元数据与最多四字节的文件头，返回正文快照或编码错误。
+    #[cfg(test)]
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        let source = Source::open(path)?;
-        let mut prefix = [0; 4];
-        let length = source.len().min(prefix.len() as u64) as usize;
-        source.read_exact(SourceOffset(0), &mut prefix[..length])?;
-        let body_start = SourceOffset(utf8_header_len(&prefix[..length])? as u64);
+        Self::open_with_encoding(path, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_encoding(
+        path: &Path,
+        preferred: Option<TextEncoding>,
+    ) -> io::Result<Self> {
+        Self::from_source(Arc::new(Source::open(path)?), preferred, None)
+    }
+
+    /// 根据文件头和用户选择确定快照编码。可编辑文件复用已读取的完整字节，只读文件按需取样。
+    pub(crate) fn from_source(
+        source: Arc<Source>,
+        preferred: Option<TextEncoding>,
+        file_bytes: Option<&[u8]>,
+    ) -> io::Result<Self> {
+        let mut header = [0; 4];
+        let prefix = if let Some(bytes) = file_bytes {
+            &bytes[..bytes.len().min(header.len())]
+        } else {
+            let size = source.len().min(header.len() as u64) as usize;
+            source.read_exact(SourceOffset(0), &mut header[..size])?;
+            &header[..size]
+        };
+        let bom = match preferred {
+            // EF BB BF 也能作为合法 GB 字符的开头。用户明确指定 GB 时保留全部正文字节。
+            Some(gb) if gb.is_gb() && prefix.starts_with(TextEncoding::Utf8.bom()) => None,
+            // FF FE 00 00 也可以是以 NUL 开头的 UTF-16LE 正文。
+            Some(TextEncoding::Utf16Le) if prefix.starts_with(TextEncoding::Utf16Le.bom()) => {
+                Some(TextEncoding::Utf16Le)
+            }
+            _ => detect_bom(prefix)?,
+        };
+        if let (Some(bom), Some(chosen)) = (bom, preferred)
+            && chosen != bom
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "The file has a {} BOM. Reopen it with that encoding.",
+                    bom.name()
+                ),
+            ));
+        }
+        let encoding = match (preferred.or(bom), file_bytes) {
+            (Some(encoding), _) => encoding,
+            (None, Some(bytes)) => detect::from_bytes(bytes),
+            (None, None) => detect::from_samples(source.len(), |offset, bytes| {
+                source.read_exact(SourceOffset(offset), bytes)
+            })?,
+        };
         Ok(Self::Source {
-            source: Arc::new(source),
-            body_start,
+            source,
+            body_start: SourceOffset(bom.map_or(0, |encoding| encoding.bom().len() as u64)),
+            encoding,
+            boundaries: GbBoundaries::default(),
         })
+    }
+
+    pub(crate) fn encoding(&self) -> TextEncoding {
+        match self {
+            Self::Source { encoding, .. } => *encoding,
+            Self::Edited(snapshot) => snapshot.encoding(),
+        }
     }
 
     pub(crate) fn len(&self) -> u64 {
         match self {
-            Self::Source { source, body_start } => source.len() - body_start.0,
+            Self::Source {
+                source, body_start, ..
+            } => source.len() - body_start.0,
             Self::Edited(snapshot) => snapshot.len(),
         }
     }
@@ -45,6 +110,49 @@ impl Document {
             Self::Source { source, .. } => source.validate(),
             Self::Edited(_) => Ok(()),
         }
+    }
+
+    /// 在固定版本中取包含指定字节的字符起点，文末位置保留。后台长距离寻找按块响应取消。
+    pub(crate) fn scalar_start_cancellable(
+        &self,
+        at: u64,
+        keep_going: impl FnMut() -> bool,
+    ) -> io::Result<u64> {
+        if at > self.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Position is outside the document",
+            ));
+        }
+        if at == self.len() || at == 0 {
+            return Ok(at);
+        }
+        if let Self::Edited(snapshot) = self {
+            return snapshot.document_offset(snapshot.utf8_offset(at)?);
+        }
+        if let Self::Source {
+            encoding,
+            boundaries,
+            ..
+        } = self
+            && encoding.is_gb()
+        {
+            return boundaries.resolve(
+                *encoding,
+                at,
+                |base, size| self.read(DocumentOffset(base), size),
+                true,
+                keep_going,
+            );
+        }
+        let encoding = self.encoding();
+        let base = encoding.align_unit(at.saturating_sub(4));
+        let bytes = self.read(DocumentOffset(base), (at - base) as usize + 4)?;
+        Ok(base + encoding.unit_start(&bytes, (at - base) as usize) as u64)
+    }
+
+    pub(crate) fn scalar_start(&self, at: u64) -> io::Result<u64> {
+        self.scalar_start_cancellable(at, || true)
     }
 
     /// 按逻辑位置读取，尾部截短到正文边界。底层提前 EOF 会作为错误上报。
@@ -65,9 +173,9 @@ impl Document {
             ));
         }
         match self {
-            Self::Source { source, body_start } => {
-                source.read_exact(SourceOffset(body_start.0 + start.0), bytes)
-            }
+            Self::Source {
+                source, body_start, ..
+            } => source.read_exact(SourceOffset(body_start.0 + start.0), bytes),
             Self::Edited(snapshot) => snapshot.read_exact(start.0, bytes),
         }
     }
@@ -78,14 +186,48 @@ pub(crate) struct PageCache {
     document: Arc<Document>,
     pages: VecDeque<(u64, Vec<u8>)>,
     bytes_read: u64,
+    pub(crate) boundary_wait: u64,
 }
 
 impl PageCache {
+    /// 屏幕远跳只使用附近热页或一个已知块；没有可信边界时由索引推进后重试。
+    pub(crate) fn gb_scalar_start(&mut self, at: u64) -> io::Result<u64> {
+        if at == 0 || at == self.len() {
+            return Ok(at);
+        }
+        let document = self.document.clone();
+        let result = match &*document {
+            Document::Edited(_) => document.scalar_start(at),
+            Document::Source {
+                encoding,
+                boundaries,
+                ..
+            } => boundaries.resolve(
+                *encoding,
+                at,
+                |base, size| self.read(base, size),
+                false,
+                || true,
+            ),
+        };
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+        {
+            self.boundary_wait = at - at % GB_STRIDE as u64;
+        }
+        result
+    }
+    pub(crate) fn encoding(&self) -> TextEncoding {
+        self.document.encoding()
+    }
+
     pub(crate) fn new(document: Arc<Document>) -> Self {
         Self {
             document,
             pages: VecDeque::new(),
             bytes_read: 0,
+            boundary_wait: 0,
         }
     }
 
@@ -129,6 +271,46 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn ambiguous_utf32le_header_needs_explicit_utf16le_to_preserve_leading_nul() {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(b"\xff\xfe\0\0A\0").unwrap();
+        let error = Document::open(file.path()).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("UTF-32LE"));
+
+        let document =
+            Document::open_with_encoding(file.path(), Some(TextEncoding::Utf16Le)).unwrap();
+        assert_eq!(document.encoding(), TextEncoding::Utf16Le);
+        assert_eq!(document.len(), 4);
+        let body = document.read(DocumentOffset(0), 4).unwrap();
+        assert_eq!(body, b"\0\0A\0");
+        assert_eq!(document.encoding().decode_strict(&body).unwrap(), "\0A");
+    }
+
+    #[test]
+    fn explicit_encoding_must_match_an_unambiguous_bom() {
+        let encodings = [
+            TextEncoding::Utf8,
+            TextEncoding::Utf16Le,
+            TextEncoding::Utf16Be,
+        ];
+        for detected in encodings {
+            let mut file = NamedTempFile::new().unwrap();
+            file.write_all(detected.bom()).unwrap();
+            for preferred in encodings {
+                let result = Document::open_with_encoding(file.path(), Some(preferred));
+                if preferred == detected {
+                    assert_eq!(result.unwrap().encoding(), detected);
+                } else {
+                    let error = result.err().unwrap();
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                    assert!(error.to_string().contains(detected.name()));
+                }
+            }
+        }
+    }
 
     #[test]
     fn reading_into_a_buffer_respects_body_and_eof_boundaries() {

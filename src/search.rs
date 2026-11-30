@@ -226,8 +226,9 @@ impl Shared {
                 }
                 state.query.clone().expect("已收到搜索请求")
             };
-            let result = MatchProgram::compile(&query.text, query.options)
-                .and_then(|program| Catalog::new(self, &query, &program).run());
+            let result =
+                MatchProgram::compile(query.document.encoding(), &query.text, query.options)
+                    .and_then(|program| Catalog::new(self, &query, &program).run());
             if let Err(error) = result {
                 let mut state = self.state.lock().expect("搜索状态锁已损坏");
                 if state.query.as_ref().is_some_and(|q| Arc::ptr_eq(q, &query)) {
@@ -470,13 +471,19 @@ impl<'a> Catalog<'a> {
                 self.seek(target.start, None, false)?;
             } else if self.program.stays_within_line() {
                 // 不能消耗换行的模式不受上一行最后一个匹配影响；附近有行首即可先行定位。
-                let base = target.start.saturating_sub(RESTART_CONTEXT);
+                let encoding = self.query.document.encoding();
+                let width = encoding.unit_bytes() as u64;
+                let stop = target.start / width * width;
+                let base = stop.saturating_sub(RESTART_CONTEXT);
                 let context = self
                     .query
                     .document
-                    .read(DocumentOffset(base), (target.start - base) as usize)?;
-                if let Some(newline) = memchr::memrchr(b'\n', &context) {
-                    self.seek(base + newline as u64 + 1, None, false)?;
+                    .read(DocumentOffset(base), (stop - base) as usize)?;
+                if let Some(at) = encoding
+                    .breaks(&context)
+                    .rfind(|&at| encoding.ascii(&context, at) == Some(b'\n'))
+                {
+                    self.seek(base + at as u64 + width, None, false)?;
                 }
             }
         }
@@ -530,6 +537,11 @@ fn is_unbordered(pattern: &[u8]) -> bool {
     if !pattern[1..].contains(&pattern[0]) {
         return true;
     }
+    prefix_lengths(pattern).last() == Some(&0)
+}
+
+/// KMP 失配时可继续使用的最长前缀，分别服务于非重叠检测和仅允许对齐码元的查找。
+fn prefix_lengths<T: Eq>(pattern: &[T]) -> Vec<u32> {
     let mut prefixes = vec![0u32; pattern.len()];
     let mut k = 0;
     for i in 1..pattern.len() {
@@ -541,7 +553,7 @@ fn is_unbordered(pattern: &[u8]) -> bool {
         }
         prefixes[i] = k as u32;
     }
-    k == 0
+    prefixes
 }
 
 #[cfg(test)]
@@ -573,7 +585,11 @@ mod tests {
 
     /// 用与后台统计相同的匹配器检验单次查找、取消边界和快照错误。
     fn scan(probe: &Probe<'_>, mut progress: impl FnMut(u64) -> bool) -> io::Result<SearchStatus> {
-        let program = MatchProgram::compile(probe.query, SearchOptions::default())?;
+        let program = MatchProgram::compile(
+            probe.document.encoding(),
+            probe.query,
+            SearchOptions::default(),
+        )?;
         let mut result = SearchStatus::NotFound;
         let mut cancelled = false;
         program.scan(

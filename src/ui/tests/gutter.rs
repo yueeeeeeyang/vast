@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn bottom_line_number_uses_the_space_beside_the_horizontal_scrollbar() {
+fn bottom_line_number_and_text_share_the_height_under_the_horizontal_thumb() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut contents = "a".repeat(512);
     for number in 2..=8 {
@@ -14,16 +14,16 @@ fn bottom_line_number_uses_the_space_beside_the_horizontal_scrollbar() {
     let font_height = ctx.fonts_mut(|fonts| fonts.row_height(&FontId::monospace(FONT_SIZE)));
     let row_height = font_height.ceil() + ROW_PADDING;
 
-    // 前两种尺寸让轨道上缘分别落在字形中部和行首；行内滚动后，轨道旁还要能看到文件末行。
+    // 底部滑块会盖住不同位置的字形，正文和行号都应一直绘制到状态栏上缘。
     for (body_overlap, inset, number, body) in [
         ((font_height / 2.0).floor(), 0.0, "7", "row 7"),
         (0.0, 0.0, "7", "row 7"),
         (0.0, row_height - 4.0, "8", "row 8"),
     ] {
-        let body_bottom = row_height * 6.0 + body_overlap;
-        let status_top = body_bottom + RAIL_WIDTH;
+        let overlay_top = row_height * 6.0 + body_overlap;
+        let status_top = overlay_top + RAIL_WIDTH;
         let size = egui::vec2(600.0, status_top + FALLBACK_STATUS_HEIGHT);
-        check_scrollbar_layout(&ctx, &mut reader, size);
+        check_scrollbar_layout(&ctx, &mut reader, size, [true, true]);
         if inset > 0.0 {
             scroll_frame(
                 &ctx,
@@ -41,25 +41,37 @@ fn bottom_line_number_uses_the_space_beside_the_horizontal_scrollbar() {
         }
         let frame = scroll_frame(&ctx, &mut reader, size, vec![]);
         let glyph_bounds = |label: &str| {
-            frame.shapes.iter().find_map(|item| match &item.shape {
-                egui::Shape::Text(text) if text.galley.text() == label => {
-                    let bounds = text.galley.rect.translate(text.pos.to_vec2());
-                    Some((bounds, bounds.intersect(item.clip_rect)))
-                }
-                _ => None,
-            })
+            frame
+                .shapes
+                .iter()
+                .enumerate()
+                .find_map(|(index, item)| match &item.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                        Some((index, bounds, bounds.intersect(item.clip_rect)))
+                    }
+                    _ => None,
+                })
         };
-        let (glyph, visible) = glyph_bounds(number).expect("轨道旁应绘制底部行号");
-        assert!(visible.bottom() > body_bottom);
+        let (_, glyph, visible) = glyph_bounds(number).expect("滑块旁应绘制底部行号");
+        assert!(visible.bottom() > overlay_top);
         assert_eq!(visible.bottom(), glyph.bottom().min(status_top));
 
-        if body_overlap > 0.0 {
-            let (_, text) = glyph_bounds(body).expect("正文应保留横条上方的可见部分");
-            assert!(text.is_positive());
-            assert_eq!(text.bottom(), body_bottom);
-        } else if let Some((_, text)) = glyph_bounds(body) {
-            assert!(!text.is_positive(), "横向轨道内不应显示正文");
-        }
+        let (body_index, glyph, visible) = glyph_bounds(body).expect("滑块下方应有正文");
+        assert!(visible.bottom() > overlay_top);
+        assert_eq!(visible.bottom(), glyph.bottom().min(status_top));
+        let horizontal = painted_thumb_areas(&frame)[0].unwrap();
+        let thumb = thumb_in_area(&frame, horizontal);
+        assert!(
+            thumb.intersect(visible).is_positive(),
+            "底部文字与滑块应重叠"
+        );
+        assert!(
+            frame.shapes[body_index + 1..]
+                .iter()
+                .any(|shape| shape.clip_rect == horizontal),
+            "滑块应绘制在重叠的正文上方"
+        );
     }
     reader.navigate(Navigation::Line(8));
     ready(&ctx, &mut reader);
@@ -72,7 +84,7 @@ fn bottom_line_number_uses_the_space_beside_the_horizontal_scrollbar() {
 }
 
 #[test]
-fn clicking_the_gutter_beside_an_active_horizontal_scrollbar_keeps_the_column() {
+fn uncovered_edges_select_text_and_the_gutter_keeps_the_column() {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(
         file.path(),
@@ -85,15 +97,123 @@ fn clicking_the_gutter_beside_an_active_horizontal_scrollbar_keeps_the_column() 
     reader.navigate(Navigation::HorizontalTo(40));
     ready(&ctx, &mut reader);
     let y = ctx.content_rect().bottom() - FALLBACK_STATUS_HEIGHT - RAIL_WIDTH / 2.0;
-    for (x, expect_same_column) in [(10.0, true), (700.0, false)] {
-        click(
-            &ctx,
-            &mut reader,
-            egui::pos2(x, y),
-            egui::PointerButton::Primary,
-        );
-        ready(&ctx, &mut reader);
+    click(
+        &ctx,
+        &mut reader,
+        egui::pos2(10.0, y),
+        egui::PointerButton::Primary,
+    );
+    assert!(!reader.editor.active);
+    let size = ctx.content_rect().size();
+    for start in [
+        egui::pos2(700.0, y),
+        egui::pos2(size.x - RAIL_WIDTH / 2.0, 200.0),
+    ] {
+        let middle = egui::pos2(580.0, start.y - 2.0 * RAIL_WIDTH);
+        let previous = reader.editor.cursor.selection();
+        drag_primary(&ctx, &mut reader, start, middle);
+        let selected = reader.editor.cursor.selection();
+        assert_ne!(selected, previous);
+        assert!(!selected.is_empty(), "滑块以外的正文应可拖选");
         let view = reader.session.as_ref().unwrap().view().unwrap();
-        assert_eq!(view.horizontal_offset == 40, expect_same_column);
+        assert_eq!(view.horizontal_offset, 40);
+        assert_eq!(view.anchor, 0);
     }
+}
+
+#[test]
+fn overlapping_thumbs_keep_the_drag_on_the_axis_pressed() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let line = "x".repeat(600);
+    std::fs::write(file.path(), vec![line.as_str(); 64].join("\n")).unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(file.path().into()));
+    ready(&ctx, &mut reader);
+    drag_primary(
+        &ctx,
+        &mut reader,
+        egui::pos2(100.0, 30.0),
+        egui::pos2(180.0, 30.0),
+    );
+    let selection = reader.editor.cursor.selection();
+    assert!(!selection.is_empty());
+    let session = reader.session.as_ref().unwrap();
+    let last = session.line_count().unwrap();
+    let maximum = session.view().unwrap().horizontal_max;
+    reader.navigate(Navigation::ScrollToLine(last));
+    reader.navigate(Navigation::HorizontalTo(maximum));
+    ready(&ctx, &mut reader);
+
+    let frame = scroll_frame(&ctx, &mut reader, ctx.content_rect().size(), vec![]);
+    let [horizontal_area, vertical_area] = painted_thumb_areas(&frame).map(Option::unwrap);
+    let horizontal = thumb_in_area(&frame, horizontal_area);
+    let vertical = thumb_in_area(&frame, vertical_area);
+    let overlap = horizontal.intersect(vertical);
+    assert!(overlap.is_positive(), "两轴到达末端时滑块应在右下角交叠");
+    let paint_order = |area| {
+        frame
+            .shapes
+            .iter()
+            .position(|item| item.clip_rect == area)
+            .unwrap()
+    };
+    assert!(paint_order(vertical_area) > paint_order(horizontal_area));
+    let corner = overlap.center();
+    let end = horizontal.center() - egui::vec2(100.0, 120.0);
+    drag_primary(&ctx, &mut reader, corner, end);
+    ready(&ctx, &mut reader);
+    let view = reader.session.as_ref().unwrap().view().unwrap();
+    assert!(view.first_line_number.unwrap() < last);
+    assert_eq!(view.horizontal_offset, maximum);
+    assert_eq!(reader.editor.cursor.selection(), selection);
+
+    reader.navigate(Navigation::ScrollToLine(last));
+    ready(&ctx, &mut reader);
+    // 从横向滑块露出的部分出发，经过交叠处再向左上方拖回。
+    let start = horizontal.center();
+    assert!(!vertical.contains(start));
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![egui::Event::PointerMoved(start), button(start, true)],
+    );
+    find_input(&ctx, &mut reader, vec![egui::Event::PointerMoved(corner)]);
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![egui::Event::PointerMoved(end), button(end, false)],
+    );
+    ready(&ctx, &mut reader);
+    let view = reader.session.as_ref().unwrap().view().unwrap();
+    assert!(view.horizontal_offset < maximum);
+    assert_eq!(view.first_line_number, Some(last));
+    assert_eq!(reader.editor.cursor.selection(), selection);
+
+    reader.navigate(Navigation::HorizontalTo(maximum));
+    ready(&ctx, &mut reader);
+    // 低帧率时一次拖动可能在一帧内结束，松手时滑块已隐藏，按下仍归原来最上层的滑块。
+    let outside = egui::pos2(-5.0, end.y);
+    let released = scroll_frame(
+        &ctx,
+        &mut reader,
+        ctx.content_rect().size(),
+        vec![
+            egui::Event::PointerMoved(corner),
+            button(corner, true),
+            egui::Event::PointerMoved(outside),
+            button(outside, false),
+        ],
+    );
+    assert_eq!(painted_thumb_areas(&released), [None; 2]);
+    ready(&ctx, &mut reader);
+    let view = reader.session.as_ref().unwrap().view().unwrap();
+    assert!(view.first_line_number.unwrap() < last);
+    assert_eq!(view.horizontal_offset, maximum);
+    assert_eq!(reader.editor.cursor.selection(), selection);
 }

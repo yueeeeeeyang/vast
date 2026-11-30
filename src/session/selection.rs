@@ -2,10 +2,7 @@
 mod word;
 
 use super::Session;
-use crate::{
-    document::Document, encoding::break_width, line_index::LineIndex, position::DocumentOffset,
-};
-use memchr::{memchr2, memrchr2};
+use crate::{document::Document, line_index::LineIndex, position::DocumentOffset};
 use std::{
     io,
     ops::Range,
@@ -27,10 +24,10 @@ pub enum SelectionUnit {
 }
 
 /// 后台边界查找由当前鼠标操作持有；释放或切换文档后结果失效。
-pub struct SelectionTask {
+pub struct SelectionTask<T = Range<u64>> {
     document: Weak<Document>,
     cancelled: Arc<AtomicBool>,
-    result: Receiver<io::Result<Range<u64>>>,
+    result: Receiver<io::Result<T>>,
 }
 
 impl Session {
@@ -49,13 +46,8 @@ impl Session {
                 "Selection is outside the document",
             ));
         }
-        let (sender, result) = mpsc::channel();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let task = SelectionTask {
-            document: Arc::downgrade(&document),
-            cancelled: cancelled.clone(),
-            result,
-        };
+        let (task, sender) = SelectionTask::new(&document);
+        let cancelled = task.cancelled.clone();
         // 可见行中的明确定界可当帧交付，使紧随多击到达的复制和输入操作使用新选区。
         if let Some(range) = self.view().and_then(|view| {
             view.rows.iter().find_map(|row| match unit {
@@ -96,11 +88,47 @@ impl Session {
             })?;
         Ok(task)
     }
+
+    /// 捕获此时的选区与版本，由后台解析字符边界及文本。释放任务或切换文档使结果失效。
+    pub fn copy_selection(&self, range: Range<u64>) -> io::Result<SelectionTask<String>> {
+        if let Some(error) = self.shared.failure.get() {
+            return Err(io::Error::other(error.clone()));
+        }
+        let identity = self.current_document().ok_or_else(Self::not_ready)?;
+        super::editing::validate_range(&range, identity.len())?;
+        let document = self.selection_document()?;
+        let (task, sender) = SelectionTask::new(identity);
+        let cancelled = task.cancelled.clone();
+        let notify = self.shared.notify.clone();
+        thread::Builder::new()
+            .name("vast-copy-selection".into())
+            .spawn(move || {
+                let text = super::editing::selected_text(&document, range, false, || {
+                    !cancelled.load(Ordering::Relaxed)
+                });
+                if sender.send(text).is_ok() {
+                    notify();
+                }
+            })?;
+        Ok(task)
+    }
 }
 
-impl SelectionTask {
-    /// 返回完成的选区或读取错误。未就绪返回空，请求方消费结果后释放任务。
-    pub fn poll(&self, session: &Session) -> Option<io::Result<Range<u64>>> {
+impl<T> SelectionTask<T> {
+    fn new(document: &Arc<Document>) -> (Self, mpsc::Sender<io::Result<T>>) {
+        let (sender, result) = mpsc::channel();
+        (
+            Self {
+                document: Arc::downgrade(document),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                result,
+            },
+            sender,
+        )
+    }
+
+    /// 非阻塞领取选区范围或复制文本，检查当前文档身份。取得结果后应释放任务。
+    pub fn poll(&self, session: &Session) -> Option<io::Result<T>> {
         if let Err(error) = self.validate_session(session) {
             return Some(Err(error));
         }
@@ -111,21 +139,6 @@ impl SelectionTask {
                 "Selection lookup ended without a result",
             ))),
         }
-    }
-
-    /// 用户紧随多击输入时，先完成可编辑快照上的边界计算。只读文档可能有数百 GiB，
-    /// 只能异步领取；该方法对只读文档、过期版本及读取失败返回错误。
-    pub fn finish_for_edit(&self, session: &Session) -> io::Result<Range<u64>> {
-        self.validate_session(session)?;
-        if !session.is_editable() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "The read-only selection is still loading",
-            ));
-        }
-        self.result
-            .recv()
-            .map_err(|_| io::Error::other("Selection lookup ended without a result"))?
     }
 
     fn validate_session(&self, session: &Session) -> io::Result<()> {
@@ -145,7 +158,24 @@ impl SelectionTask {
     }
 }
 
-impl Drop for SelectionTask {
+impl SelectionTask<Range<u64>> {
+    /// 用户紧随多击输入时，先完成可编辑快照上的边界计算。只读文档可能有数百 GiB，
+    /// 只能异步领取；该方法对只读文档、过期版本及读取失败返回错误。
+    pub fn finish_for_edit(&self, session: &Session) -> io::Result<Range<u64>> {
+        self.validate_session(session)?;
+        if !session.is_editable() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The read-only selection is still loading",
+            ));
+        }
+        self.result
+            .recv()
+            .map_err(|_| io::Error::other("Selection lookup ended without a result"))?
+    }
+}
+
+impl<T> Drop for SelectionTask<T> {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
@@ -169,7 +199,10 @@ fn line_range(
     byte: u64,
     cancelled: &AtomicBool,
 ) -> io::Result<Range<u64>> {
-    let mut end = byte;
+    let encoding = doc.encoding();
+    let unit = encoding.unit_bytes();
+    let aligned = encoding.align_unit(byte);
+    let mut end = aligned;
     let known_start = index.move_lines(doc, byte, 0)?;
     if let Some(start) = known_start
         && let Some(next) = index.move_lines(doc, byte, 1)?
@@ -181,16 +214,20 @@ fn line_range(
     let start = if let Some(start) = known_start {
         start
     } else {
-        let mut start = byte;
-        if byte > 0 && doc.read(DocumentOffset(byte - 1), 2)? == b"\r\n" {
-            start -= 1;
+        let mut start = aligned;
+        if start >= unit as u64 {
+            let base = start - unit as u64;
+            let pair = doc.read(DocumentOffset(base), 2 * unit)?;
+            if encoding.break_width(&pair, 0) == 2 * unit {
+                start = base;
+            }
         }
         while start > 0 {
             check_cancel(cancelled)?;
             let base = start.saturating_sub(BLOCK as u64);
             let bytes = doc.read(DocumentOffset(base), (start - base) as usize)?;
-            if let Some(index) = memrchr2(b'\r', b'\n', &bytes) {
-                start = base + index as u64 + 1;
+            if let Some(index) = encoding.rfind_break(&bytes) {
+                start = base + (index + unit) as u64;
                 break;
             }
             start = base;
@@ -199,10 +236,10 @@ fn line_range(
     };
     while end < doc.len() {
         check_cancel(cancelled)?;
-        let bytes = doc.read(DocumentOffset(end), BLOCK + 1)?;
+        let bytes = doc.read(DocumentOffset(end), BLOCK + unit)?;
         let body = &bytes[..BLOCK.min(bytes.len())];
-        if let Some(index) = memchr2(b'\r', b'\n', body) {
-            end += (index + break_width(&bytes, index)) as u64;
+        if let Some(index) = encoding.find_break(body) {
+            end += (index + encoding.break_width(&bytes, index)) as u64;
             break;
         }
         end += body.len() as u64;
@@ -322,6 +359,62 @@ mod tests {
             line_range(&doc, &index, doc.len(), &stop).unwrap(),
             doc.len()..doc.len()
         );
+    }
+
+    #[test]
+    fn utf16_unindexed_line_selection_handles_split_crlf_and_data_resembling_lf() {
+        use crate::TextEncoding;
+        let start = 5_u64 << 30;
+        for encoding in [TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+            let mut file = NamedTempFile::new().unwrap();
+            file.write_all(encoding.bom()).unwrap();
+            let mut raw = Vec::new();
+            encoding.try_encode_into("H\n", &mut raw).unwrap();
+            file.write_all(&raw).unwrap();
+            // BOM 占两个物理字节。这一行从逻辑 start 开始，末尾的 CR 与 LF 恰好跨过读取块。
+            file.seek(SeekFrom::Start(start)).unwrap();
+            let line = "上".repeat(BLOCK / 2 - 1);
+            encoding
+                .try_encode_into(&format!("\n{line}\r\n😀\r\n\r尾"), &mut raw)
+                .unwrap();
+            file.write_all(&raw).unwrap();
+            file.write_all(&[0x0a]).unwrap();
+            let doc = Document::open(file.path()).unwrap();
+            let index = LineIndex::default();
+            let stop = AtomicBool::new(false);
+            let next = start + BLOCK as u64 + 2;
+            for byte in [
+                start,
+                start + 1,
+                next - 5,
+                next - 4,
+                next - 3,
+                next - 2,
+                next - 1,
+            ] {
+                assert_eq!(
+                    line_range(&doc, &index, byte, &stop).unwrap(),
+                    start..next,
+                    "{encoding:?} {byte}"
+                );
+            }
+            for byte in next..next + 8 {
+                assert_eq!(
+                    line_range(&doc, &index, byte, &stop).unwrap(),
+                    next..next + 8
+                );
+            }
+            assert_eq!(
+                line_range(&doc, &index, next + 9, &stop).unwrap(),
+                next + 8..next + 10
+            );
+            for byte in next + 10..=doc.len() {
+                assert_eq!(
+                    line_range(&doc, &index, byte, &stop).unwrap(),
+                    next + 10..doc.len()
+                );
+            }
+        }
     }
 
     #[test]

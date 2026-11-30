@@ -38,6 +38,212 @@ fn fields(ctx: &egui::Context, reader: &mut Reader) -> Vec<String> {
         .collect()
 }
 
+fn reopen_from_encoding_menu(ctx: &egui::Context, reader: &mut Reader, name: &str) {
+    click(
+        ctx,
+        reader,
+        egui::pos2(240.0, 90.0),
+        egui::PointerButton::Secondary,
+    );
+    let menu_item = |reader: &mut Reader, label: &str| {
+        let labels = painted_text(ctx, reader);
+        labels
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("缺少菜单项 {label}，现有标签 {labels:?}"))
+            .1
+    };
+    let switch = menu_item(reader, "Reopen with Encoding");
+    for _ in 0..20 {
+        scroll_frame(
+            ctx,
+            reader,
+            egui::vec2(900.0, 600.0),
+            vec![egui::Event::PointerMoved(switch)],
+        );
+    }
+    let choice = menu_item(reader, name);
+    click(ctx, reader, choice, egui::PointerButton::Primary);
+    ready(ctx, reader);
+}
+
+#[test]
+fn utf16_reopen_from_menu_edits_graphemes_and_exports_the_unsaved_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Source.txt");
+    let copy = dir.path().join("Copy.txt");
+    let content = "甲\r\n👩‍💻e\u{301}";
+    let bytes: Vec<_> = content.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    std::fs::write(&path, &bytes).unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(path.clone()));
+    ready(&ctx, &mut reader);
+    reopen_from_encoding_menu(&ctx, &mut reader, "UTF-16BE");
+    assert_eq!(
+        &fields(&ctx, &mut reader)[1..4],
+        ["Editable", "UTF-16BE", "CRLF"]
+    );
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::A, Modifiers::COMMAND)],
+    );
+    assert_eq!(
+        reader.editor.cursor.selection(),
+        0..20,
+        "全选 {:?}",
+        reader.notice
+    );
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::ArrowRight, Modifiers::NONE)],
+    );
+    assert_eq!(
+        reader.editor.cursor.selection(),
+        20..20,
+        "光标右移 {:?}",
+        reader.notice
+    );
+
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::Backspace, Modifiers::NONE)],
+    );
+    ready(&ctx, &mut reader);
+    assert_eq!(
+        reader.editor.cursor.head,
+        16,
+        "删除后提示 {:?}，文件长度 {:?}，选区 {:?}",
+        reader.notice,
+        reader.session.as_ref().unwrap().length(),
+        reader.editor.cursor.selection()
+    );
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::Backspace, Modifiers::NONE)],
+    );
+    ready(&ctx, &mut reader);
+    assert_eq!(reader.editor.cursor.head, 6);
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::Enter, Modifiers::NONE)],
+    );
+    ready(&ctx, &mut reader);
+    assert_eq!(fields(&ctx, &mut reader).last().unwrap(), "Ln 3  Col 1");
+    reader.start_copy(&ctx, copy.clone(), TextEncoding::Utf8, false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while reader.copy_job.is_some() {
+        frame(&ctx, &mut reader, Default::default());
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "甲\r\n\r\n");
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    assert!(reader.session.as_ref().unwrap().is_dirty());
+}
+
+#[test]
+fn bomless_open_shows_detected_encoding_and_decoded_text() {
+    for (source, encoding, expected_text) in [
+        ("plain text".as_bytes(), "UTF-8", "plain text"),
+        ("中文🌊".as_bytes(), "UTF-8", "中文🌊"),
+        (&[0xd6, 0xd0, 0xce, 0xc4], "GBK", "中文"),
+        (&[0xd6, 0xd0, 0x94, 0x39, 0xb0, 0x38], "GB18030", "中🌊"),
+    ] {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(source).unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::new(&ctx, Some(file.path().to_owned()));
+        ready(&ctx, &mut reader);
+        assert_eq!(&fields(&ctx, &mut reader)[1..3], ["Editable", encoding]);
+        let session = reader.session.as_ref().unwrap();
+        assert_eq!(
+            session.read_text(0..source.len() as u64).unwrap(),
+            expected_text
+        );
+    }
+}
+
+#[test]
+fn gb_menu_edits_and_saves_with_the_selected_encoding() {
+    // 同一组字节可能是 UTF-8 BOM、合法 UTF-8 正文，或两种 GB 编码的共有字符。
+    let bom_like: &[u8] = &[0xef, 0xbb, 0xbf, 0xa1, 0x80, 0xa2, 0xe3, b'\r', b'\n'];
+    let shared: &[u8] = &[0xd6, 0xd0, 0xce, 0xc4, b'\r', b'\n'];
+    let utf8_like = "©\r\n".as_bytes();
+    for (prefix, encoding, initial) in [
+        (bom_like, TextEncoding::Gbk, "UTF-8 BOM (invalid bytes)"),
+        (bom_like, TextEncoding::Gb18030, "UTF-8 BOM (invalid bytes)"),
+        (utf8_like, TextEncoding::Gbk, "UTF-8"),
+        (shared, TextEncoding::Gb18030, "GBK"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Source.txt");
+        std::fs::write(&path, prefix).unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::new(&ctx, Some(path.clone()));
+        ready(&ctx, &mut reader);
+        assert_eq!(&fields(&ctx, &mut reader)[2], initial);
+        reopen_from_encoding_menu(&ctx, &mut reader, encoding.name());
+        assert_eq!(
+            &fields(&ctx, &mut reader)[1..4],
+            ["Editable", encoding.name(), "CRLF"]
+        );
+        if prefix == utf8_like {
+            assert_eq!(
+                reader.session.as_ref().unwrap().read_text(0..2).unwrap(),
+                "漏"
+            );
+        }
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![
+                key_event(Key::A, Modifiers::COMMAND),
+                key_event(Key::ArrowRight, Modifiers::NONE),
+            ],
+        );
+        assert_eq!(
+            reader.editor.cursor.selection(),
+            prefix.len() as u64..prefix.len() as u64,
+            "{:?}",
+            reader.notice
+        );
+        let new_text = if encoding == TextEncoding::Gbk {
+            "海"
+        } else {
+            "海🌊"
+        };
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![
+                egui::Event::Paste(new_text.into()),
+                key_event(Key::S, Modifiers::COMMAND),
+            ],
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reader.session.as_ref().unwrap().is_dirty() {
+            frame(&ctx, &mut reader, Default::default());
+            assert!(
+                Instant::now() < deadline,
+                "{}",
+                reader.notice.as_deref().unwrap_or("保存超时")
+            );
+            thread::yield_now();
+        }
+        let added: &[u8] = if encoding == TextEncoding::Gbk {
+            &[0xba, 0xa3]
+        } else {
+            &[0xba, 0xa3, 0x94, 0x39, 0xb0, 0x38]
+        };
+        assert_eq!(std::fs::read(&path).unwrap(), [prefix, added].concat());
+    }
+}
+
 #[test]
 fn status_tracks_display_cells_current_revision_and_absolute_path() {
     let dir = tempfile::tempdir_in(".").unwrap();

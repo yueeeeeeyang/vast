@@ -1,7 +1,7 @@
 //! 视口不能直接给出光标坐标时，复用行索引找到行首，在后台按原文测量显示列。
 
 use super::Session;
-use crate::{document::Document, encoding, position::DocumentOffset};
+use crate::{document::Document, position::DocumentOffset};
 use std::{
     io,
     sync::{
@@ -87,6 +87,7 @@ impl Drop for CaretPositionTask {
 
 /// 复用视口的制表位、宽字符及非法 UTF-8 规则。字节跳转允许停在字形内部或 CRLF 的 LF 上。
 fn caret_column(doc: &Document, mut start: u64, byte: u64, stop: &AtomicBool) -> io::Result<u64> {
+    let encoding = doc.encoding();
     let mut column = 0;
     while start < byte {
         if stop.load(Ordering::Relaxed) {
@@ -97,11 +98,11 @@ fn caret_column(doc: &Document, mut start: u64, byte: u64, stop: &AtomicBool) ->
         }
         let budget = (byte - start).min(COLUMN_BLOCK as u64) as usize;
         let bytes = doc.read(DocumentOffset(start), budget + 3)?;
-        let mut end = encoding::unit_start(&bytes, budget);
-        if let Some(line_end) = memchr::memchr2(b'\r', b'\n', &bytes[..end]) {
+        let mut end = encoding.unit_start(&bytes, budget);
+        if let Some(line_end) = encoding.find_break(&bytes[..end]) {
             end = line_end;
         }
-        let (used, next_column) = encoding::measure(&bytes, end, column, u64::MAX);
+        let (used, next_column) = encoding.measure(&bytes, end, column, u64::MAX);
         column = next_column;
         if used == 0 || budget as u64 == byte - start {
             break;
@@ -141,6 +142,73 @@ mod tests {
             caret_column(&doc, 0, base, &stop).unwrap_err().kind(),
             io::ErrorKind::Interrupted
         );
+    }
+
+    #[test]
+    fn utf16_offscreen_caret_counts_source_bytes_across_a_split_surrogate_pair() {
+        use crate::TextEncoding;
+        let prefix = COLUMN_BLOCK / 2 - 1;
+        let text = format!("头\r\n{}😀上\te\u{301}\r\n尾", "x".repeat(prefix));
+        for encoding in [TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+            let mut body = Vec::new();
+            encoding.try_encode_into(&text, &mut body).unwrap();
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), [encoding.bom(), &body].concat()).unwrap();
+            let doc = Document::open(file.path()).unwrap();
+            let stop = AtomicBool::new(false);
+            let start = 6;
+            let pair = start + 2 * prefix as u64;
+            let first_column = prefix as u64 + 1;
+            for (inside, column) in [
+                (0, 0),
+                (1, 0),
+                (2, 0),
+                (3, 0),
+                (4, 2),
+                (5, 2),
+                (6, 4),
+                (7, 4),
+                (8, 5),
+                (10, 6),
+                (11, 6),
+                (12, 6),
+                (13, 6),
+                (14, 6),
+                (15, 6),
+            ] {
+                assert_eq!(
+                    caret_column(&doc, start, pair + inside, &stop).unwrap(),
+                    first_column + column,
+                    "{encoding:?} {inside}"
+                );
+            }
+            // 从公共会话入口异步解析代理对内部、CRLF 末字节以及下一行行首。
+            let notify = thread::current();
+            let mut session = Session::open(file.path().into(), move || notify.unpark()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while session.is_loading() {
+                session.poll();
+                assert!(Instant::now() < deadline, "打开 UTF-16 文档超时");
+                if session.is_loading() {
+                    thread::park_timeout(Duration::from_millis(10));
+                }
+            }
+            for (byte, position) in [
+                (pair + 3, (2, first_column)),
+                (pair + 15, (2, first_column + 6)),
+                (pair + 16, (3, 1)),
+            ] {
+                let task = session.resolve_caret(byte).unwrap().unwrap();
+                loop {
+                    if let Some(result) = task.poll() {
+                        assert_eq!(result.unwrap(), position);
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "等候 UTF-16 光标超时");
+                    thread::park_timeout(Duration::from_millis(10));
+                }
+            }
+        }
     }
 
     #[test]

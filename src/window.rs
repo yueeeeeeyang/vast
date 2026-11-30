@@ -1,7 +1,7 @@
 use eframe::egui::{self, Vec2, ViewportCommand};
 
 pub(crate) const COMPACT_WINDOW: Vec2 = Vec2::new(540.0, 280.0);
-const SCREEN_FRACTION: f32 = 0.8;
+const SCREEN_FRACTION: f32 = 2.0 / 3.0;
 
 #[derive(Default)]
 pub(crate) enum StartupWindow {
@@ -98,9 +98,9 @@ mod tests {
     fn initial_size_uses_the_current_logical_screen_and_only_applies_once() {
         let window = egui::vec2(800.0, 600.0);
         for (screen, scale, expected) in [
-            (egui::vec2(1920.0, 1080.0), 1.0, egui::vec2(1536.0, 864.0)),
-            (egui::vec2(1440.0, 900.0), 2.0, egui::vec2(1152.0, 720.0)),
-            (egui::vec2(500.0, 320.0), 1.0, egui::vec2(400.0, 256.0)),
+            (egui::vec2(1920.0, 1080.0), 1.0, egui::vec2(1280.0, 720.0)),
+            (egui::vec2(1440.0, 900.0), 2.0, egui::vec2(960.0, 600.0)),
+            (egui::vec2(500.0, 320.0), 1.0, egui::vec2(333.0, 213.0)),
         ] {
             let ctx = egui::Context::default();
             let mut startup = StartupWindow::default();
@@ -140,7 +140,7 @@ mod tests {
         );
         assert_eq!(
             inner.map(|size| size * zoom),
-            Some(egui::vec2(1280.0, 800.0))
+            Some(egui::vec2(1067.0, 667.0))
         );
         assert_eq!(minimum.map(|size| size * zoom), Some(COMPACT_WINDOW));
     }
@@ -161,7 +161,7 @@ mod tests {
         let mut startup = StartupWindow::default();
         let output = ctx.run(raw, |ctx| startup.initialize(ctx));
         assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.iter().any(
-            |command| matches!(command, ViewportCommand::OuterPosition(pos) if *pos == egui::pos2(-1361.0, 87.0))
+            |command| matches!(command, ViewportCommand::OuterPosition(pos) if *pos == egui::pos2(-1260.0, 152.5))
         ));
     }
 
@@ -170,7 +170,7 @@ mod tests {
         let initial = egui::vec2(800.0, 600.0);
         let screen = egui::vec2(1500.0, 1000.0);
         for (next, maximized, expected) in [
-            (initial, false, Some(egui::vec2(1200.0, 800.0))),
+            (initial, false, Some(egui::vec2(1000.0, 667.0))),
             (egui::vec2(920.0, 640.0), false, None),
             (initial, true, None),
         ] {

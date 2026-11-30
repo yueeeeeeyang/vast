@@ -2,7 +2,7 @@
 use super::{BLOCK, check_cancel};
 use crate::{
     document::Document,
-    encoding::unit_start,
+    encoding::{TextEncoding, mapped::ChunkMap},
     position::{DocumentOffset, WindowOffset},
     viewport::Row,
 };
@@ -81,7 +81,10 @@ pub(super) fn visible_range(row: &Row, byte: u64) -> Option<Range<u64>> {
 }
 
 struct TextBlock {
+    index: usize,
     base: usize,
+    source: Range<usize>,
+    map: Option<ChunkMap>,
     text: String,
 }
 
@@ -90,12 +93,40 @@ impl TextBlock {
     /// 使字素游标既能跨块读取，也能直接返回源字节区间。
     fn read(doc: &Document, index: usize, cancelled: &AtomicBool) -> io::Result<Self> {
         check_cancel(cancelled)?;
+        let encoding = doc.encoding();
         let from = index * BLOCK;
         let to = (from + BLOCK).min(doc.len() as usize);
-        let base = from.saturating_sub(3);
-        let mut raw = doc.read(DocumentOffset(base as u64), to - base + 3)?;
-        let start = unit_start(&raw, from - base);
-        let end = unit_start(&raw, to - base);
+        let base = if encoding.is_gb() {
+            doc.scalar_start_cancellable(from as u64, || check_cancel(cancelled).is_ok())? as usize
+        } else {
+            encoding.align_unit(from.saturating_sub(4) as u64) as usize
+        };
+        let mut raw = doc.read(DocumentOffset(base as u64), to - base + 4)?;
+        let start = encoding.unit_start(&raw, from - base);
+        let end = encoding.unit_start(&raw, to - base);
+        let source = base + start..base + end;
+        if encoding != TextEncoding::Utf8 {
+            let mut map = ChunkMap::default();
+            let mut utf8 = Vec::new();
+            map.decode(encoding, &raw[start..end], &mut utf8, 0);
+            // 远跳时仅知道当前块前后的相对 UTF-8 长度。真实文件端点放置控制字符，
+            // 使字素游标在那里取得确定的边界，同时跨块仍按完整 Unicode 规则读取。
+            if source.start == 0 {
+                utf8.insert(0, 0);
+            }
+            if source.end == doc.len() as usize {
+                utf8.push(0);
+            }
+            let text = String::from_utf8(utf8)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            return Ok(Self {
+                index,
+                base: 0,
+                text,
+                map: Some(map),
+                source,
+            });
+        }
         raw.truncate(end);
         raw.drain(..start);
         let mut rest = raw.as_mut_slice();
@@ -119,9 +150,37 @@ impl TextBlock {
         let text = String::from_utf8(raw)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         Ok(Self {
-            base: base + start,
+            index,
+            base: source.start,
             text,
+            map: None,
+            source,
         })
+    }
+
+    fn source_at(&self, offset: usize) -> usize {
+        let local = offset - self.base;
+        self.source.start
+            + self.map.as_ref().map_or(local, |map| {
+                map.source(local.saturating_sub(usize::from(self.source.start == 0)))
+            })
+    }
+
+    fn floor(&self, byte: usize) -> usize {
+        let delta = byte - self.source.start;
+        let local = self.map.as_ref().map_or_else(
+            || self.text.floor_char_boundary(delta),
+            |map| {
+                let ceil = map.ceil(delta);
+                let prefix = usize::from(self.source.start == 0);
+                if map.source(ceil) == delta {
+                    prefix + ceil
+                } else {
+                    self.text.floor_char_boundary(prefix + ceil - 1)
+                }
+            },
+        );
+        self.base + local
     }
 
     fn end(&self) -> usize {
@@ -143,15 +202,36 @@ enum Step {
 }
 
 impl Words<'_> {
+    /// 相邻源块的 UTF-8 起点由前一块的实际长度确定，分段游标能在两个方向请求前后文。
     fn at(&mut self, byte: usize) -> io::Result<&TextBlock> {
-        if !(self.block.base..self.block.end()).contains(&byte) {
+        if self.block.map.is_none() && !(self.block.base..self.block.end()).contains(&byte) {
             let index = byte / BLOCK;
             self.block = TextBlock::read(self.doc, index, self.cancelled)?;
-            if byte >= self.block.end() {
+            if byte >= self.block.end() && self.block.source.end < self.doc.len() as usize {
                 self.block = TextBlock::read(self.doc, index + 1, self.cancelled)?;
             }
         }
+        while byte < self.block.base {
+            let index = self.block.index.checked_sub(1).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Grapheme context precedes the document",
+                )
+            })?;
+            let mut previous = TextBlock::read(self.doc, index, self.cancelled)?;
+            previous.base = self.block.base - previous.text.len();
+            self.block = previous;
+        }
+        while byte >= self.block.end() && self.block.source.end < self.doc.len() as usize {
+            let mut next = TextBlock::read(self.doc, self.block.index + 1, self.cancelled)?;
+            next.base = self.block.end();
+            self.block = next;
+        }
         Ok(&self.block)
+    }
+
+    fn source_at(&mut self, virtual_offset: usize) -> io::Result<usize> {
+        Ok(self.at(virtual_offset)?.source_at(virtual_offset))
     }
 
     fn kind_at(&mut self, byte: usize) -> io::Result<Kind> {
@@ -173,7 +253,7 @@ impl Words<'_> {
         let offset = cursor.cur_cursor();
         let mut byte = match step {
             Step::Previous => offset.saturating_sub(1),
-            _ => offset.min(self.doc.len() as usize - 1),
+            _ => offset,
         };
         loop {
             let block = self.at(byte)?;
@@ -220,20 +300,44 @@ pub(super) fn range(doc: &Document, byte: u64, cancelled: &AtomicBool) -> io::Re
         )
     })?;
     let byte = byte as usize;
+    let mut block = TextBlock::read(doc, byte / BLOCK, cancelled)?;
+    if byte >= block.source.end {
+        block = TextBlock::read(doc, block.index + 1, cancelled)?;
+    }
+    let virtual_len = if block.map.is_some() {
+        // GB 的单字节欧元符号占三个 UTF-8 字节，按最大膨胀率留出双向分段坐标。
+        let scale = if doc.encoding().is_gb() { 3 } else { 2 };
+        let limit = len
+            .checked_mul(scale)
+            .and_then(|n| n.checked_add(3))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "The file is too large to locate grapheme boundaries",
+                )
+            })?;
+        block.base = block.source.start * scale + 1;
+        limit
+    } else {
+        len
+    };
+    let aligned = block.floor(byte);
     let mut words = Words {
         doc,
         cancelled,
-        block: TextBlock::read(doc, byte / BLOCK, cancelled)?,
+        block,
     };
-    let block = words.at(byte)?;
-    let aligned = block.base + block.text.floor_char_boundary(byte - block.base);
-    let mut left = GraphemeCursor::new(aligned, len, true);
+    let mut left = GraphemeCursor::new(aligned, virtual_len, true);
     let mut start = words.step(&mut left, Step::Floor)?;
     let class = words.kind_at(start)?;
-    let mut right = GraphemeCursor::new(start, len, true);
+    let mut right = GraphemeCursor::new(start, virtual_len, true);
     let mut end = words.step(&mut right, Step::Next)?;
+    let mut source_start = words.source_at(start)?;
     if class != Kind::Single {
-        while start > 0 {
+        // 向左查找很长的标识符后，右边界应从原块继续，避免再次转码已遍历的前缀。
+        let right_index = words.at(end)?.index;
+        let right_base = words.block.base;
+        while source_start > 0 {
             // ASCII 标识符可能独占数 GiB。只在连续 ASCII 内部跳过字素，
             // 两端留给 Unicode 分段，以识别与块外字符结合的情形。
             let block = words.at(start - 1)?;
@@ -244,15 +348,22 @@ pub(super) fn range(doc: &Document, byte: u64, cancelled: &AtomicBool) -> io::Re
                 .count();
             if run > 1 {
                 start -= run - 1;
-                left = GraphemeCursor::new(start, len, true);
+                left = GraphemeCursor::new(start, virtual_len, true);
             }
             let previous = words.step(&mut left, Step::Previous)?;
             if words.kind_at(previous)? != class {
                 break;
             }
             start = previous;
+            source_start = words.source_at(start)?;
         }
-        while end < len && words.kind_at(end)? == class {
+        // ASCII 快跳也可能直接抵达另一个类别，其剩余一字素之前即为选区起点。
+        source_start = words.source_at(start)?;
+        if words.block.index != right_index {
+            words.block = TextBlock::read(doc, right_index, cancelled)?;
+            words.block.base = right_base;
+        }
+        while words.source_at(end)? < len && words.kind_at(end)? == class {
             let block = words.at(end)?;
             let run = block.text.as_bytes()[end - block.base..]
                 .iter()
@@ -260,10 +371,120 @@ pub(super) fn range(doc: &Document, byte: u64, cancelled: &AtomicBool) -> io::Re
                 .count();
             if run > 1 {
                 end += run - 1;
-                right = GraphemeCursor::new(end, len, true);
+                right = GraphemeCursor::new(end, virtual_len, true);
             }
             end = words.step(&mut right, Step::Next)?;
         }
     }
-    Ok(start as u64..end as u64)
+    Ok(source_start as u64..words.source_at(end)? as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edit::EditSnapshot;
+
+    #[test]
+    fn malformed_utf16_remains_a_single_selectable_source_unit() {
+        use std::io::Write;
+        for encoding in [TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            file.write_all(encoding.bom()).unwrap();
+            for unit in [65u16, 0xd802, 66] {
+                let bytes = if encoding == TextEncoding::Utf16Le {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                };
+                file.write_all(&bytes).unwrap();
+            }
+            file.write_all(&[10]).unwrap();
+            let doc = Document::open(file.path()).unwrap();
+            for (byte, expected) in [(1, 0..2), (2, 2..4), (3, 2..4), (4, 4..6), (6, 6..7)] {
+                assert_eq!(
+                    range(&doc, byte, &AtomicBool::new(false)).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gb_word_selection_crosses_ambiguous_block_edges_and_keeps_alias_lengths() {
+        use std::io::Write;
+        for encoding in [TextEncoding::Gbk, TextEncoding::Gb18030] {
+            let mut bytes = vec![b'!'];
+            bytes.extend([0x81, b'A'].repeat(BLOCK));
+            let end = bytes.len() as u64;
+            bytes.extend_from_slice(b"\x80\xa2\xe3");
+            if encoding == TextEncoding::Gb18030 {
+                bytes.extend_from_slice(b"\x94\x39\xda\x33");
+            }
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            file.write_all(&bytes).unwrap();
+            let document = Document::open_with_encoding(file.path(), Some(encoding)).unwrap();
+            for (at, expected) in [
+                (BLOCK as u64, 1..end),
+                (end, end..end + 1),
+                (end + 2, end + 1..end + 3),
+            ] {
+                assert_eq!(
+                    range(&document, at, &AtomicBool::new(false)).unwrap(),
+                    expected
+                );
+            }
+            if encoding == TextEncoding::Gb18030 {
+                assert_eq!(
+                    range(&document, end + 5, &AtomicBool::new(false)).unwrap(),
+                    end + 3..end + 7
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn utf16_selection_uses_grapheme_context_across_blocks_in_both_directions() {
+        let prefixes = [
+            // 长区域指示符序列的奇偶性决定末尾两个标量是否同属一个旗帜。
+            ("🇨".repeat(BLOCK / 2 + 1), "🇳", "🇺🇸"),
+            // ZWJ 后的目标表情与块外的基字符属于同一字素。
+            (format!("!👩{}", "\u{301}".repeat(BLOCK)), "\u{200d}👦", "!"),
+            // 长标识符由开头字母和跨块的组合字符组成。
+            (format!("A{}", "\u{301}".repeat(BLOCK)), "中", "!"),
+            (String::new(), "𠮷", "abc"),
+            ("甲".into(), "\r", "\n"),
+        ];
+        for encoding in [TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+            for (prefix, middle, suffix) in &prefixes {
+                let text = format!("{prefix}{middle}{suffix}");
+                let doc = Document::Edited(EditSnapshot::new(&text, encoding, true));
+                let pos = encoding.try_encoded_len(prefix).unwrap();
+                let mut bounds = Vec::new();
+                let mut at = 0u64;
+                for group in text.graphemes(true) {
+                    let class = kind(group.chars().next().unwrap());
+                    let end = at + encoding.try_encoded_len(group).unwrap();
+                    if class != Kind::Single
+                        && bounds.last().is_some_and(|(prev, _)| *prev == class)
+                    {
+                        let (_, range): &mut (Kind, Range<u64>) = bounds.last_mut().unwrap();
+                        range.end = end;
+                    } else {
+                        bounds.push((class, at..end));
+                    }
+                    at = end;
+                }
+                let (_, expected) = bounds
+                    .iter()
+                    .find(|(_, range)| range.contains(&pos))
+                    .unwrap();
+                for inside in [pos, pos + 1] {
+                    assert_eq!(
+                        range(&doc, inside, &AtomicBool::new(false)).unwrap(),
+                        *expected
+                    );
+                }
+            }
+        }
+    }
 }

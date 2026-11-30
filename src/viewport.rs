@@ -2,17 +2,16 @@
 
 mod horizontal;
 use crate::document::PageCache;
-use crate::encoding::{self, OffsetMap};
+use crate::encoding::{self, OffsetMap, TextEncoding};
 use crate::position::{DocumentOffset, WindowOffset};
 pub(crate) use horizontal::HorizontalLayout;
-use memchr::{memchr2, memrchr2};
 use std::{io, ops::Range};
 
 // 无索引的局部行导航只探测邻近区间，防止无换行输入把一次滚轮事件变成全文扫描。
 const LINE_PROBE: usize = 64 * 1024;
 const MAX_ROWS: usize = 512;
 const MAX_COLUMNS: usize = 2048;
-const UTF8_CONTEXT: usize = 4;
+const CHAR_CONTEXT: usize = 4;
 
 /// 固定单次视口的行数预算，索引补屏与首次排版使用同一上限。
 pub(crate) fn visible_row_count(rows: usize) -> usize {
@@ -72,6 +71,25 @@ impl Row {
     /// 将显示片段内的 UTF-8 边界映射回文档；位于展示替换符内部或越界时返回空。
     pub fn document_offset(&self, offset: WindowOffset) -> Option<DocumentOffset> {
         self.map.document_offset(self.start, &self.text, offset)
+    }
+
+    /// 将片段内的文档字符边界映回排版文本，片段外及字符中部返回空。
+    pub fn window_offset(&self, offset: DocumentOffset) -> Option<WindowOffset> {
+        self.map.window_offset(self.start, &self.text, offset)
+    }
+
+    /// 返回可着色的文档范围，包含右侧预览字形的原始字节。换行在正文中没有字形。
+    pub fn visible_document_range(&self) -> Range<u64> {
+        let end = self
+            .document_offset(WindowOffset(self.text.len()))
+            .expect("片段末尾是文档字符边界")
+            .0;
+        let preview_bytes = if self.right_preview.is_some() {
+            self.edge_bytes
+        } else {
+            0
+        };
+        self.start..end + preview_bytes as u64
     }
 
     /// 返回本片段覆盖的文档字节及对应显示列，均为半开区间。片段外或空范围返回空。
@@ -144,11 +162,23 @@ impl View {
 /// 在文档中确定可解码的字符起点，CRLF 中的 LF 与前方 CR 属于同一个换行。
 pub(crate) fn aligned(cache: &mut PageCache, anchor: u64) -> io::Result<u64> {
     let anchor = anchor.min(cache.len());
-    let base = anchor.saturating_sub(UTF8_CONTEXT as u64);
-    let bytes = cache.read(base, 2 * UTF8_CONTEXT)?;
-    let mut at = encoding::unit_start(&bytes, (anchor - base) as usize);
-    if at > 0 && bytes.get(at) == Some(&b'\n') && bytes[at - 1] == b'\r' {
-        at -= 1;
+    let encoding = cache.encoding();
+    let size = encoding.unit_bytes();
+    if encoding.is_gb() {
+        let at = cache.gb_scalar_start(anchor)?;
+        if at > 0 && cache.read(at - 1, 2)? == b"\r\n" {
+            return Ok(at - 1);
+        }
+        return Ok(at);
+    }
+    let base = encoding.align_unit(anchor.saturating_sub(CHAR_CONTEXT as u64));
+    let bytes = cache.read(base, 2 * CHAR_CONTEXT + size)?;
+    let mut at = encoding.unit_start(&bytes, (anchor - base) as usize);
+    if at >= size
+        && encoding.ascii(&bytes, at) == Some(b'\n')
+        && encoding.ascii(&bytes, at - size) == Some(b'\r')
+    {
+        at -= size;
     }
     Ok(base + at as u64)
 }
@@ -178,10 +208,12 @@ pub(crate) fn rows_above_target(
 /// 纵条的字节目标只决定顶行。若局部找不到行首，直接以可解码片段为基准，保证远跳有界。
 pub(crate) fn scroll_anchor(cache: &mut PageCache, target: u64) -> io::Result<u64> {
     let target = aligned(cache, target)?;
-    let base = target.saturating_sub(LINE_PROBE as u64);
+    let encoding = cache.encoding();
+    let base = encoding.align_unit(target.saturating_sub(LINE_PROBE as u64));
     let prefix = cache.read(base, (target - base) as usize)?;
-    Ok(memrchr2(b'\r', b'\n', &prefix)
-        .map(|end| base + end as u64 + 1)
+    Ok(encoding
+        .rfind_break(&prefix)
+        .map(|end| base + (end + encoding.unit_bytes()) as u64)
         .unwrap_or(if base == 0 { 0 } else { target }))
 }
 
@@ -194,17 +226,35 @@ pub(crate) fn load_view(
 ) -> io::Result<View> {
     let columns = columns.clamp(1, MAX_COLUMNS);
     let anchor = aligned(cache, anchor)?;
-    // 每列最多容纳两个零宽或普通字符，每个 UTF-8 标量最多占四个字节。
-    let base = anchor.saturating_sub((8 * columns + UTF8_CONTEXT) as u64);
+    // 每列最多容纳两个零宽或普通字符，当前支持的编码每个标量最多占四个字节。
+    let encoding = cache.encoding();
+    let base = encoding.align_unit(anchor.saturating_sub((8 * columns + CHAR_CONTEXT) as u64));
     let at = (anchor - base) as usize;
-    let context = cache.read(base, at + UTF8_CONTEXT)?;
-    let start = memrchr2(b'\r', b'\n', &context[..at])
-        .map(|i| i + 1)
+    let context = cache.read(base, at + CHAR_CONTEXT)?;
+    let start = encoding
+        .rfind_break(&context[..at])
+        .map(|i| i + encoding.unit_bytes())
         .or((base == 0).then_some(0));
-    let visible_start = if anchor == cache.len() || encoding::break_width(&context, at) > 0 {
-        encoding::suffix_start(&context, at, columns)
+    let visible_start = if anchor == cache.len() || encoding.break_width(&context, at) > 0 {
+        // 若已读到分隔符，行首就是可信的 GB 边界。否则将局部窗口缩到首个完整字符。
+        if encoding.is_gb() {
+            let aligned = if let Some(line) = start {
+                line
+            } else {
+                let floor = cache.gb_scalar_start(base)?;
+                if floor < base {
+                    let head = cache.read(floor, CHAR_CONTEXT)?;
+                    encoding.first_unit(&head).bytes - (base - floor) as usize
+                } else {
+                    0
+                }
+            };
+            aligned + encoding.suffix_start(&context[aligned..], at - aligned, columns)
+        } else {
+            encoding.suffix_start(&context, at, columns)
+        }
     } else if let Some(start) = start {
-        let visible = encoding::prefix_length(&context[start..], columns);
+        let visible = encoding.prefix_length(&context[start..], columns);
         if start + visible > at { start } else { at }
     } else {
         at
@@ -222,8 +272,14 @@ pub(crate) fn load_exact_view(
     let rows = visible_row_count(rows);
     let columns = columns.clamp(1, MAX_COLUMNS);
     let anchor = aligned(cache, anchor)?;
-    let continues_left =
-        anchor > 0 && !matches!(cache.read(anchor - 1, 1)?.first(), Some(b'\n' | b'\r'));
+    let encoding = cache.encoding();
+    let size = encoding.unit_bytes();
+    let continues_left = if anchor < size as u64 {
+        anchor != 0
+    } else {
+        let previous = cache.read(anchor - size as u64, size)?;
+        encoding.align_unit(anchor) != anchor || encoding.find_break(&previous).is_none()
+    };
     let mut view = View {
         anchor,
         first_line_number: (anchor == 0).then_some(1),
@@ -237,12 +293,12 @@ pub(crate) fn load_exact_view(
     let mut window = LineWindow::new(cache, anchor)?;
     for row_number in 0..rows {
         let (line, next) = window.line(cache, position)?;
-        let shown = encoding::prefix_length(line, columns);
-        let decoded = encoding::decode(&line[..shown], position, 0);
+        let shown = encoding.prefix_length(line, columns);
+        let decoded = encoding.decode(&line[..shown], position, 0);
         let end = position + line.len() as u64;
         let line_break_bytes = next.map_or(0, |next| (next - end) as usize);
         let (right_preview, edge_bytes, edge_columns) =
-            encoding::preview_glyph(&line[shown..], decoded.end_column, line_break_bytes);
+            encoding.preview_glyph(&line[shown..], decoded.end_column, line_break_bytes);
         let end = (next.is_some() || end == cache.len()).then_some(end);
         // 已经读到普通长行的行尾时，一次测准宽度，拖动滚动条即可抵达末列。
         let measure_limit = if end.is_some() && line.len() <= 16 * 1024 {
@@ -252,10 +308,10 @@ pub(crate) fn load_exact_view(
                 .max(512)
                 .min(
                     line.len()
-                        .saturating_sub(if end.is_none() { UTF8_CONTEXT } else { 0 }),
+                        .saturating_sub(if end.is_none() { CHAR_CONTEXT } else { 0 }),
                 )
         };
-        let (measured_bytes, measured_width) = encoding::measure(line, measure_limit, 0, u64::MAX);
+        let (measured_bytes, measured_width) = encoding.measure(line, measure_limit, 0, u64::MAX);
         view.rows.push(Row {
             width_columns: 0,
             origin: position,
@@ -285,7 +341,7 @@ pub(crate) fn load_exact_view(
     Ok(view)
 }
 
-/// 多行共用一次局部读取，末字节用作换行前瞻，避免把跨窗口的 CRLF 拆成两行。
+/// 多行共用一次局部读取，额外的码元用作换行前瞻，避免把跨窗口的 CRLF 拆成两行。
 struct LineWindow {
     base: u64,
     bytes: Vec<u8>,
@@ -295,7 +351,7 @@ impl LineWindow {
     fn new(cache: &mut PageCache, position: u64) -> io::Result<Self> {
         Ok(Self {
             base: position,
-            bytes: cache.read(position, LINE_PROBE + 1)?,
+            bytes: cache.read(position, LINE_PROBE + cache.encoding().unit_bytes())?,
         })
     }
 
@@ -305,26 +361,31 @@ impl LineWindow {
         cache: &mut PageCache,
         position: u64,
     ) -> io::Result<(&'a [u8], Option<u64>)> {
+        let encoding = cache.encoding();
         let mut at = (position - self.base) as usize;
         let mut limit = self.probe_limit(cache.len());
         if at > 0
             && self.base + (self.bytes.len() as u64) < cache.len()
-            && (at >= limit || memchr2(b'\r', b'\n', &self.bytes[at..limit]).is_none())
+            && (at >= limit || encoding.find_break(&self.bytes[at..limit]).is_none())
         {
             *self = Self::new(cache, position)?;
             at = 0;
             limit = self.probe_limit(cache.len());
         }
         let prefix = &self.bytes[at..limit];
-        if let Some(end) = memchr2(b'\r', b'\n', prefix) {
-            let width = encoding::break_width(&self.bytes, at + end);
+        if let Some(end) = encoding.find_break(prefix) {
+            let width = encoding.break_width(&self.bytes, at + end);
             return Ok((&prefix[..end], Some(position + (end + width) as u64)));
         }
         Ok((prefix, None))
     }
 
     fn probe_limit(&self, length: u64) -> usize {
-        self.bytes.len() - usize::from(self.base + (self.bytes.len() as u64) < length)
+        if self.base + (self.bytes.len() as u64) < length {
+            LINE_PROBE
+        } else {
+            self.bytes.len()
+        }
     }
 }
 
@@ -346,19 +407,21 @@ pub(crate) fn move_rows(cache: &mut PageCache, anchor: u64, delta: i32) -> io::R
             position = next;
         }
     } else if delta < 0 {
+        let encoding = cache.encoding();
         let mut end = position;
-        let mut base = end.saturating_sub(LINE_PROBE as u64);
+        let mut base = encoding.align_unit(end.saturating_sub(LINE_PROBE as u64));
         let mut bytes = cache.read(base, (end - base) as usize)?;
         for _ in 0..steps {
             let mut at = (position - base) as usize;
             // 若已走到当前探测块前端，用锚点重新定位，避免漏掉跨块的前一行。
-            if base > 0 && end != position && previous_start(&bytes[..at], base).is_none() {
+            if base > 0 && end != position && previous_start(&bytes[..at], base, encoding).is_none()
+            {
                 end = position;
-                base = end.saturating_sub(LINE_PROBE as u64);
+                base = encoding.align_unit(end.saturating_sub(LINE_PROBE as u64));
                 bytes = cache.read(base, (end - base) as usize)?;
                 at = bytes.len();
             }
-            let Some(previous) = previous_start(&bytes[..at], base) else {
+            let Some(previous) = previous_start(&bytes[..at], base, encoding) else {
                 return Ok((position, true));
             };
             if previous == position {
@@ -371,15 +434,20 @@ pub(crate) fn move_rows(cache: &mut PageCache, anchor: u64, delta: i32) -> io::R
 }
 
 /// 给定锚点之前的字节，先跨过当前行开头，再定位前一行开头。
-fn previous_start(prefix: &[u8], base: u64) -> Option<u64> {
-    let Some(mut separator) = memrchr2(b'\r', b'\n', prefix) else {
+fn previous_start(prefix: &[u8], base: u64, encoding: TextEncoding) -> Option<u64> {
+    let Some(mut separator) = encoding.rfind_break(prefix) else {
         return (base == 0).then_some(0);
     };
-    if separator > 0 && prefix[separator] == b'\n' && prefix[separator - 1] == b'\r' {
-        separator -= 1;
+    let size = encoding.unit_bytes();
+    if separator >= size
+        && encoding.ascii(prefix, separator) == Some(b'\n')
+        && encoding.ascii(prefix, separator - size) == Some(b'\r')
+    {
+        separator -= size;
     }
-    memrchr2(b'\r', b'\n', &prefix[..separator])
-        .map(|prev| base + (prev + 1) as u64)
+    encoding
+        .rfind_break(&prefix[..separator])
+        .map(|prev| base + (prev + size) as u64)
         .or((base == 0).then_some(0))
 }
 
@@ -398,6 +466,61 @@ mod tests {
         file.write_all(bytes).unwrap();
         let cache = PageCache::new(Arc::new(Document::open(file.path()).unwrap()));
         (file, cache)
+    }
+
+    #[test]
+    fn utf16_far_navigation_aligns_pairs_crlf_and_keeps_reads_bounded() {
+        for encoding in [TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+            let encode = |text: &str| {
+                text.encode_utf16()
+                    .flat_map(|word| {
+                        if encoding == TextEncoding::Utf16Le {
+                            word.to_le_bytes()
+                        } else {
+                            word.to_be_bytes()
+                        }
+                    })
+                    .collect::<Vec<u8>>()
+            };
+            let far = 100u64 << 30;
+            let mut file = NamedTempFile::new().unwrap();
+            file.write_all(encoding.bom()).unwrap();
+            file.write_all(&encode("文")).unwrap();
+            file.seek(SeekFrom::Start(far + 2)).unwrap();
+            file.write_all(&encode("\n上\t🌊海\r\n次行\r尾")).unwrap();
+            let mut cache = PageCache::new(Arc::new(Document::open(file.path()).unwrap()));
+            for offset in 6..10 {
+                assert_eq!(aligned(&mut cache, far + offset).unwrap(), far + 6);
+                let view = load_view(&mut cache, far + offset, 4, 12).unwrap();
+                assert_eq!(view.rows[0].text, "上  🌊海");
+                assert_eq!(
+                    view.rows[0].project_range(&(far + 6..far + 10)),
+                    Some((far + 6..far + 10, 4..6))
+                );
+                assert_eq!(view.rows[0].next_line_start(), Some(far + 16));
+            }
+            for offset in 12..16 {
+                assert_eq!(aligned(&mut cache, far + offset).unwrap(), far + 12);
+            }
+            assert_eq!(
+                move_rows(&mut cache, far + 16, -1).unwrap(),
+                (far + 2, false)
+            );
+            assert_eq!(
+                move_rows(&mut cache, far + 2, 2).unwrap(),
+                (far + 22, false)
+            );
+            let mut view = load_exact_view(&mut cache, far + 2, 2, 2).unwrap();
+            HorizontalLayout::default()
+                .project(&mut cache, &mut view, Some(4), 2)
+                .unwrap();
+            assert_eq!(view.rows[0].text, "🌊");
+            assert_eq!(
+                view.rows[0].document_offset(WindowOffset(4)),
+                Some(DocumentOffset(far + 10))
+            );
+            assert!(cache.bytes_read() < (1 << 20));
+        }
     }
 
     #[test]
@@ -430,7 +553,7 @@ mod tests {
 
     #[test]
     fn jumps_to_every_byte_including_malformed_utf8_and_maps_source_offsets() {
-        let (_file, mut cache) = setup(b"head\n\xE2\x82X\t\xf0\x9f\x98\x80\n");
+        let (_file, mut cache) = setup(b"\xef\xbb\xbfhead\n\xE2\x82X\t\xf0\x9f\x98\x80\n");
         let view = load_view(&mut cache, 6, 1, 30).unwrap();
         let row = &view.rows[0];
         assert_eq!(row.start, 5);
@@ -447,6 +570,17 @@ mod tests {
             let end = row.document_offset(WindowOffset(row.text.len())).unwrap().0;
             assert!(row.start <= target && target <= end);
         }
+    }
+
+    #[test]
+    fn visible_syntax_range_includes_the_edge_glyph_and_omits_hidden_text_and_crlf() {
+        let (_file, mut cache) = setup("A\t水more\r\nend\n".as_bytes());
+        let view = load_exact_view(&mut cache, 0, 3, 4).unwrap();
+        assert_eq!(view.rows[0].text, "A   ");
+        assert_eq!(view.rows[0].right_preview, Some('水'));
+        assert_eq!(view.rows[0].visible_document_range(), 0..5);
+        assert_eq!(view.rows[1].visible_document_range(), 11..14);
+        assert_eq!(view.rows[2].visible_document_range(), 15..15);
     }
 
     #[test]

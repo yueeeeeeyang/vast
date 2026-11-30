@@ -9,6 +9,51 @@ use std::{
 use tempfile::NamedTempFile;
 use vast::{Navigation, Session};
 
+#[test]
+fn new_gb_navigation_supersedes_a_seek_into_an_unindexed_ambiguous_run() {
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(b"first\nsecond\n").unwrap();
+    let far = 99u64 << 30;
+    file.seek(SeekFrom::Start(far - (2 << 20))).unwrap();
+    file.write_all(&[0xb0, 0xa1].repeat((1 << 20) + 8)).unwrap();
+    let consumer = thread::current();
+    let mut session = Session::open_with_encoding(
+        file.path().to_owned(),
+        Some(vast::TextEncoding::Gb18030),
+        move || consumer.unpark(),
+    )
+    .unwrap();
+    go(&mut session, Navigation::Byte(0));
+    session.navigate(Navigation::Byte(far), 2, 64);
+    // 目标之前有未索引的连续高位字节；后来的导航应当能立即返回开头。
+    go(&mut session, Navigation::ScrollToLine(2));
+    assert_eq!(session.view().unwrap().rows[0].text, "second");
+    assert!(session.progress().scanned < far);
+}
+
+#[test]
+fn gb_jump_into_a_long_chinese_record_resolves_before_the_prefix_is_indexed() {
+    let mut file = NamedTempFile::new().unwrap();
+    let far = 70_u64 << 30;
+    file.seek(SeekFrom::Start(far)).unwrap();
+    file.write_all(b"\n").unwrap();
+    file.write_all(&[0xb0, 0xa1].repeat(120 * 1024)).unwrap();
+    file.write_all(b"\r\nend").unwrap();
+    let consumer = thread::current();
+    let mut session = Session::open_with_encoding(
+        file.path().to_owned(),
+        Some(vast::TextEncoding::Gbk),
+        move || consumer.unpark(),
+    )
+    .unwrap();
+    let target = far + (200 << 10);
+    go(&mut session, Navigation::Byte(target));
+    let view = session.view().unwrap();
+    assert_eq!(view.anchor, target - 1);
+    assert!(view.rows[0].text.starts_with('啊'));
+    assert!(session.progress().scanned < far);
+}
+
 fn open(path: &Path) -> Session {
     let consumer = thread::current();
     Session::open(path.to_owned(), move || consumer.unpark()).unwrap()
@@ -43,7 +88,7 @@ fn a_far_read_only_view_reports_invalid_utf8_before_the_index_reaches_it() {
     go(&mut session, Navigation::Byte(offset));
     assert!(!session.view().unwrap().rows[0].invalid.is_empty());
     let format = session.file_format().unwrap();
-    assert!(format.has_utf8_bom && format.has_invalid_utf8);
+    assert!(format.has_bom && format.has_invalid_encoding);
     assert!(!format.complete);
 }
 
@@ -199,11 +244,11 @@ fn source_replacement_and_unsupported_encoding_are_reported() {
     assert!(session.view().is_none());
     File::create(&path)
         .unwrap()
-        .write_all(b"\xff\xfeA\0")
+        .write_all(b"\xff\xfe\0\0A\0\0\0")
         .unwrap();
     let mut unsupported = open(&path);
     settle(&mut unsupported);
-    assert!(unsupported.error().unwrap().contains("UTF-16LE"));
+    assert!(unsupported.error().unwrap().contains("UTF-32LE"));
 }
 
 #[test]

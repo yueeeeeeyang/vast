@@ -1,5 +1,6 @@
 mod caret_position;
 mod editing;
+mod highlighting;
 mod selection;
 pub use caret_position::CaretPositionTask;
 pub use selection::{SelectionTask, SelectionUnit};
@@ -18,8 +19,10 @@ use std::{
 use crate::{
     document::{Document, PageCache},
     edit::{EDIT_LIMIT_BYTES, EditHistory, EditSnapshot},
+    encoding::TextEncoding,
+    highlight::SyntaxLanguage,
     line_index::LineIndex,
-    position::DocumentOffset,
+    position::SourceOffset,
     search::{SearchCounts, SearchOptions, SearchStatus, SearchWorker},
     storage::Source,
     viewport::{HorizontalLayout, View, load_exact_view, load_view, move_rows},
@@ -196,6 +199,7 @@ pub struct Session {
     path: PathBuf,
     shared: Arc<Shared>,
     search: SearchWorker,
+    highlight: Option<highlighting::Highlighting>,
     serial: u64,
     loading: bool,
     view: Option<View>,
@@ -214,9 +218,20 @@ impl Session {
     /// 启动本地文件会话。视口线程创建错误同步返回，后续打开、读取和索引错误通过 poll 交付。
     /// 视口、索引与搜索线程都可能调用 notify，回调只需唤醒界面。
     pub fn open(path: PathBuf, notify: impl Fn() + Send + Sync + 'static) -> io::Result<Self> {
+        Self::open_with_encoding(path, None, notify)
+    }
+
+    /// 在读取线程确定编码。无 BOM 且未指定编码时自动识别，所有导航沿用所选编码的正文字节。
+    pub fn open_with_encoding(
+        path: PathBuf,
+        preferred: Option<TextEncoding>,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Self> {
         let path = std::path::absolute(path)?;
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(notify);
         let search = SearchWorker::new(notify.clone());
+        let highlight = SyntaxLanguage::from_path(&path)
+            .map(|language| highlighting::Highlighting::new(language, notify.clone()));
         let shared = Arc::new(Shared {
             mailbox: Mutex::new(Mailbox {
                 request: Some(Request::new(0, 48, 120)),
@@ -235,7 +250,7 @@ impl Session {
         thread::Builder::new()
             .name("vast-reader".into())
             .spawn(move || {
-                if let Err(error) = worker.run(&worker_path) {
+                if let Err(error) = worker.run(&worker_path, preferred) {
                     let mailbox = worker.mailbox.lock().expect("请求邮箱已损坏");
                     worker.fail(&worker_path, error, mailbox);
                 }
@@ -244,6 +259,7 @@ impl Session {
             path,
             shared,
             search,
+            highlight,
             serial: 0,
             loading: true,
             view: None,
@@ -314,6 +330,7 @@ impl Session {
             self.loading = false;
             self.view = None;
             self.search.cancel();
+            self.highlight = None;
             return;
         }
         let (reply, resolved_line) = {
@@ -339,9 +356,12 @@ impl Session {
                     self.loading = serial != self.serial || view.horizontal_pending;
                     // 远跳可先于顺序索引到达非法字节，状态栏应立即反映已知的解码异常。
                     if view.rows.iter().any(|row| !row.invalid.is_empty()) {
-                        self.shared.index.mark_invalid_utf8();
+                        self.shared.index.mark_invalid_encoding();
                     }
                     self.view = Some(view);
+                    if let Some(highlight) = &mut self.highlight {
+                        highlight.requested_rows = None;
+                    }
                 }
                 Err(error) => {
                     self.loading = false;
@@ -381,7 +401,7 @@ impl Session {
         )
     }
 
-    fn current_document(&self) -> Option<&Arc<Document>> {
+    pub(crate) fn current_document(&self) -> Option<&Arc<Document>> {
         self.edited_document.as_ref().or_else(|| {
             self.shared
                 .document_metrics
@@ -584,32 +604,49 @@ impl Shared {
         }
     }
 
-    fn run(self: &Arc<Self>, path: &Path) -> io::Result<()> {
-        let mut document = Arc::new(Document::open(path)?);
-        let length = document.len();
-        let Document::Source { source, body_start } = document.as_ref() else {
-            unreachable!("打开文件应得到磁盘快照")
-        };
-        // 先按含 BOM 的文件大小分流，超限文件直接保留只读、按需读取路径。
-        let editable = if source.len() > EDIT_LIMIT_BYTES {
+    fn run(self: &Arc<Self>, path: &Path, preferred: Option<TextEncoding>) -> io::Result<()> {
+        let source = Arc::new(Source::open(path)?);
+        // 只为可编辑文件读取全文；同一份原字节用于编码判定和编辑快照，避免重复读盘。
+        let contents = if source.len() > EDIT_LIMIT_BYTES {
             Err("File exceeds 64 MiB")
         } else if source.is_read_only()? {
             Err("File permissions are read-only")
         } else {
-            let bytes = document.read(DocumentOffset(0), length as usize)?;
-            let snapshot = std::str::from_utf8(&bytes)
-                .map(|text| EditSnapshot::new(text, body_start.0 != 0))
-                .map_err(|_| {
-                    self.index.mark_invalid_utf8();
-                    "File contains invalid UTF-8"
-                });
-            document.validate()?;
-            snapshot
+            let mut bytes = vec![0; source.len() as usize];
+            source.read_exact(SourceOffset(0), &mut bytes)?;
+            Ok(bytes)
         };
+        let mut document = Arc::new(Document::from_source(
+            source.clone(),
+            preferred,
+            contents.as_deref().ok(),
+        )?);
+        let editable = match contents {
+            Err(reason) => Err(reason),
+            Ok(bytes) => {
+                let encoding = document.encoding();
+                let header = bytes.len() - document.len() as usize;
+                match EditSnapshot::from_bytes(&bytes[header..], encoding, header != 0) {
+                    Ok(snapshot) => Ok(snapshot),
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                        self.index.mark_invalid_encoding();
+                        Err(match encoding {
+                            TextEncoding::Utf8 => "File contains invalid UTF-8",
+                            TextEncoding::Utf16Le => "File contains invalid UTF-16LE",
+                            TextEncoding::Utf16Be => "File contains invalid UTF-16BE",
+                            TextEncoding::Gbk => "File contains invalid GBK",
+                            TextEncoding::Gb18030 => "File contains invalid GB18030",
+                        })
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        document.validate()?;
         let line_number_digits = self.index.initial_line_number_digits(&document)?;
         self.document_metrics.get_or_init(|| DocumentMetrics {
             document: document.clone(),
-            source: source.clone(),
+            source,
             editable,
             line_number_digits,
         });
@@ -659,7 +696,7 @@ impl Shared {
                     break (None, None, scanned);
                 }
                 mailbox.wake_at_byte = match (pending_request.as_ref(), pending_line_anchor) {
-                    (Some(_), _) => Some(scanned.saturating_add(1)),
+                    (Some(_), _) => Some(retry_after.unwrap_or(scanned).saturating_add(1)),
                     (None, anchor) => anchor,
                 };
                 mailbox = self.changed.wait(mailbox).expect("请求邮箱已损坏");
@@ -692,56 +729,69 @@ impl Shared {
             };
             if let Some(request) = request {
                 // 输入越界是可恢复错误，源文件或 I/O 错误则使整份快照失效。
-                let reply = match self.build_view(&document, &mut cache, anchor, &request) {
+                let build = (|| -> io::Result<Option<View>> {
+                    let Some(mut view) =
+                        self.build_view(&document, &mut cache, anchor, &request)?
+                    else {
+                        return Ok(None);
+                    };
+                    let anchor = view.anchor;
+                    view.first_line_number = match request.target {
+                        Some(Navigation::Line(line) | Navigation::ScrollToLine(line))
+                            if request.row_delta == 0 =>
+                        {
+                            Some(line)
+                        }
+                        _ => self.index.line_number_at(&document, anchor, known_line)?,
+                    };
+                    pending_line_anchor = match view.first_line_number {
+                        Some(number) => {
+                            known_line = Some((anchor, number));
+                            None
+                        }
+                        None => Some(anchor),
+                    };
+                    // 长行的下一行可能超出局部探测范围。已知位置直接补屏，
+                    // 前缀尚未扫到时先交付可读部分，继续对同一视口渐进补齐。
+                    if self.fill_indexed_rows(&document, &mut cache, &mut view, &request)? {
+                        retry_after = Some(scanned);
+                        pending_request =
+                            Some(Request::new(request.serial, request.rows, request.columns));
+                    }
+                    if anchor == 0 {
+                        // 首屏通常比文件末尾的残余几行更有代表性，复用它无需额外读盘。
+                        opening_line_sample = view.line_sample().or(opening_line_sample);
+                    } else if view.first_line_number.is_none() {
+                        view.estimated_first_line_number = self.index.estimate_line_number(
+                            anchor,
+                            opening_line_sample.or_else(|| view.line_sample()),
+                        )?;
+                    }
+                    if let Some(retry) =
+                        project_columns(&mut horizontal, &mut cache, &mut view, &request, column)?
+                    {
+                        pending_request = Some(retry);
+                        retry_after = None;
+                    }
+                    column = view.horizontal_offset;
+                    Ok(Some(view))
+                })();
+                let reply = match build {
+                    Ok(Some(view)) => {
+                        anchor = view.anchor;
+                        Some(Ok(view))
+                    }
                     Ok(None) => {
                         retry_after = Some(scanned);
                         None
                     }
-                    Ok(Some(mut view)) => {
-                        anchor = view.anchor;
-                        view.first_line_number = match request.target {
-                            Some(Navigation::Line(line) | Navigation::ScrollToLine(line))
-                                if request.row_delta == 0 =>
-                            {
-                                Some(line)
-                            }
-                            _ => self.index.line_number_at(&document, anchor, known_line)?,
-                        };
-                        pending_line_anchor = match view.first_line_number {
-                            Some(number) => {
-                                known_line = Some((anchor, number));
-                                None
-                            }
-                            None => Some(anchor),
-                        };
-                        // 长行的下一行可能超出局部探测范围。已知位置直接补屏，
-                        // 前缀尚未扫到时先交付可读部分，继续对同一视口渐进补齐。
-                        if self.fill_indexed_rows(&document, &mut cache, &mut view, &request)? {
-                            retry_after = Some(scanned);
-                            pending_request =
-                                Some(Request::new(request.serial, request.rows, request.columns));
-                        }
-                        if anchor == 0 {
-                            // 首屏通常比文件末尾的残余几行更有代表性，复用它无需额外读盘。
-                            opening_line_sample = view.line_sample().or(opening_line_sample);
-                        } else if view.first_line_number.is_none() {
-                            view.estimated_first_line_number = self.index.estimate_line_number(
-                                anchor,
-                                opening_line_sample.or_else(|| view.line_sample()),
-                            )?;
-                        }
-                        if let Some(retry) = project_columns(
-                            &mut horizontal,
-                            &mut cache,
-                            &mut view,
-                            &request,
-                            column,
-                        )? {
-                            pending_request = Some(retry);
-                            retry_after = None;
-                        }
-                        column = view.horizontal_offset;
-                        Some(Ok(view))
+                    // GB 长行可能缺少局部可确认的字符边界。沿用旧视口，新导航仍可取代等待中的请求。
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && cache.boundary_wait > scanned =>
+                    {
+                        retry_after = Some(cache.boundary_wait - 1);
+                        None
                     }
                     Err(error) if error.kind() == io::ErrorKind::InvalidInput => Some(Err(error)),
                     Err(error) => return Err(error),

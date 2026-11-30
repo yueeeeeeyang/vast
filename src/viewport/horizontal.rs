@@ -1,8 +1,7 @@
 //! 每行按同一显示列投影。稀疏检查点仅属于当前视口，原文件仍按页读取。
 
-use super::{MAX_COLUMNS, Row, UTF8_CONTEXT, View, aligned};
+use super::{CHAR_CONTEXT, MAX_COLUMNS, Row, View, aligned};
 use crate::{document::PageCache, encoding, position::WindowOffset};
-use memchr::{memchr2, memrchr2};
 use std::{collections::HashMap, io, ops::Range};
 
 const BLOCK: usize = 4096;
@@ -63,7 +62,7 @@ impl LineWidth {
         self.checkpoints.push(point);
     }
 
-    /// 只跨过同一行的完整字符。额外的 UTF-8 上下文避免误标页尾字符。
+    /// 只跨过同一行的完整字符。多预读一个标量可覆盖页尾的字符或代理对。
     fn advance(
         &mut self,
         cache: &mut PageCache,
@@ -71,14 +70,15 @@ impl LineWidth {
         goal: u64,
     ) -> io::Result<(Point, bool)> {
         let end = self.end.unwrap_or(cache.len());
-        let size = (end - from.byte).min((BLOCK + UTF8_CONTEXT) as u64) as usize;
+        let size = (end - from.byte).min((BLOCK + CHAR_CONTEXT) as u64) as usize;
         let bytes = cache.read(from.byte, size)?;
-        let terminator = memchr2(b'\r', b'\n', &bytes);
+        let encoding = cache.encoding();
+        let terminator = encoding.find_break(&bytes);
         let length = terminator.unwrap_or(bytes.len());
         if terminator.is_some() || from.byte + length as u64 == end {
             self.end = Some(from.byte + length as u64);
         }
-        let (used, column) = encoding::measure(&bytes[..length], BLOCK, from.column, goal);
+        let (used, column) = encoding.measure(&bytes[..length], BLOCK, from.column, goal);
         let point = Point {
             byte: from.byte + used as u64,
             column,
@@ -147,19 +147,19 @@ impl Fragment {
 fn preceding(cache: &mut PageCache, anchor: u64) -> io::Result<Fragment> {
     let base = aligned(cache, anchor.saturating_sub(BLOCK as u64))?;
     let bytes = cache.read(base, (anchor - base) as usize)?;
-    let separator = memrchr2(b'\r', b'\n', &bytes);
-    let at = separator.map_or(0, |n| n + 1);
+    let encoding = cache.encoding();
+    let separator = encoding.rfind_break(&bytes);
+    let at = separator.map_or(0, |n| n + encoding.unit_bytes());
     let prefix = &bytes[at..];
-    let prefix_combining_marks = if prefix.is_ascii() {
+    let prefix_combining_marks = if encoding == encoding::TextEncoding::Utf8 && prefix.is_ascii() {
         0
     } else {
-        prefix
-            .utf8_chunks()
-            .flat_map(|chunk| chunk.valid().chars())
-            .filter(|&glyph| encoding::display_columns(glyph) == 0)
+        encoding
+            .units(prefix)
+            .filter(|unit| encoding::display_columns(unit.glyph) == 0)
             .count()
     };
-    let (_, width) = encoding::measure(prefix, prefix.len(), 0, u64::MAX);
+    let (_, width) = encoding.measure(prefix, prefix.len(), 0, u64::MAX);
     Ok(Fragment {
         row_origin: anchor,
         anchor,
@@ -356,15 +356,16 @@ impl HorizontalLayout {
             let limit = (8 * columns + 32) as u64;
             let length = (width.end.unwrap_or(cache.len()) - point.byte).min(limit) as usize;
             let bytes = cache.read(point.byte, length)?;
-            let end = memchr2(b'\r', b'\n', &bytes).unwrap_or(bytes.len());
+            let encoding = cache.encoding();
+            let end = encoding.find_break(&bytes).unwrap_or(bytes.len());
             let clip = if width.end == Some(point.byte) || !ready {
                 0
             } else {
                 (displayed - point.column).min(3) as usize
             };
-            let shown = encoding::prefix_at(&bytes[..end], columns + clip, point.column);
+            let shown = encoding.prefix_at(&bytes[..end], columns + clip, point.column);
             width.visible_bytes = point.byte..point.byte + shown as u64;
-            let decoded = encoding::decode(&bytes[..shown], point.byte, point.column);
+            let decoded = encoding.decode(&bytes[..shown], point.byte, point.column);
             row.start = point.byte;
             row.leading_clip = clip;
             row.continues_left = point.byte > base || fragment.is_some_and(|f| f.more_left);
@@ -378,7 +379,7 @@ impl HorizontalLayout {
                     0
                 };
             (row.right_preview, row.edge_bytes, row.edge_columns) =
-                encoding::preview_glyph(&bytes[shown..end], decoded.end_column, visible_break);
+                encoding.preview_glyph(&bytes[shown..end], decoded.end_column, visible_break);
             row.text = decoded.text;
             row.invalid = decoded.invalid;
             row.map = decoded.map;

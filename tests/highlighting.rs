@@ -1,0 +1,213 @@
+use std::{
+    fs::{self, File},
+    io::{Seek, SeekFrom, Write},
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+use tempfile::tempdir;
+use vast::{Navigation, Session, SyntaxKind, SyntaxSpan, TextEncoding};
+
+fn open(path: &Path) -> Session {
+    let consumer = thread::current();
+    Session::open(path.to_owned(), move || consumer.unpark()).unwrap()
+}
+
+fn settle(session: &mut Session) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while session.is_loading() {
+        session.poll();
+        assert!(Instant::now() < deadline, "正文视口交付超时");
+        if session.is_loading() {
+            thread::park_timeout(Duration::from_millis(10));
+        }
+    }
+    assert!(session.error().is_none(), "{:?}", session.error());
+}
+
+fn assert_colors(session: &mut Session, expected: &[(u64, SyntaxKind)]) {
+    settle(session);
+    session.request_highlight(4);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let spans = session.highlight_spans();
+        if expected.iter().all(|(at, kind)| {
+            spans
+                .iter()
+                .any(|span| span.range.contains(at) && span.kind == *kind)
+        }) {
+            return;
+        }
+        assert!(
+            session.highlight_error().is_none(),
+            "{:?}",
+            session.highlight_error()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "当前视口未取得期望的词元 {expected:?}"
+        );
+        thread::park_timeout(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn file_extensions_and_aliases_select_their_own_syntax() {
+    use SyntaxKind::{Comment, Keyword, Literal, Property, String as Str};
+    let directory = tempdir().unwrap();
+    let cases = [
+        (
+            &["JsOn", "JSONL", "NdJson", "GeoJSON", "IpYnB"][..],
+            "{\"active\":true}\n",
+            &[("active", Property), ("true", Literal)][..],
+        ),
+        (
+            &["PY", "PyI", "pYw"],
+            "s = \"\"\"\n# still a string\n\"\"\"\npass",
+            &[("# still", Str), ("pass", Keyword)],
+        ),
+        (
+            &["Rs"],
+            "/* outer\n/* nested */\nstill a comment */\nfn main() {}",
+            &[("still", Comment), ("fn", Keyword)],
+        ),
+    ];
+    for (extensions, source, tokens) in cases {
+        let expected = tokens
+            .iter()
+            .map(|(token, kind)| (source.find(token).unwrap() as u64, *kind))
+            .collect::<Vec<_>>();
+        for extension in extensions {
+            let path = directory.path().join(format!("sample.{extension}"));
+            fs::write(&path, source).unwrap();
+            let mut session = open(&path);
+            assert!(session.supports_highlighting() && session.is_highlight_enabled());
+            assert_colors(&mut session, &expected);
+        }
+    }
+}
+
+#[test]
+fn jsonc_toggle_restores_exact_source_byte_ranges_in_utf16_and_gb18030() {
+    use SyntaxKind::{Comment, Literal, Property, String as Str};
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("config.JsOnC");
+    let source = "{/*注*/\"乗\":\"🌊\",\"x\":true}";
+    let utf16: Vec<u8> = std::iter::once(0xfeff)
+        .chain(source.encode_utf16())
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    // “乗”的 GB 尾字节是反斜杠；若当作转义符，后面的双引号和成员都会被错误着色。
+    let gb = b"{/*\xd7\xa2*/\"\x81\x5c\":\"\x94\x39\xb0\x38\",\"x\":true}";
+    for (encoding, bytes, ranges) in [
+        (
+            TextEncoding::Utf16Be,
+            utf16.as_slice(),
+            [2..12, 12..18, 20..28, 30..36, 38..46],
+        ),
+        (
+            TextEncoding::Gb18030,
+            gb.as_slice(),
+            [1..7, 7..11, 12..18, 19..22, 23..27],
+        ),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        let mut session = open(&path);
+        settle(&mut session);
+        assert_eq!(session.file_format().unwrap().encoding, encoding);
+        let expected: Vec<_> = ranges
+            .into_iter()
+            .zip([Comment, Property, Str, Property, Literal])
+            .map(|(range, kind)| SyntaxSpan { range, kind })
+            .collect();
+        let samples: Vec<_> = expected
+            .iter()
+            .map(|span| (span.range.start, span.kind))
+            .collect();
+        assert_colors(&mut session, &samples);
+        assert_eq!(&*session.highlight_spans(), &expected);
+        session.set_highlight_enabled(false);
+        session.request_highlight(4);
+        assert!(session.supports_highlighting() && !session.is_highlight_enabled());
+        assert!(session.highlight_spans().is_empty());
+        session.set_highlight_enabled(true);
+        assert_colors(&mut session, &samples);
+        assert_eq!(&*session.highlight_spans(), &expected);
+    }
+}
+
+#[test]
+fn remote_java_view_recolors_after_edit_undo_and_redo() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("Example.JaVa");
+    let mut text = String::from("// 中文标题\r\n");
+    text.push_str(&"int padding;\r\n".repeat(22_000));
+    let remote = text.len() as u64;
+    text.push_str("int value = 42;\r\n*/\r\n");
+    let after_close = text.len() as u64;
+    text.push_str("return null;\r\n");
+    fs::write(&path, format!("\u{feff}{text}")).unwrap();
+    let mut session = open(&path);
+    assert!(session.is_highlight_enabled());
+    session.navigate(Navigation::Byte(remote), 4, 80);
+    let original = [
+        (remote, SyntaxKind::Type),
+        (after_close, SyntaxKind::Keyword),
+    ];
+    let edited = [
+        (remote, SyntaxKind::Comment),
+        (after_close, SyntaxKind::Keyword),
+    ];
+    assert_colors(&mut session, &original);
+
+    session.replace(0..2, "/*").unwrap();
+    assert!(session.highlight_spans().is_empty());
+    assert_colors(&mut session, &edited);
+    assert_eq!(session.undo().unwrap(), Some(2));
+    assert!(session.highlight_spans().is_empty());
+    assert_colors(&mut session, &original);
+    assert_eq!(session.redo().unwrap(), Some(2));
+    assert!(session.highlight_spans().is_empty());
+    assert_colors(&mut session, &edited);
+}
+
+#[test]
+fn cold_jump_supplies_text_and_can_cancel_or_switch_documents() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("Large.java");
+    let remote = 100_u64 << 30;
+    let mut file = File::create(&path).unwrap();
+    file.write_all(b"class Near {}\n/*\n").unwrap();
+    file.seek(SeekFrom::Start(remote - 1)).unwrap();
+    file.write_all(b"\nclass InsideComment {}\n").unwrap();
+    drop(file);
+    let mut session = open(&path);
+    assert_colors(&mut session, &[(0, SyntaxKind::Keyword)]);
+    session.navigate(Navigation::Byte(remote), 4, 80);
+    settle(&mut session);
+    assert_eq!(
+        session.view().unwrap().rows[0].text,
+        "class InsideComment {}"
+    );
+    session.request_highlight(4);
+    assert!(session.highlight_spans().is_empty());
+    session.set_highlight_enabled(false);
+    session.request_highlight(4);
+    assert!(session.highlight_spans().is_empty());
+    assert!(!session.is_editable());
+    session.set_highlight_enabled(true);
+    session.navigate(Navigation::Byte(0), 4, 80);
+    assert_colors(&mut session, &[(0, SyntaxKind::Keyword)]);
+    drop(session);
+
+    let plain = directory.path().join("Large.log");
+    fs::write(&plain, "class Near {}").unwrap();
+    let mut session = open(&plain);
+    settle(&mut session);
+    assert!(!session.supports_highlighting());
+    session.set_highlight_enabled(true);
+    session.request_highlight(4);
+    assert!(!session.is_highlight_enabled());
+    assert!(session.highlight_spans().is_empty());
+}

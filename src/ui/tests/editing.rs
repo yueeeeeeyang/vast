@@ -54,6 +54,23 @@ fn button(ctx: &egui::Context, reader: &mut Reader, label: &str) {
 }
 
 #[test]
+fn horizontal_thumb_tracks_text_insertions_and_undo() {
+    let (_directory, _path, ctx, mut reader) = opened(b"x");
+    let size = ctx.content_rect().size();
+    check_scrollbar_layout(&ctx, &mut reader, size, [false; 2]);
+    let input = "y".repeat(reader.dimensions.1);
+    find_input(&ctx, &mut reader, vec![Event::Text(input)]);
+    check_scrollbar_layout(&ctx, &mut reader, size, [true, false]);
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::Z, Modifiers::COMMAND)],
+    );
+    assert_eq!(contents(&reader), "x");
+    check_scrollbar_layout(&ctx, &mut reader, size, [false; 2]);
+}
+
+#[test]
 fn composition_selection_history_and_save_use_the_current_document() {
     let (_directory, path, ctx, mut reader) = opened("\u{feff}abc\r\n二".as_bytes());
     let (_, center) = painted_text(&ctx, &mut reader)

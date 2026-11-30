@@ -1,4 +1,5 @@
 //! 文件替换和退出共用一次性离开请求。成功写入对应版本后才能自动离开。
+mod encoding;
 
 use std::path::PathBuf;
 
@@ -61,7 +62,7 @@ impl Reader {
 
     fn leave(&mut self, ctx: &egui::Context, target: Departure) {
         match target {
-            Departure::Open(path) => self.load_file(ctx, path),
+            Departure::Open(path) => self.load_file(ctx, path, None),
             Departure::Quit => {
                 self.files.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -102,6 +103,9 @@ impl Reader {
     }
 
     pub(super) fn poll_save_and_close(&mut self, ctx: &egui::Context) {
+        if self.poll_copy(ctx) {
+            return;
+        }
         if let (Some(task), Some(session)) = (&mut self.files.task, &mut self.session)
             && let Some(result) = task.poll(session)
         {

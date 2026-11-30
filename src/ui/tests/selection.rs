@@ -156,10 +156,7 @@ fn edge_drag_paints_partial_rows_and_stops_on_release_in_both_modes() {
     for read_only in [false, true] {
         let (_file, ctx, mut reader) = open(&content, read_only);
         let start = point_on_column(&ctx, &mut reader, first, 3.0);
-        let below = egui::pos2(
-            start.x,
-            WINDOW.y - FALLBACK_STATUS_HEIGHT - RAIL_WIDTH - 1.0,
-        );
+        let below = egui::pos2(start.x, WINDOW.y - FALLBACK_STATUS_HEIGHT - 1.0);
         let above = egui::pos2(start.x, -30.0);
         let y_of_first = |output: &egui::FullOutput| {
             output
@@ -209,7 +206,7 @@ fn held_drag_aligns_the_last_row_with_the_bottom_of_the_viewport() {
         .fonts_mut(|fonts| fonts.row_height(&FontId::monospace(FONT_SIZE)))
         .ceil()
         + ROW_PADDING;
-    let view_height = WINDOW.y - FALLBACK_STATUS_HEIGHT - RAIL_WIDTH;
+    let view_height = WINDOW.y - FALLBACK_STATUS_HEIGHT;
     let start = egui::pos2(130.0, 100.0);
     let below = egui::pos2(start.x, WINDOW.y + row_height * 4.0);
     scroll_frame(
@@ -308,10 +305,7 @@ fn holding_and_reversing_a_vertical_drag_scrolls_and_extends_in_both_modes() {
         ready(&ctx, &mut reader);
         let top = position(&reader).0;
         let start = egui::pos2(210.0, 150.0);
-        let below = egui::pos2(
-            start.x,
-            WINDOW.y - FALLBACK_STATUS_HEIGHT - RAIL_WIDTH - 1.0,
-        );
+        let below = egui::pos2(start.x, WINDOW.y - FALLBACK_STATUS_HEIGHT - 1.0);
         let above = egui::pos2(start.x, -28.0);
         scroll_frame(
             &ctx,
@@ -503,4 +497,66 @@ fn a_new_click_cancels_the_pending_selection_of_a_giant_line() {
             .into_iter()
             .all(|(text, _)| text != "Resolving selection…")
     );
+}
+
+#[test]
+fn copying_an_unindexed_gb_range_leaves_the_ui_free_and_only_delivers_the_latest_copy() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    let far = 100_u64 << 30;
+    file.write_all(b"fresh\n").unwrap();
+    file.seek(SeekFrom::Start(far - 2 * 1024 * 1024)).unwrap();
+    // 附近所有高位字节均可当双字节首字节或尾字节，单靠视口窗口无法确认这两个端点。
+    file.write_all(&vec![0xc4; 2 * 1024 * 1024 + 128]).unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::default();
+    reader.load_file(&ctx, file.path().to_owned(), Some(TextEncoding::Gb18030));
+    ready(&ctx, &mut reader);
+    let select = |reader: &mut Reader, range: Range<u64>| {
+        reader.editor.cursor.place(range.start, false);
+        reader.editor.cursor.place(range.end, true);
+        reader.editor.active = true;
+    };
+    select(&mut reader, far..far + 2);
+    let output = scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::Copy]);
+    assert!(
+        !output
+            .platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(_)))
+    );
+    assert!(reader.editor.clipboard_read_pending());
+    // 旧复制正在远端等边界时，下一次选择和复制当帧就能接收。
+    select(&mut reader, 0..5);
+    let mut output = scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::Copy]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while reader.editor.clipboard_read_pending() {
+        assert!(Instant::now() < deadline);
+        assert!(
+            !output
+                .platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(_)))
+        );
+        output = scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
+        thread::yield_now();
+    }
+    assert_clipboard(&output, "fresh");
+    select(&mut reader, far..far + 2);
+    scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::Copy]);
+    assert!(reader.editor.clipboard_read_pending());
+    let other = tempfile::NamedTempFile::new().unwrap();
+    reader.open(&ctx, other.path().to_owned());
+    assert!(!reader.editor.clipboard_read_pending());
+    ready(&ctx, &mut reader);
+    let output = scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
+    assert!(
+        !output
+            .platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(_)))
+    );
+    assert!(reader.notice.is_none(), "{:?}", reader.notice);
 }

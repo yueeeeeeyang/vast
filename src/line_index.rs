@@ -2,15 +2,15 @@ use std::io;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use memchr::{memchr_iter, memchr2_iter};
+use memchr::memchr_iter;
 
 use crate::document::Document;
-use crate::encoding::{break_width, unit_start};
+use crate::encoding::TextEncoding;
 use crate::format::{FileFormat, LineEnding};
 use crate::position::DocumentOffset;
 
 const BLOCK_BYTES: usize = 1024 * 1024;
-const INVALID_UTF8: u8 = 1 << 3;
+const INVALID_ENCODING: u8 = 1 << 3;
 const FORMAT_COMPLETE: u8 = 1 << 4;
 
 /// 每块只保留一个累计换行数，内存增长与文件块数成正比。
@@ -24,19 +24,21 @@ pub(crate) struct LineIndex {
 
 impl LineIndex {
     /// 以同一次原子读取返回已验证的格式，轮询状态栏不会等待磁盘或索引锁。
-    pub(crate) fn file_format(&self, has_utf8_bom: bool) -> FileFormat {
+    pub(crate) fn file_format(&self, encoding: TextEncoding, has_bom: bool) -> FileFormat {
         let flags = self.format_flags.load(Ordering::Acquire);
         FileFormat {
-            has_utf8_bom,
-            has_invalid_utf8: flags & INVALID_UTF8 != 0,
+            encoding,
+            has_bom,
+            has_invalid_encoding: flags & INVALID_ENCODING != 0,
             line_ending: LineEnding::from_mask(flags),
             complete: flags & FORMAT_COMPLETE != 0,
         }
     }
 
     /// 创建编辑快照或解码视口时已经发现非法字节，可直接将结果交给只读会话。
-    pub(crate) fn mark_invalid_utf8(&self) {
-        self.format_flags.fetch_or(INVALID_UTF8, Ordering::Release);
+    pub(crate) fn mark_invalid_encoding(&self) {
+        self.format_flags
+            .fetch_or(INVALID_ENCODING, Ordering::Release);
     }
 
     /// 在打开时确定行号所需的十进制位数。读取失败通过会话的打开错误上报。
@@ -46,8 +48,8 @@ impl LineIndex {
             self.scan_next(document)?;
             self.prefixes()?.last().copied().unwrap_or(0) + 1
         } else {
-            // 每个换行至少占一个字节，末尾换行还会产生空行。该上界可直接为大文件定宽。
-            length.saturating_add(1)
+            // 每个换行至少占一个码元，末尾换行还会产生空行。该上界可直接为大文件定宽。
+            (length / document.encoding().unit_bytes() as u64).saturating_add(1)
         };
         Ok(max_lines.ilog10() + 1)
     }
@@ -111,8 +113,25 @@ impl LineIndex {
         }
         let block = IndexBlock::read(document, start)?;
         let (count, mut flags) = block.break_summary();
-        if self.format_flags.load(Ordering::Relaxed) & INVALID_UTF8 == 0 && !block.is_valid_utf8() {
-            flags |= INVALID_UTF8;
+        let validate = self.format_flags.load(Ordering::Relaxed) & INVALID_ENCODING == 0;
+        let invalid = if let Document::Source {
+            encoding,
+            boundaries,
+            ..
+        } = document
+            && encoding.is_gb()
+        {
+            // 本块可能切在连续汉字中间。前块记录的解码状态与本块正常读取的字节一起复用。
+            let (_, floor) = boundaries.nearest(start)?;
+            let first = block.from - (start - floor) as usize;
+            let text = &block.bytes[first..];
+            let end = boundaries.index_chunk(*encoding, text, floor, start + block.len as u64)?;
+            validate && !encoding.is_valid(&text[..end])
+        } else {
+            validate && !block.is_valid()
+        };
+        if invalid {
+            flags |= INVALID_ENCODING;
         }
 
         // 读盘和计数均在锁外，只有发布摘要时会与跳行查询短暂竞争。
@@ -268,18 +287,19 @@ impl LineIndex {
 }
 
 struct IndexBlock {
+    encoding: TextEncoding,
     bytes: Vec<u8>,
     from: usize,
     len: usize,
 }
 
 impl IndexBlock {
-    /// 跨块 CRLF 归属 LF 所在块，多字节字符归属最后一个字节所在块。
+    /// 跨块 CRLF 归属 LF 完成的块，多字节字符归属其最后一个字节所在块。
     fn read(document: &Document, start: u64) -> io::Result<Self> {
         Self::read_range(document, start, BLOCK_BYTES)
     }
 
-    /// 两侧最多借三个上下文字节以验证 UTF-8 边界；局部行号查询同样只读所需区间。
+    /// 向两侧借一个标量的上下文并对齐首个码元，确保局部查询能识别跨块的代理对与换行。
     fn read_range(document: &Document, start: u64, maximum: usize) -> io::Result<Self> {
         let remaining = document.len().checked_sub(start).ok_or_else(|| {
             io::Error::new(
@@ -288,8 +308,10 @@ impl IndexBlock {
             )
         })?;
         let len = remaining.min(maximum as u64) as usize;
-        let from = start.min(3) as usize;
-        let read_len = from + remaining.min((maximum + 3) as u64) as usize;
+        let encoding = document.encoding();
+        let base = encoding.align_unit(start.saturating_sub(4));
+        let from = (start - base) as usize;
+        let read_len = from + remaining.min((maximum + 4) as u64) as usize;
         let bytes = document.read(DocumentOffset(start - from as u64), read_len)?;
         if bytes.len() != read_len {
             return Err(io::Error::new(
@@ -297,24 +319,39 @@ impl IndexBlock {
                 "The file size changed while the line index was in use",
             ));
         }
-        Ok(Self { bytes, from, len })
+        Ok(Self {
+            encoding,
+            bytes,
+            from,
+            len,
+        })
     }
 
-    fn is_valid_utf8(&self) -> bool {
-        let start = unit_start(&self.bytes, self.from);
-        let end = unit_start(&self.bytes, self.from + self.len);
-        std::str::from_utf8(&self.bytes[start..end]).is_ok()
+    fn is_valid(&self) -> bool {
+        let start = self.encoding.unit_start(&self.bytes, self.from);
+        let end = self.encoding.unit_start(&self.bytes, self.from + self.len);
+        self.encoding.is_valid(&self.bytes[start..end])
     }
 
     /// 单次统计行数和格式；成对的 CR/LF 跨过块边界时只把完整一对记在 LF 所在块。
     fn break_summary(&self) -> (u64, u8) {
+        if self.encoding.unit_bytes() != 1 {
+            let mut count = 0;
+            let mut flags = 0;
+            for (end, kind) in self.terminators() {
+                debug_assert!(end <= self.len);
+                count += 1;
+                flags |= kind;
+            }
+            return (count, flags);
+        }
         let bytes = &self.bytes[self.from..];
         let body = &bytes[..self.len];
         let lf = memchr_iter(b'\n', body).count();
         let mut lone_cr = 0;
         let mut pairs = 0;
         for offset in memchr_iter(b'\r', body) {
-            if break_width(bytes, offset) == 1 {
+            if bytes.get(offset + 1) != Some(&b'\n') {
                 lone_cr += 1;
             } else {
                 pairs += 1;
@@ -332,12 +369,31 @@ impl IndexBlock {
         )
     }
 
+    /// 局部查询可从码元中部开始。仅统计结束在查询区间里的完整换行，CRLF 整对在 LF 后计数。
+    fn terminators(&self) -> impl Iterator<Item = (usize, u8)> + '_ {
+        let encoding = self.encoding;
+        let size = encoding.unit_bytes();
+        let limit = self.from + self.len;
+        encoding.breaks(&self.bytes[..limit]).filter_map(move |at| {
+            let end = at + size;
+            if end <= self.from {
+                return None;
+            }
+            let is_lf = encoding.ascii(&self.bytes, at) == Some(b'\n');
+            if !is_lf && encoding.ascii(&self.bytes, end) == Some(b'\n') {
+                return None;
+            }
+            let pair = is_lf && at >= size && encoding.ascii(&self.bytes, at - size) == Some(b'\r');
+            Some((
+                end - self.from,
+                LineEnding::mask(is_lf && !pair, pair, !is_lf),
+            ))
+        })
+    }
+
     /// 枚举块内终止符之后的位置，以便在目标块内精确定位行首。
     fn break_ends(&self) -> impl Iterator<Item = usize> + '_ {
-        let bytes = &self.bytes[self.from..];
-        memchr2_iter(b'\r', b'\n', &bytes[..self.len])
-            .filter(|&offset| bytes[offset] == b'\n' || break_width(bytes, offset) == 1)
-            .map(|offset| offset + 1)
+        self.terminators().map(|(end, _)| end)
     }
 }
 
@@ -368,17 +424,26 @@ mod tests {
             let (_file, doc) = document(&[bytes.as_slice(), suffix].concat());
             let index = LineIndex::default();
             index.scan_next(&doc).unwrap();
-            assert_eq!(index.file_format(false).line_ending, LineEnding::None);
-            assert!(!index.file_format(false).complete);
+            assert_eq!(
+                index.file_format(TextEncoding::Utf8, false).line_ending,
+                LineEnding::None
+            );
+            assert!(!index.file_format(TextEncoding::Utf8, false).complete);
             index.scan_next(&doc).unwrap();
-            assert_eq!(index.file_format(false).line_ending, expected);
-            assert!(index.file_format(false).complete);
+            assert_eq!(
+                index.file_format(TextEncoding::Utf8, false).line_ending,
+                expected
+            );
+            assert!(index.file_format(TextEncoding::Utf8, false).complete);
         }
         let (_file, empty) = document(b"");
         let index = LineIndex::default();
         index.scan_next(&empty).unwrap();
-        assert_eq!(index.file_format(false).line_ending, LineEnding::None);
-        assert!(index.file_format(false).complete);
+        assert_eq!(
+            index.file_format(TextEncoding::Utf8, false).line_ending,
+            LineEnding::None
+        );
+        assert!(index.file_format(TextEncoding::Utf8, false).complete);
     }
 
     #[test]
@@ -393,12 +458,100 @@ mod tests {
             for prefix_bytes in 0..scalar.len() {
                 let mut bytes = vec![b'x'; BLOCK_BYTES - prefix_bytes];
                 bytes.extend_from_slice(scalar);
-                let (_file, doc) = document(&bytes);
+                let (_file, doc) = document(&[TextEncoding::Utf8.bom(), &bytes].concat());
                 let index = LineIndex::default();
                 while index.scanned() < doc.len() {
                     index.scan_next(&doc).unwrap();
                 }
-                assert_eq!(index.file_format(false).has_invalid_utf8, invalid);
+                assert_eq!(
+                    index
+                        .file_format(TextEncoding::Utf8, true)
+                        .has_invalid_encoding,
+                    invalid
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn utf16_index_counts_complete_newlines_and_validates_cross_block_surrogates() {
+        for encoding in [TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+            for last_word in [0x000d, 0xd83c] {
+                let word_bytes = |word: u16| {
+                    if encoding == TextEncoding::Utf16Le {
+                        word.to_le_bytes()
+                    } else {
+                        word.to_be_bytes()
+                    }
+                };
+                let mut bytes = encoding.bom().to_vec();
+                // “上”的低字节是 0x0a，按裸字节定位会向索引中添加假换行。
+                bytes.extend(word_bytes(0x4e0a).into_iter().cycle().take(BLOCK_BYTES - 2));
+                bytes.extend(word_bytes(last_word));
+                bytes.extend(word_bytes(if last_word == 0x000d {
+                    0x000a
+                } else {
+                    0xdf0a
+                }));
+                bytes.extend("甲\n乙".encode_utf16().flat_map(word_bytes));
+                let (_file, doc) = document(&bytes);
+                let index = LineIndex::default();
+                index.scan_next(&doc).unwrap();
+                assert_eq!(index.line_count(), None);
+                index.scan_next(&doc).unwrap();
+                let boundary = BLOCK_BYTES as u64;
+                let pair = last_word == 0x000d;
+                assert_eq!(index.line_count(), Some(if pair { 3 } else { 2 }));
+                assert_eq!(
+                    index.locate(&doc, 2).unwrap(),
+                    Some(boundary + if pair { 2 } else { 6 })
+                );
+                for delta in 0..=3 {
+                    assert_eq!(
+                        index.line_number_at(&doc, boundary + delta, None).unwrap(),
+                        Some(1 + u64::from(pair && delta >= 2))
+                    );
+                }
+                let format = index.file_format(encoding, true);
+                assert_eq!(
+                    format.line_ending,
+                    if pair {
+                        LineEnding::Mixed
+                    } else {
+                        LineEnding::Lf
+                    }
+                );
+                assert!(!format.has_invalid_encoding);
+            }
+        }
+    }
+
+    #[test]
+    fn utf16_index_flags_unpaired_surrogates_and_odd_eof_without_counting_partial_lf() {
+        for encoding in [TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+            let word_bytes = |unit: u16| {
+                if encoding == TextEncoding::Utf16Le {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                }
+            };
+            for tail in [
+                vec![0x0a],
+                word_bytes(0xd800).to_vec(),
+                word_bytes(0xdc0a).to_vec(),
+            ] {
+                let mut text = encoding.bom().to_vec();
+                text.extend(word_bytes(0x4e0a).into_iter().cycle().take(BLOCK_BYTES));
+                text.extend(tail);
+                let (_file, doc) = document(&text);
+                let index = LineIndex::default();
+                index.scan_next(&doc).unwrap();
+                index.scan_next(&doc).unwrap();
+                let format = index.file_format(encoding, true);
+                assert!(format.complete && format.has_invalid_encoding);
+                assert_eq!(format.line_ending, LineEnding::None);
+                assert_eq!(index.line_count(), Some(1));
             }
         }
     }

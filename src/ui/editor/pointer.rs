@@ -42,6 +42,7 @@ struct Click {
 #[derive(Clone, Copy)]
 pub(crate) struct TextArea {
     pub(crate) rect: Rect,
+    pub(crate) thumb_rects: [Option<Rect>; 2],
     pub(crate) cell: f32,
     pub(crate) row_height: f32,
     pub(crate) inset: f32,
@@ -49,6 +50,16 @@ pub(crate) struct TextArea {
 }
 
 impl TextArea {
+    /// 文字光标与按下位置避开滑块，已经开始的文字拖选可以穿过滑块。
+    fn contains_text(&self, point: Pos2) -> bool {
+        let over_thumb = self
+            .thumb_rects
+            .iter()
+            .flatten()
+            .any(|thumb| thumb.contains(point));
+        self.rect.contains(point) && !over_thumb
+    }
+
     /// 仅在实际可见行上命中。预读的下一行不能提前进入选区。
     fn hit(self, rows: &[Row], point: Pos2) -> Option<RowHit> {
         if rows.is_empty() || !self.rect.is_positive() {
@@ -135,7 +146,7 @@ impl Editor {
         }
         let hovered = ui
             .input(|i| i.pointer.hover_pos())
-            .is_some_and(|p| area.rect.contains(p));
+            .is_some_and(|p| area.contains_text(p));
         if pane.contains_pointer() && hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
             if session.is_editable() {
@@ -171,7 +182,7 @@ impl Editor {
             match action {
                 Action::Press(pos, shift) => {
                     self.pointer.drag = None;
-                    if !area.rect.contains(pos) || ui.ctx().layer_id_at(pos) != Some(ui.layer_id())
+                    if !area.contains_text(pos) || ui.ctx().layer_id_at(pos) != Some(ui.layer_id())
                     {
                         self.pointer.last_click = None;
                         continue;

@@ -50,11 +50,22 @@ impl<'a> Machine<'a> {
         self.seeds.clear();
         let mut best = None;
         let mut transitions = 0u32;
+        if !window.ensure(at, progress)? {
+            return Ok(Step::Done);
+        }
+        let mut local = window.local_offset(at);
+        let mut limit = window.local_offset(window.core_end);
         loop {
-            if !window.ensure(at, progress)? {
-                return Ok(Step::Done);
+            if local == limit && window.core_end < window.document_len() {
+                let next = window.core_end;
+                if !window.ensure(next, progress)? {
+                    return Ok(Step::Done);
+                }
+                local = window.local_offset(next);
+                limit = window.local_offset(window.core_end);
             }
-            let local = (at - window.base) as usize;
+            // 只有标量边界能产生新的候选和完整命中。续字节共享该标量的文档起点。
+            at = window.source_offset(local);
             let byte = window.bytes.get(local).copied();
             // 新起点排在已有候选之后，UTF-8 续字节处不允许发布空匹配。
             if best.is_none() && !matches!(byte, Some(0x80..=0xbf)) {
@@ -121,9 +132,9 @@ impl<'a> Machine<'a> {
             }
             if window.line_batches && byte == Some(b'\n') {
                 // 本模式绝不消费 LF，长行结束时可以恢复整块快扫。
-                return Ok(Step::NextLine(at + 1));
+                return Ok(Step::NextLine(window.source_offset(local + 1)));
             }
-            at += 1;
+            local += 1;
         }
     }
 }

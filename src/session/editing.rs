@@ -13,6 +13,73 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
+const COPY_BLOCK: usize = 64 * 1024;
+
+pub(super) fn validate_range(range: &Range<u64>, len: u64) -> io::Result<()> {
+    if range.start > range.end || range.end > len || range.end - range.start > EDIT_LIMIT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The requested range is outside the document or exceeds 64 MiB",
+        ));
+    }
+    Ok(())
+}
+
+/// 在同一快照上核对边界、按块解码并最终校验源文件。巨行的边界补扫与正文读取都可取消。
+pub(super) fn selected_text(
+    document: &Document,
+    range: Range<u64>,
+    strict: bool,
+    mut keep_going: impl FnMut() -> bool,
+) -> io::Result<String> {
+    validate_range(&range, document.len())?;
+    let encoding = document.encoding();
+    if !range.is_empty() && !range.start.is_multiple_of(encoding.unit_bytes() as u64) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The selection begins inside an encoded unit",
+        ));
+    }
+    document.validate()?;
+    if encoding.is_gb() && !range.is_empty() {
+        for edge in [range.start, range.end] {
+            if document.scalar_start_cancellable(edge, &mut keep_going)? != edge {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "The selection would split an encoded character",
+                ));
+            }
+        }
+    }
+    let mut at = range.start;
+    let length = (range.end - at) as usize;
+    // 最长标量占四字节。跨块时利用后继字节把切点退回完整标量的起点。
+    let mut bytes = vec![0; length.min(COPY_BLOCK + 3)];
+    let mut result = String::with_capacity(length);
+    while at < range.end {
+        if !keep_going() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Copy cancelled"));
+        }
+        let length = bytes.len().min((range.end - at) as usize);
+        let block = &mut bytes[..length];
+        document.read_exact(DocumentOffset(at), block)?;
+        let end = if length > COPY_BLOCK {
+            encoding.unit_start(block, COPY_BLOCK)
+        } else {
+            length
+        };
+        let decoded = if strict {
+            encoding.decode_strict_at(&block[..end], at)?
+        } else {
+            encoding.decode_lossy(&block[..end])
+        };
+        result.push_str(&decoded);
+        at += end as u64;
+    }
+    document.validate()?;
+    Ok(result)
+}
+
 impl Session {
     /// 返回当前版本的编码和换行格式。文件头尚未打开或会话读取失败时返回空值。
     pub fn file_format(&self) -> Option<FileFormat> {
@@ -22,10 +89,15 @@ impl Session {
         if let Ok(snapshot) = self.current_text() {
             return Some(snapshot.file_format());
         }
-        let Document::Source { body_start, .. } = self.current_document()?.as_ref() else {
+        let document = self.current_document()?;
+        let Document::Source { body_start, .. } = document.as_ref() else {
             return None;
         };
-        Some(self.shared.index.file_format(body_start.0 != 0))
+        Some(
+            self.shared
+                .index
+                .file_format(document.encoding(), body_start.0 != 0),
+        )
     }
 
     fn current_text(&self) -> io::Result<&EditSnapshot> {
@@ -43,7 +115,7 @@ impl Session {
             .map_err(|&reason| io::Error::new(io::ErrorKind::PermissionDenied, reason))
     }
 
-    /// 文件权限、物理大小和 UTF-8 校验都通过后才允许输入。
+    /// 文件权限、物理大小和原编码校验都通过后才允许输入。
     pub fn is_editable(&self) -> bool {
         self.shared.failure.get().is_none() && self.current_text().is_ok()
     }
@@ -98,15 +170,7 @@ impl Session {
     /// 返回当前快照的逻辑字节区间。只读文件在取数期间变更时返回错误。
     pub fn read_bytes(&self, range: Range<u64>) -> io::Result<Vec<u8>> {
         let document = self.current_document().ok_or_else(Self::not_ready)?;
-        if range.start > range.end
-            || range.end > document.len()
-            || range.end - range.start > EDIT_LIMIT_BYTES
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "The requested range is outside the document or exceeds 64 MiB",
-            ));
-        }
+        validate_range(&range, document.len())?;
         let mut bytes = vec![0; (range.end - range.start) as usize];
         if let Ok(text) = self.current_text() {
             text.read_exact(range.start, &mut bytes)?;
@@ -118,14 +182,23 @@ impl Session {
         Ok(bytes)
     }
 
-    /// 按字节取选区原文，不完整的 UTF-8 边界返回错误。
+    /// 首次编辑前优先取已验证的内存快照，避免使用已被外部修改的磁盘字节。
+    pub(super) fn selection_document(&self) -> io::Result<Arc<Document>> {
+        let document = self.current_document().ok_or_else(Self::not_ready)?;
+        if matches!(document.as_ref(), Document::Source { .. }) && self.is_editable() {
+            return Ok(Arc::new(Document::Edited(self.edit_snapshot()?)));
+        }
+        Ok(document.clone())
+    }
+
+    /// 按当前编码严格读取选区原文，残缺标量和无效编码返回错误。
     pub fn read_text(&self, range: Range<u64>) -> io::Result<String> {
-        String::from_utf8(self.read_bytes(range)?).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "The selection contains invalid UTF-8",
-            )
-        })
+        selected_text(self.selection_document()?.as_ref(), range, true, || true)
+    }
+
+    /// 同步读取显示文本。桌面端复制可能需要远端字符边界的只读文件时使用异步入口。
+    pub fn read_display_text(&self, range: Range<u64>) -> io::Result<String> {
+        selected_text(self.selection_document()?.as_ref(), range, false, || true)
     }
 
     /// 可编辑快照通过文本树的行摘要定位；只读文件未索引的范围返回空值。
@@ -151,7 +224,7 @@ impl Session {
     }
 
     /// 发布编辑后按最新视口尺寸加载新快照；旧查询和旧视口不能覆盖新版本。
-    fn publish_edit(&mut self, mailbox: &mut Mailbox) {
+    fn publish_edit(&mut self, mailbox: &mut Mailbox, edit_start: u64) {
         let document = Arc::new(Document::Edited(
             self.history
                 .as_ref()
@@ -161,6 +234,9 @@ impl Session {
         ));
         self.shared.editing.store(true, Ordering::Release);
         self.search.cancel();
+        if let Some(highlight) = &mut self.highlight {
+            highlight.invalidate(edit_start);
+        }
         self.drag_preview = None;
         if let Some(previous) = self.view.take() {
             self.edit_anchor = previous.anchor;
@@ -196,13 +272,14 @@ impl Session {
             }
         }
         let revision = self.revision();
+        let edit_start = range.start;
         let caret = self
             .history
             .as_mut()
             .expect("编辑前已取得文本快照")
             .replace(range, text)?;
         if self.revision() != revision {
-            self.publish_edit(&mut mailbox);
+            self.publish_edit(&mut mailbox, edit_start);
         }
         Ok(caret)
     }
@@ -210,22 +287,72 @@ impl Session {
     /// 恢复上一个版本和操作前位置；没有可撤销步骤时返回空值。
     pub fn undo(&mut self) -> io::Result<Option<u64>> {
         self.current_text()?;
-        let caret = self.history.as_mut().and_then(EditHistory::undo);
-        if caret.is_some() {
-            let shared = self.shared.clone();
-            self.publish_edit(&mut shared.mailbox.lock().expect("请求邮箱已损坏"));
-        }
-        Ok(caret)
+        let Some(change) = self.history.as_mut().and_then(EditHistory::undo) else {
+            return Ok(None);
+        };
+        let shared = self.shared.clone();
+        self.publish_edit(
+            &mut shared.mailbox.lock().expect("请求邮箱已损坏"),
+            change.start,
+        );
+        Ok(Some(change.end))
     }
 
     /// 重做下一个版本和操作后位置；开始新分支后不能重放旧分支。
     pub fn redo(&mut self) -> io::Result<Option<u64>> {
         self.current_text()?;
-        let caret = self.history.as_mut().and_then(EditHistory::redo);
-        if caret.is_some() {
-            let shared = self.shared.clone();
-            self.publish_edit(&mut shared.mailbox.lock().expect("请求邮箱已损坏"));
-        }
-        Ok(caret)
+        let Some(change) = self.history.as_mut().and_then(EditHistory::redo) else {
+            return Ok(None);
+        };
+        let shared = self.shared.clone();
+        self.publish_edit(
+            &mut shared.mailbox.lock().expect("请求邮箱已损坏"),
+            change.start,
+        );
+        Ok(Some(change.end))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TextEncoding;
+    use std::io::{Seek, SeekFrom, Write};
+
+    #[test]
+    fn copy_checks_exact_gb_edges_and_cancels_an_ambiguous_lookup_between_blocks() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let far = 100_u64 << 30;
+        file.write_all(b"\x81\x40\n").unwrap();
+        file.seek(SeekFrom::Start(far - 2 * 1024 * 1024)).unwrap();
+        file.write_all(&vec![0xc4; 2 * 1024 * 1024 + 128]).unwrap();
+        let doc = Document::open_with_encoding(file.path(), Some(TextEncoding::Gb18030)).unwrap();
+        let mut blocks = 0;
+        let error = selected_text(&doc, far..far + 2, false, || {
+            blocks += 1;
+            blocks <= 2
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(blocks, 3);
+        assert_eq!(
+            selected_text(&doc, 1..2, false, || true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(selected_text(&doc, 0..2, false, || true).unwrap(), "丂");
+    }
+
+    #[test]
+    fn copy_joins_a_four_byte_character_across_read_blocks_and_keeps_invalid_tail() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut body = vec![b'x'; COPY_BLOCK - 1];
+        body.extend_from_slice(b"\x94\x39\xb0\x38\xa2\xe3\xff");
+        std::fs::write(file.path(), &body).unwrap();
+        let doc = Document::open_with_encoding(file.path(), Some(TextEncoding::Gb18030)).unwrap();
+        let copied = selected_text(&doc, 0..doc.len(), false, || true).unwrap();
+        assert_eq!(copied, format!("{}🌊€�", "x".repeat(COPY_BLOCK - 1)));
+        assert!(selected_text(&doc, 0..doc.len(), true, || true).is_err());
     }
 }
