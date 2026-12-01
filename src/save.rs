@@ -1,4 +1,4 @@
-//! 小文件保存。后台写出一个固定版本，只有成功替换目标后才推进保存基线。
+//! 文档保存。后台写出一个固定版本，只有成功替换目标后才推进保存基线。
 mod platform;
 
 use std::{
@@ -13,9 +13,7 @@ use std::{
     thread,
 };
 
-use crate::{
-    EditSnapshot, Session, document::Document, highlight::SyntaxLanguage, storage::Source,
-};
+use crate::{Session, document::Document, highlight::SyntaxLanguage, storage::Source};
 
 struct SavePermit(Arc<AtomicBool>);
 
@@ -32,6 +30,7 @@ struct Replacement {
 
 enum Destination {
     Existing(Arc<Source>),
+    Unchanged(Arc<Source>),
     New(PathBuf),
 }
 
@@ -39,7 +38,7 @@ enum Destination {
 pub struct SaveTask {
     permit: Arc<SavePermit>,
     revision: u64,
-    first_save_language: Option<SyntaxLanguage>,
+    target_language: Option<SyntaxLanguage>,
     completed: Receiver<io::Result<Replacement>>,
 }
 
@@ -61,42 +60,53 @@ impl SaveTask {
         }
         Self::spawn(
             session,
-            snapshot,
+            Arc::new(Document::Edited(snapshot)),
             Destination::Existing(session.save_source()?),
             None,
             notify,
         )
     }
 
-    /// 首次保存未命名文档，允许空文档。path 是保存对话框确认的新建或替换目标。
-    /// 固定现有文件身份；若原本不存在的目标在提交前出现，则保留它并报告冲突。
+    /// 将当前版本保存到对话框确认的路径。只读快照按原字节复制；失败时保留原来的文档绑定。
     pub fn start_as(
         session: &Session,
         path: PathBuf,
         notify: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
-        if session.path().is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "The document already has a filename",
-            ));
-        }
         let path = std::path::absolute(path)?;
-        let snapshot = session.edit_snapshot()?;
-        let language = SyntaxLanguage::detect(&path, &Document::Edited(snapshot.clone()), None)?;
-        let target = match fs::symlink_metadata(&path) {
-            Ok(_) => Destination::Existing(Arc::new(Source::open(&path)?)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Destination::New(path),
-            Err(error) => return Err(error),
+        let document = session.selection_document()?;
+        let language = SyntaxLanguage::detect(&path, &document, None)?;
+        let target = if session.path() == Some(path.as_path()) {
+            // 选择当前路径也必须对照打开时的身份，不能把磁盘上的新版本当作覆盖基线。
+            let source = session.save_source()?;
+            if session.is_dirty() {
+                Destination::Existing(source)
+            } else {
+                Destination::Unchanged(source)
+            }
+        } else {
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    let target = Arc::new(Source::open(&path)?);
+                    if let Some(current) = session.path()
+                        && same_file_if_present(current, &path)?
+                    {
+                        session.save_source()?.validate()?;
+                    }
+                    Destination::Existing(target)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Destination::New(path),
+                Err(error) => return Err(error),
+            }
         };
-        Self::spawn(session, snapshot, target, language, notify)
+        Self::spawn(session, document, target, language, notify)
     }
 
     fn spawn(
         session: &Session,
-        snapshot: EditSnapshot,
+        document: Arc<Document>,
         target: Destination,
-        first_save_language: Option<SyntaxLanguage>,
+        target_language: Option<SyntaxLanguage>,
         notify: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
         session
@@ -107,19 +117,23 @@ impl SaveTask {
             })?;
         let permit = Arc::new(SavePermit(session.save_in_progress.clone()));
         let worker_permit = permit.clone();
-        let revision = snapshot.revision();
+        let revision = session.revision();
         let (sender, completed) = mpsc::channel();
         thread::Builder::new()
             .name("vast-save".into())
             .spawn(move || {
                 // 即使调用者提前释放任务，也要等正在执行的替换结束才能开始下一次保存。
+                let write = |writer: &mut BufWriter<&File>| match document.as_ref() {
+                    Document::Edited(snapshot) => snapshot.write_to(writer),
+                    Document::Source { source, .. } => source.copy_to(writer),
+                };
                 let result = match target {
-                    Destination::Existing(source) => {
-                        write_version(&source, |writer| snapshot.write_to(writer))
-                    }
-                    Destination::New(path) => {
-                        create_version(&path, |writer| snapshot.write_to(writer))
-                    }
+                    Destination::Existing(source) => write_version(&source, write),
+                    Destination::New(path) => create_version(&path, write),
+                    Destination::Unchanged(source) => source.validate().map(|()| Replacement {
+                        source,
+                        sync_result: Ok(()),
+                    }),
                 };
                 drop(worker_permit);
                 if sender.send(result).is_ok() {
@@ -129,7 +143,7 @@ impl SaveTask {
         Ok(Self {
             permit,
             revision,
-            first_save_language,
+            target_language,
             completed,
         })
     }
@@ -150,10 +164,34 @@ impl SaveTask {
             }
         };
         Some(result.and_then(|replacement| {
-            let confirmed = replacement.sync_result.is_ok().then_some(self.revision);
-            session.mark_saved(confirmed, replacement.source, self.first_save_language);
-            replacement.sync_result
+            let Replacement {
+                source,
+                sync_result,
+            } = replacement;
+            let same_path = session.path() == Some(source.path());
+            match sync_result {
+                Ok(()) => session.mark_saved(Some(self.revision), source, self.target_language),
+                Err(error) if same_path => {
+                    session.mark_saved(None, source, self.target_language)?;
+                    Err(error)
+                }
+                Err(error) => Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "目标文件 {} 已写入，目录同步失败，当前文档仍保留原保存位置：{error}",
+                        source.path().display()
+                    ),
+                )),
+            }
         }))
+    }
+}
+
+/// 原路径消失时仍可将编辑快照保存到别处；权限等其他查询错误需要报告。
+fn same_file_if_present(current: &Path, target: &Path) -> io::Result<bool> {
+    match same_file::is_same_file(current, target) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        result => result,
     }
 }
 
@@ -344,6 +382,160 @@ mod tests {
     }
 
     #[test]
+    fn named_save_as_keeps_original_edits_and_undo_history_on_the_new_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("原件.sql");
+        let target = dir.path().join("副本.md");
+        fs::write(&original, "old").unwrap();
+        fs::write(&target, "destination").unwrap();
+        let mut session = open_editable(&original);
+        session.replace(0..3, "# one").unwrap();
+        let saving = SaveTask::start_as(&session, target.clone(), || {}).unwrap();
+        session.replace(5..5, "!").unwrap();
+        await_save(saving, &mut session).unwrap();
+        assert_eq!(session.path(), Some(target.as_path()));
+        assert!(session.is_markdown() && session.is_dirty());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "# one");
+        assert_eq!(session.undo().unwrap(), Some(5));
+        assert!(!session.is_dirty());
+        session.redo().unwrap();
+        let saving = SaveTask::start(&session, || {}).unwrap();
+        await_save(saving, &mut session).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "# one!");
+        assert_eq!(fs::read_to_string(&original).unwrap(), "old");
+    }
+
+    #[test]
+    fn clean_save_as_detaches_the_original_and_clears_its_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("原件.md");
+        let target = dir.path().join("副本.txt");
+        fs::write(&original, "原文").unwrap();
+        let mut session = open_editable(&original);
+        let saving = SaveTask::start_as(&session, target.clone(), || {}).unwrap();
+        await_save(saving, &mut session).unwrap();
+        fs::remove_file(original).unwrap();
+        session.navigate(crate::Navigation::Refresh, 3, 20);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session.is_loading() {
+            session.poll();
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(session.view().unwrap().rows[0].text, "原文");
+        assert!(!session.is_markdown() && !session.is_highlight_enabled());
+        session.replace(0..0, "新").unwrap();
+        let save = SaveTask::start(&session, || {}).unwrap();
+        await_save(save, &mut session).unwrap();
+        assert_eq!(fs::read_to_string(target).unwrap(), "新原文");
+    }
+
+    #[test]
+    fn same_path_save_as_detects_conflict_and_allows_saving_edits_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("原件");
+        fs::write(&original, "old").unwrap();
+        let mut session = open_editable(&original);
+        session.replace(0..3, "new").unwrap();
+        fs::write(&original, "external").unwrap();
+        let saving = SaveTask::start_as(&session, original.clone(), || {}).unwrap();
+        assert!(await_save(saving, &mut session).is_err());
+        assert_eq!(session.path(), Some(original.as_path()));
+        assert!(session.is_dirty());
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("链接");
+            std::os::unix::fs::symlink(&original, &alias).unwrap();
+            assert!(SaveTask::start_as(&session, alias, || {}).is_err());
+        }
+        let target = dir.path().join("副本");
+        let saving = SaveTask::start_as(&session, target.clone(), || {}).unwrap();
+        await_save(saving, &mut session).unwrap();
+        assert_eq!(fs::read_to_string(target).unwrap(), "new");
+        assert_eq!(fs::read_to_string(original).unwrap(), "external");
+    }
+
+    #[test]
+    fn readonly_save_as_preserves_invalid_bytes_explicit_encoding_and_view_preferences() {
+        use crate::TextEncoding;
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("原件.sql");
+        let target = dir.path().join("副本.sql");
+        let mut bytes = vec![0xff, 0xfe];
+        bytes.extend((0..150_000).flat_map(|_| [0x41, 0]));
+        bytes.push(0x81);
+        fs::write(&original, &bytes).unwrap();
+        let mut session =
+            Session::open_with_encoding(original.clone(), Some(TextEncoding::Utf16Le), || {})
+                .unwrap();
+        let wait = |session: &mut Session| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while session.is_loading() {
+                session.poll();
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            }
+            assert!(session.error().is_none());
+        };
+        wait(&mut session);
+        assert!(!session.is_editable());
+        session.set_word_wrap(true);
+        session.set_highlight_enabled(false);
+        let saving = SaveTask::start_as(&session, target.clone(), || {}).unwrap();
+        await_save(saving, &mut session).unwrap();
+        fs::remove_file(original).unwrap();
+        wait(&mut session);
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        assert_eq!(session.path(), Some(target.as_path()));
+        assert_eq!(
+            session.file_format().unwrap().encoding,
+            TextEncoding::Utf16Le
+        );
+        assert!(session.word_wrap() && !session.is_highlight_enabled() && !session.is_editable());
+        assert_eq!(session.read_bytes(0..2).unwrap(), [0x41, 0]);
+    }
+
+    #[test]
+    fn save_as_copies_past_the_edit_limit_and_reads_the_new_tail_after_original_removal() {
+        use crate::{EDIT_LIMIT_BYTES, TextEncoding};
+        use std::io::{Seek, SeekFrom};
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("原件");
+        let target = dir.path().join("副本");
+        let mut file = File::create(&original).unwrap();
+        file.write_all(b"head\n").unwrap();
+        file.seek(SeekFrom::Start(EDIT_LIMIT_BYTES)).unwrap();
+        file.write_all(b"\ntail").unwrap();
+        drop(file);
+        let mut session =
+            Session::open_with_encoding(original.clone(), Some(TextEncoding::Utf8), || {}).unwrap();
+        let wait = |session: &mut Session| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while session.length().is_none() {
+                session.poll();
+                assert!(session.error().is_none() && std::time::Instant::now() < deadline);
+                thread::yield_now();
+            }
+        };
+        wait(&mut session);
+        assert!(!session.is_editable());
+        let saving = SaveTask::start_as(&session, target.clone(), || {}).unwrap();
+        await_save(saving, &mut session).unwrap();
+        fs::remove_file(&original).unwrap();
+        wait(&mut session);
+        assert_eq!(session.path(), Some(target.as_path()));
+        assert_eq!(session.length(), Some(EDIT_LIMIT_BYTES + 5));
+        assert!(!session.is_editable());
+        assert_eq!(session.read_bytes(0..5).unwrap(), b"head\n");
+        assert_eq!(
+            session
+                .read_bytes(EDIT_LIMIT_BYTES..EDIT_LIMIT_BYTES + 5)
+                .unwrap(),
+            b"\ntail"
+        );
+    }
+
+    #[test]
     fn first_save_can_retry_an_empty_draft_and_replace_a_chosen_file() {
         let directory = tempfile::tempdir().unwrap();
         let mut session = Session::untitled(|| {}).unwrap();
@@ -475,7 +667,7 @@ mod tests {
         let task = SaveTask {
             permit: Arc::new(SavePermit(session.save_in_progress.clone())),
             revision: snapshot.revision(),
-            first_save_language: None,
+            target_language: None,
             completed,
         };
         assert!(task.poll(&mut session).unwrap().is_err());
@@ -490,6 +682,32 @@ mod tests {
         retry.poll(&mut session).unwrap().unwrap();
         assert!(!session.is_dirty());
         assert_eq!(fs::read(&target).unwrap(), b"new");
+    }
+
+    #[test]
+    fn uncertain_sync_for_a_new_target_reports_the_written_copy_and_keeps_the_original_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("原件");
+        let target = dir.path().join("副本");
+        fs::write(&original, b"old").unwrap();
+        let mut session = open_editable(&original);
+        session.replace(0..3, "new").unwrap();
+        let mut copy = create_version(&target, |writer| writer.write_all(b"new")).unwrap();
+        copy.sync_result = Err(io::Error::other("目录同步失败"));
+        let (sender, completed) = mpsc::channel();
+        assert!(sender.send(Ok(copy)).is_ok());
+        let task = SaveTask {
+            permit: Arc::new(SavePermit(session.save_in_progress.clone())),
+            revision: session.revision(),
+            target_language: None,
+            completed,
+        };
+        let error = task.poll(&mut session).unwrap().unwrap_err();
+        assert!(error.to_string().contains("已写入"));
+        assert_eq!(session.path(), Some(original.as_path()));
+        assert!(session.is_dirty());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(fs::read(&original).unwrap(), b"old");
     }
 
     #[test]

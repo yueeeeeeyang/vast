@@ -2,24 +2,14 @@ use super::*;
 
 const WINDOW: Vec2 = Vec2::new(900.0, 600.0);
 
-#[test]
-fn relative_image_with_spaces_and_chinese_loads_from_the_document_directory() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("notes.md");
-    image::RgbImage::from_pixel(7, 11, image::Rgb([13, 42, 83]))
-        .save(directory.path().join("配图 1.png"))
-        .unwrap();
-    std::fs::write(&path, "![示例](<配图 1.png>)").unwrap();
-    let ctx = egui::Context::default();
-    let mut reader = Reader::new(&ctx, Some(path));
-    ready(&ctx, &mut reader);
-    reader.markdown.mode = markdown::Mode::Reading;
+fn await_image_color(ctx: &egui::Context, reader: &mut Reader, rgb: [u8; 3]) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let output = scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
+        let output = scroll_frame(ctx, reader, WINDOW, vec![]);
         if output.textures_delta.set.iter().any(|(_, delta)| {
             let egui::ImageData::Color(image) = &delta.image;
-            image.size == [7, 11] && image.pixels[0] == egui::Color32::from_rgb(13, 42, 83)
+            image.size == [7, 11]
+                && image.pixels[0] == egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])
         }) {
             return;
         }
@@ -28,6 +18,61 @@ fn relative_image_with_spaces_and_chinese_loads_from_the_document_directory() {
             "预览应将文档旁的 PNG 解码为图像纹理"
         );
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn save_as_refreshes_relative_images_in_both_markdown_views_and_restores_source_for_text() {
+    for mode in [markdown::Mode::Reading, markdown::Mode::Split] {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let first_color = [13, 42, 83];
+        let second_color = [180, 90, 0];
+        for (dir, rgb) in [
+            (directory.path(), first_color),
+            (destination.path(), second_color),
+        ] {
+            image::RgbImage::from_pixel(7, 11, image::Rgb(rgb))
+                .save(dir.join("配图 1.png"))
+                .unwrap();
+        }
+        let name = "notes.md";
+        let source = "![示例](<配图 1.png>)";
+        let path = directory.path().join(name);
+        std::fs::write(&path, source).unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::new(&ctx, Some(path));
+        ready(&ctx, &mut reader);
+        reader.markdown.mode = mode;
+        await_image_color(&ctx, &mut reader, first_color);
+        let target = destination.path().join(name);
+        reader.save_as_with_dialog(&ctx, || Some(target.clone()));
+        await_image_color(&ctx, &mut reader, second_color);
+        assert!(reader.markdown.mode == mode);
+        assert_eq!(
+            reader.session.as_ref().unwrap().path(),
+            Some(target.as_path())
+        );
+
+        let plain = destination.path().join("notes.txt");
+        reader.save_as_with_dialog(&ctx, || Some(plain.clone()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reader.session.as_ref().unwrap().path() != Some(plain.as_path()) {
+            frame(&ctx, &mut reader, egui::RawInput::default());
+            assert!(
+                Instant::now() < deadline,
+                "另存为纯文本超时：{:?}",
+                reader.notice
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(reader.markdown.mode == markdown::Mode::Source);
+        let text: String = painted_text(&ctx, &mut reader)
+            .into_iter()
+            .filter(|(_, pos)| pos.y < WINDOW.y - STATUS_BAR_HEIGHT)
+            .map(|(text, _)| text)
+            .collect();
+        assert_eq!(text, source);
     }
 }
 
@@ -45,6 +90,37 @@ fn visible_text(output: &egui::FullOutput) -> Vec<&egui::epaint::TextShape> {
                 .then_some(text)
         })
         .collect()
+}
+
+#[test]
+fn cross_page_anchor_ignores_fenced_headings_and_jumps_to_the_right_duplicate() {
+    let file = tempfile::Builder::new().suffix(".md").tempfile().unwrap();
+    let text = format!(
+        "[定位文末](#第二章-1)\n\n# 第二章\n\n```md\n{}# 第二章\n```\n\n{}# 第二章\n\n终点标记\n",
+        "example\n".repeat(10_000),
+        "普通段落。\n\n".repeat(5_000)
+    );
+    std::fs::write(file.path(), text).unwrap();
+    for mode in [markdown::Mode::Reading, markdown::Mode::Split] {
+        let ctx = egui::Context::default();
+        let mut reader = Reader::new(&ctx, Some(file.path().into()));
+        ready(&ctx, &mut reader);
+        reader.markdown.mode = mode;
+        let link = super::markdown_modes::await_label(&ctx, &mut reader, "定位文末");
+        click(&ctx, &mut reader, link, egui::PointerButton::Primary);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let frame = scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
+            if visible_text(&frame)
+                .iter()
+                .any(|run| run.galley.text() == "终点标记")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "跨页跳转未到达同名标题");
+            thread::yield_now();
+        }
+    }
 }
 
 #[test]

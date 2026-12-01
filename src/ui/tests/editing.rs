@@ -516,6 +516,7 @@ fn oversized_file_uses_its_basename_as_title_and_stays_read_only() {
         reader.session.as_ref().unwrap().read_only_reason(),
         Some("File exceeds 64 MiB")
     );
+    assert!(reader.can_save_as());
     find_input(
         &ctx,
         &mut reader,
@@ -650,6 +651,99 @@ fn closing_an_untitled_document_only_prompts_for_edits() {
         assert_eq!(cancelled, edited);
         assert_eq!(reader.files.has_dialog(), edited);
     }
+}
+
+#[test]
+fn save_as_retargets_a_clean_document_and_ordinary_save_writes_the_new_file() {
+    let (directory, original, ctx, mut reader) = opened(b"# Text");
+    let target = directory.path().join("副本.md");
+    assert!(!reader.document_needs_save() && reader.can_save_as());
+    click(
+        &ctx,
+        &mut reader,
+        egui::pos2(120.0, 60.0),
+        egui::PointerButton::Secondary,
+    );
+    let menu = painted_text(&ctx, &mut reader);
+    assert!(
+        menu.windows(2).any(|pair| {
+            pair[0].0 == "Save" && pair[1].0 == "Save As…" && pair[0].1.y < pair[1].1.y
+        }),
+        "Save As… 应紧跟 Save，当前菜单为 {menu:?}"
+    );
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::Escape, Modifiers::NONE)],
+    );
+    reader.save_as_with_dialog(&ctx, || Some(target.clone()));
+    assert!(!reader.can_save_as());
+    reader.save_as_with_dialog(&ctx, || panic!("另存进行中应避免再次选择目标"));
+    expect_title(&ctx, &mut reader, vec![], "副本.md");
+    let session = reader.session.as_ref().unwrap();
+    assert_eq!(session.path(), Some(target.as_path()));
+    assert!(session.is_markdown() && !session.is_dirty());
+    assert_eq!(fs::read(&target).unwrap(), b"# Text");
+
+    expect_title(
+        &ctx,
+        &mut reader,
+        vec![
+            key_event(Key::A, Modifiers::COMMAND),
+            Event::Paste("# 新文".into()),
+        ],
+        "副本.md*",
+    );
+    expect_title(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::S, Modifiers::COMMAND)],
+        "副本.md",
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "# 新文");
+    assert_eq!(fs::read(original).unwrap(), b"# Text");
+}
+
+#[test]
+fn save_as_cancel_and_failure_keep_the_original_binding_and_unsaved_text() {
+    let (directory, original, ctx, mut reader) = opened(b"base");
+    find_input(&ctx, &mut reader, vec![Event::Text("X".into())]);
+    reader.save_as_with_dialog(&ctx, || None);
+    assert!(reader.notice.is_none());
+    let session = reader.session.as_ref().unwrap();
+    assert!(session.is_dirty());
+    assert_eq!(session.path(), Some(original.as_path()));
+    assert_eq!(contents(&reader), "Xbase");
+
+    let target = directory.path().join("缺少目录").join("副本.txt");
+    reader.save_as_with_dialog(&ctx, || Some(target.clone()));
+    wait_for(&ctx, &mut reader, |r| {
+        r.notice
+            .as_deref()
+            .is_some_and(|text| text.contains("Could not save the file"))
+    });
+    let session = reader.session.as_ref().unwrap();
+    assert_eq!(session.path(), Some(original.as_path()));
+    assert!(session.is_dirty() && reader.can_save_as());
+    assert_eq!(contents(&reader), "Xbase");
+    assert_eq!(fs::read(original).unwrap(), b"base");
+    assert!(!target.exists());
+}
+
+#[test]
+fn empty_untitled_document_can_be_named_through_save_as() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("空白.txt");
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, None);
+    ready(&ctx, &mut reader);
+    assert!(reader.can_save_as());
+    reader.save_as_with_dialog(&ctx, || Some(target.clone()));
+    expect_title(&ctx, &mut reader, vec![], "空白.txt");
+    let session = reader.session.as_ref().unwrap();
+    assert_eq!(session.path(), Some(target.as_path()));
+    assert!(!session.is_dirty());
+    assert!(fs::read(target).unwrap().is_empty());
 }
 
 #[test]

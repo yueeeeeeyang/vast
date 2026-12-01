@@ -236,19 +236,32 @@ impl Drag {
     }
 }
 
-/// 阅读视图以排版后的像素距离滚动，轨道、命中和绘制与源码视图共用。
-pub(super) fn preview_bars(ui: &mut Ui, mut area: ScrollAreaOutput<()>) {
+/// 小文档按实测像素定位，多页文档的纵条显示全篇比例，返回用户拖到的全篇位置。
+pub(super) fn preview_bars(
+    ui: &mut Ui,
+    area: &mut ScrollAreaOutput<()>,
+    document_fraction: Option<f64>,
+) -> Option<f64> {
     let [horizontal, vertical] = tracks(area.inner_rect);
     let hovered = pane_hovered(ui, area.inner_rect);
     let offset = area.state.offset;
-    let vertical = preview_thumb(ui, &mut area, Axis::Vertical, vertical, hovered, None);
-    let horizontal = preview_thumb(
+    let (vertical, requested) = preview_thumb(
         ui,
-        &mut area,
+        area,
+        Axis::Vertical,
+        vertical,
+        hovered,
+        None,
+        document_fraction,
+    );
+    let (horizontal, _) = preview_thumb(
+        ui,
+        area,
         Axis::Horizontal,
         horizontal,
         hovered,
         vertical.as_ref(),
+        None,
     );
     for thumb in [horizontal, vertical].into_iter().flatten() {
         thumb.paint(ui);
@@ -257,6 +270,7 @@ pub(super) fn preview_bars(ui: &mut Ui, mut area: ScrollAreaOutput<()>) {
         area.state.store(ui.ctx(), area.id);
         ui.ctx().request_repaint();
     }
+    requested
 }
 
 #[derive(Clone, Copy, Default)]
@@ -273,21 +287,23 @@ fn preview_thumb(
     bounds: Rect,
     hovered: bool,
     covering: Option<&Thumb>,
-) -> Option<Thumb> {
+    document_fraction: Option<f64>,
+) -> (Option<Thumb>, Option<f64>) {
     let dim = axis as usize;
     let id = area.id.with(("阅读滑块", dim));
     let visible = area.inner_rect.size()[dim];
     let total = area.content_size[dim];
     let maximum = total - visible;
-    if maximum <= 0.0 || !bounds.is_positive() {
+    if (maximum <= 0.0 && document_fraction.is_none()) || !bounds.is_positive() {
         ui.data_mut(|d| d.remove::<PreviewDrag>(id));
-        return None;
+        return (None, None);
     }
     let track = match axis {
         Axis::Vertical => Track::vertical(bounds),
         Axis::Horizontal => Track::horizontal(bounds, visible / total),
     };
-    let mut start = track.start_at_fraction(f64::from(area.state.offset[dim] / maximum));
+    let fraction = document_fraction.unwrap_or_else(|| f64::from(area.state.offset[dim] / maximum));
+    let mut start = track.start_at_fraction(fraction);
     let hit_rect = track.thumb_rect(bounds, start);
     let response = ui.interact(hit_rect, id, Sense::click_and_drag());
     let previous = ui
@@ -296,15 +312,21 @@ fn preview_thumb(
     let pointer = ThumbPointer::read(ui, &response, previous.grab.is_some(), covering);
     let grab = pointer.origin.map(|pos| pos[dim] - start).or(previous.grab);
     let mut next = PreviewDrag::default();
+    let mut requested = None;
     if track.travel > 0.0
         && (pointer.held || pointer.released)
         && let (Some(grab), Some(pos)) = (grab, pointer.position)
     {
         let fraction = track.fraction_at(pos[dim] - grab);
-        area.state.offset[dim] = maximum * fraction as f32;
+        if document_fraction.is_some() {
+            requested = Some(fraction);
+        } else {
+            area.state.offset[dim] = maximum * fraction as f32;
+        }
         start = track.start_at_fraction(fraction);
         next.grab = pointer.held.then_some(grab);
-        next.released_end = (pointer.released && fraction == 1.0).then_some(maximum);
+        next.released_end =
+            (document_fraction.is_none() && pointer.released && fraction == 1.0).then_some(maximum);
     } else if let Some(old_end) = previous.released_end
         && old_end != maximum
         && area.state.offset[dim] == old_end.min(maximum)
@@ -320,12 +342,15 @@ fn preview_thumb(
     } else {
         ui.data_mut(|d| d.remove::<PreviewDrag>(id));
     }
-    Some(Thumb {
-        hit_rect,
-        rect: track.thumb_rect(bounds, start),
-        bounds,
-        visible_state: pointer.visible_state(hovered),
-    })
+    (
+        Some(Thumb {
+            hit_rect,
+            rect: track.thumb_rect(bounds, start),
+            bounds,
+            visible_state: pointer.visible_state(hovered),
+        }),
+        requested,
+    )
 }
 
 /// 处理正文底部的滑块拖动，返回请求的新列及应叠加在正文上的滑块。

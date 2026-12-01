@@ -1,10 +1,17 @@
 mod caret_position;
 mod editing;
 mod highlighting;
+mod markdown_context;
+mod markdown_scan;
 mod markdown_source;
 mod selection;
 pub use caret_position::CaretPositionTask;
-pub use markdown_source::MarkdownSource;
+pub use markdown_context::{
+    footnote_anchor as markdown_footnote_anchor, footnote_link as markdown_footnote_link,
+    visible_html as markdown_visible_html,
+};
+pub use markdown_scan::MarkdownPageSearch;
+pub use markdown_source::{MARKDOWN_PAGE_BYTES, MarkdownSource, markdown_page_count};
 pub use selection::{SelectionTask, SelectionUnit};
 
 use std::{
@@ -12,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -202,6 +209,7 @@ struct Shared {
     failure: OnceLock<String>,
     index: LineIndex,
     viewport_reads: AtomicU64,
+    markdown_workers: AtomicUsize,
     editing: AtomicBool,
     notify: Arc<dyn Fn() + Send + Sync>,
 }
@@ -227,6 +235,7 @@ pub struct Session {
     dimensions: (usize, usize),
     edit_anchor: u64,
     word_wrap: bool,
+    markdown_index: markdown_source::MarkdownIndexHandle,
     pub(crate) save_in_progress: Arc<AtomicBool>,
 }
 
@@ -243,20 +252,25 @@ impl Session {
         preferred: Option<TextEncoding>,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        Self::start(Some(std::path::absolute(path)?), preferred, notify)
+        Self::start(
+            Some(std::path::absolute(path)?),
+            preferred,
+            None,
+            Arc::new(notify),
+        )
     }
 
     /// 创建可立即编辑的 UTF-8 空文档。首次保存前没有磁盘路径，视口线程创建失败时返回错误。
     pub fn untitled(notify: impl Fn() + Send + Sync + 'static) -> io::Result<Self> {
-        Self::start(None, None, notify)
+        Self::start(None, None, None, Arc::new(notify))
     }
 
     fn start(
         path: Option<PathBuf>,
         preferred: Option<TextEncoding>,
-        notify: impl Fn() + Send + Sync + 'static,
+        saved_source: Option<Arc<Source>>,
+        notify: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
-        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(notify);
         let search = SearchWorker::new(notify.clone());
         let (history, edited_document) = if path.is_none() {
             let snapshot = EditSnapshot::from_bytes(&[], TextEncoding::Utf8, false)?;
@@ -275,6 +289,7 @@ impl Session {
             failure: OnceLock::new(),
             index: LineIndex::default(),
             viewport_reads: AtomicU64::new(0),
+            markdown_workers: AtomicUsize::new(0),
             editing: AtomicBool::new(edited_document.is_some()),
             notify,
         });
@@ -286,7 +301,7 @@ impl Session {
             .spawn(move || {
                 let path = worker_path.as_deref();
                 let result = match path {
-                    Some(path) => worker.run(path, preferred),
+                    Some(path) => worker.run(path, preferred, saved_source),
                     None => worker.read_views(initial_document.expect("未命名会话已建立空快照")),
                 };
                 if let Err(error) = result {
@@ -316,6 +331,7 @@ impl Session {
             edit_anchor: 0,
             word_wrap: false,
             save_in_progress: Arc::default(),
+            markdown_index: Default::default(),
         };
         session.set_highlight_enabled(true);
         Ok(session)
@@ -415,6 +431,7 @@ impl Session {
                 .shared
                 .document_metrics
                 .get()
+                .filter(|metrics| Some(metrics.source.path()) == self.path.as_deref())
                 .and_then(|metrics| metrics.language)
         {
             self.select_highlight_language(Some(language));
@@ -463,7 +480,7 @@ impl Session {
         }
     }
 
-    /// 返回打开或首次保存时使用的绝对路径，保留符号链接名称；未命名文档返回空值。
+    /// 返回打开或另存为时使用的绝对路径，保留符号链接名称；未命名文档返回空值。
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
@@ -708,8 +725,16 @@ impl Shared {
         }
     }
 
-    fn run(self: &Arc<Self>, path: &Path, preferred: Option<TextEncoding>) -> io::Result<()> {
-        let source = Arc::new(Source::open(path)?);
+    fn run(
+        self: &Arc<Self>,
+        path: &Path,
+        preferred: Option<TextEncoding>,
+        saved_source: Option<Arc<Source>>,
+    ) -> io::Result<()> {
+        let source = match saved_source {
+            Some(source) => source,
+            None => Arc::new(Source::open(path)?),
+        };
         // 只为可编辑文件读取全文；同一份原字节用于编码判定和编辑快照，避免重复读盘。
         let contents = if source.len() > EDIT_LIMIT_BYTES {
             Err("File exceeds 64 MiB")

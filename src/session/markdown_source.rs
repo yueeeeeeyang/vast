@@ -1,23 +1,69 @@
-//! 全篇 Markdown 渲染需要同一快照的正文，读取与解码不占用绘制线程。
+//! Markdown 预览按正文的逻辑字节分页，读取和解析均在固定版本的后台任务中完成。
 
-use super::{Session, Shared, editing::decode_range};
-use crate::document::Document;
+use super::{
+    Session, Shared,
+    editing::decode_range,
+    markdown_context::{MarkdownCheckpoints, MarkdownContext},
+};
+use crate::{document::Document, position::DocumentOffset};
 use std::{
     io,
     path::Path,
     sync::{
-        Arc, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
     thread,
 };
 
-/// 保留最后一次完成的解析结果，连续编辑时最多有一个后台任务和一份已展示的文档。
+/// 预览页按原编码的字节数定位；正常段落的实际切点可在此网格附近微调。
+pub const MARKDOWN_PAGE_BYTES: u64 = 64 * 1024;
+const BOUNDARY_LOOKBACK: usize = 4 * 1024;
+const VISIBLE_PAGE_WORKERS: usize = 3;
+
+/// 空文档也有一页。直接按页号远跳，无需为文件中所有页面分配对象。
+pub fn markdown_page_count(length: u64) -> u64 {
+    length.div_ceil(MARKDOWN_PAGE_BYTES).max(1)
+}
+
+type SharedIndex = Mutex<MarkdownCheckpoints>;
+
+/// 同一版本的可见页共用检查点，关闭最后一个预览后允许回收索引。
+#[derive(Default)]
+pub(super) struct MarkdownIndexHandle(Mutex<(u64, Weak<SharedIndex>)>);
+
+impl MarkdownIndexHandle {
+    fn for_revision(&self, revision: u64) -> io::Result<Arc<SharedIndex>> {
+        let mut entry = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("Markdown 检查点不可用"))?;
+        if entry.0 == revision
+            && let Some(index) = entry.1.upgrade()
+        {
+            return Ok(index);
+        }
+        let index = Arc::<SharedIndex>::default();
+        *entry = (revision, Arc::downgrade(&index));
+        Ok(index)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PageKey {
+    page: u64,
+    revision: u64,
+}
+
+/// 一个缓存槽只保存一个已解析页面和一个后台请求。同页编辑期间可继续展示上个版本。
 pub struct MarkdownSource<T> {
     session: Weak<Shared>,
-    completed: Option<(u64, Result<T, String>)>,
+    completed: Option<(PageKey, Result<T, String>)>,
+    generation: u64,
+    settled: Option<PageKey>,
     pending: Option<PendingRead<T>>,
+    checkpoints: Option<Arc<SharedIndex>>,
 }
 
 impl<T> Default for MarkdownSource<T> {
@@ -25,23 +71,32 @@ impl<T> Default for MarkdownSource<T> {
         Self {
             session: Weak::new(),
             completed: None,
+            generation: 0,
+            settled: None,
             pending: None,
+            checkpoints: None,
         }
     }
 }
 
 struct PendingRead<T> {
-    revision: u64,
+    key: PageKey,
     cancelled: Arc<AtomicBool>,
-    result: Receiver<io::Result<T>>,
+    result: Receiver<ReadResult<T>>,
+}
+
+enum ReadResult<T> {
+    Local(T),
+    Finished(io::Result<Option<T>>),
 }
 
 impl<T: Send + 'static> MarkdownSource<T> {
-    /// 用 prepare 在后台解析当前快照的完整 UTF-8 正文及可选路径，返回已就绪的版本号与结果。
-    /// 首次未就绪时返回空值，更新期间仍可绘制上次成功的版本。失败返回原因，重新编辑或打开预览可重试。
-    pub fn update<'a>(
+    /// 在后台读取并解析指定页，返回本缓存的展示代次及解析结果。跨页引用或围栏就绪后更新同页。
+    /// 首次未就绪返回空值，越界和读取失败返回错误；快速翻页时不返回上一个页号的结果。
+    pub fn update_page<'a>(
         &'a mut self,
         session: &'a Session,
+        page: u64,
         prepare: fn(String, Option<&Path>) -> io::Result<T>,
     ) -> Result<Option<(u64, &'a T)>, &'a str> {
         if self.session.as_ptr() != Arc::as_ptr(&session.shared) {
@@ -53,86 +108,165 @@ impl<T: Send + 'static> MarkdownSource<T> {
         if let Some(error) = session.shared.failure.get() {
             self.pending = None;
             self.completed = None;
+            self.checkpoints = None;
+            self.settled = None;
             return Err(error);
         }
-        let revision = session.revision();
+        let key = PageKey {
+            page,
+            revision: session.revision(),
+        };
         if let Some(task) = &self.pending {
-            if task.revision != revision {
+            if task.key != key {
                 task.cancelled.store(true, Ordering::Relaxed);
             }
-            if let Some(result) = task.poll() {
+            let mut finished = false;
+            while !finished {
+                let message = match task.result.try_recv() {
+                    Ok(message) => message,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        ReadResult::Finished(Err(io::Error::other("Markdown 预览读取线程意外结束")))
+                    }
+                };
+                finished = matches!(message, ReadResult::Finished(_));
                 if !task.cancelled.load(Ordering::Relaxed) {
-                    self.completed = Some((revision, result.map_err(|error| error.to_string())));
+                    if finished {
+                        self.settled = Some(task.key);
+                    }
+                    let result = match message {
+                        ReadResult::Local(document) | ReadResult::Finished(Ok(Some(document))) => {
+                            Some(Ok(document))
+                        }
+                        ReadResult::Finished(Err(error)) => Some(Err(error.to_string())),
+                        ReadResult::Finished(Ok(None)) => None,
+                    };
+                    if let Some(result) = result {
+                        self.generation += 1;
+                        self.completed = Some((task.key, result));
+                    }
                 }
+            }
+            if finished {
                 self.pending = None;
             }
         }
         if self.pending.is_none()
-            && self
-                .completed
-                .as_ref()
-                .is_none_or(|(done, _)| *done != revision)
+            && self.settled != Some(key)
             && session.current_document().is_some()
         {
-            match PendingRead::start(session, revision, prepare) {
-                Ok(task) => self.pending = Some(task),
-                Err(error) => self.completed = Some((revision, Err(error.to_string()))),
+            let task = session
+                .markdown_index
+                .for_revision(key.revision)
+                .and_then(|index| {
+                    self.checkpoints = Some(index.clone());
+                    PendingRead::start(session, key, prepare, index)
+                });
+            self.settled = None;
+            match task {
+                Ok(task) => self.pending = task,
+                Err(error) => {
+                    self.settled = Some(key);
+                    self.completed = Some((key, Err(error.to_string())));
+                }
             }
         }
         match &self.completed {
-            Some((done, Ok(source))) => Ok(Some((*done, source))),
-            Some((done, Err(error))) if *done == revision => Err(error),
+            Some((done, Ok(source))) if done.page == page => Ok(Some((self.generation, source))),
+            Some((done, Err(error))) if *done == key => Err(error),
             _ => Ok(None),
         }
     }
 }
 
+/// 已淘汰的页也占用名额直到解析真正退出，防止拖动滚动条时堆积线程。
+struct WorkerPermit(Arc<Shared>);
+
+impl WorkerPermit {
+    fn acquire(shared: &Arc<Shared>) -> Option<Self> {
+        shared
+            .markdown_workers
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < VISIBLE_PAGE_WORKERS).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| Self(shared.clone()))
+    }
+}
+
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        self.0.markdown_workers.fetch_sub(1, Ordering::Release);
+        (self.0.notify)();
+    }
+}
+
 impl<T: Send + 'static> PendingRead<T> {
-    /// 固定当前快照后再入后台。即使后续版本取代了这个请求，结束通知也会唤醒界面读取最新版本。
+    /// 先交付本页，后处理依赖其他页面的语法；各阶段只访问启动时的快照。
     fn start(
         session: &Session,
-        revision: u64,
+        key: PageKey,
         prepare: fn(String, Option<&Path>) -> io::Result<T>,
-    ) -> io::Result<Self> {
+        checkpoints: Arc<SharedIndex>,
+    ) -> io::Result<Option<Self>> {
+        let Some(permit) = WorkerPermit::acquire(&session.shared) else {
+            return Ok(None);
+        };
         let document = session.selection_document()?;
         let path = session.path().map(Path::to_owned);
-        let notify = session.shared.notify.clone();
+        let shared = session.shared.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
         let (sender, result) = mpsc::channel();
         thread::Builder::new()
             .name("vast-markdown-source".into())
             .spawn(move || {
-                let prepared =
-                    read_source(&document, || !stop.load(Ordering::Relaxed)).and_then(|text| {
-                        if stop.load(Ordering::Relaxed) {
-                            Err(io::Error::new(
-                                io::ErrorKind::Interrupted,
-                                "已取消 Markdown 解析",
-                            ))
+                let mut active = || !stop.load(Ordering::Relaxed);
+                let mut prepare_page = || -> io::Result<Option<T>> {
+                    let count = markdown_page_count(document.len());
+                    let read = |page| {
+                        read_session_page(&shared, &document, page, || {
+                            !stop.load(Ordering::Relaxed)
+                        })
+                    };
+                    let text = read(key.page)?;
+                    let context = (count > 1)
+                        .then(|| MarkdownContext::new(key.page, &text))
+                        .flatten();
+                    if let Some(context) = context {
+                        // 页首可能仍在前一页的代码块内。先展示纯文本，避免尚未确认的图片或 HTML 触发资源读取。
+                        let provisional =
+                            key.page != 0 && (text.contains("![") || text.contains('<'));
+                        let local = if provisional {
+                            literal_page(&text)
                         } else {
-                            prepare(text, path.as_deref())
+                            text.clone()
+                        };
+                        let local = prepare(local, path.as_deref())?;
+                        if !active() || sender.send(ReadResult::Local(local)).is_err() {
+                            return Ok(None);
                         }
-                    });
-                if sender.send(prepared).is_ok() {
-                    notify();
+                        (shared.notify)();
+                        let original = provisional.then(|| text.clone());
+                        let text = context
+                            .resolve(text, &mut active, read, count, &checkpoints)?
+                            .or(original);
+                        text.map(|text| prepare(text, path.as_deref())).transpose()
+                    } else {
+                        prepare(text, path.as_deref()).map(Some)
+                    }
+                };
+                let prepared = prepare_page();
+                if sender.send(ReadResult::Finished(prepared)).is_err() {
+                    debug_assert!(stop.load(Ordering::Relaxed), "只有淘汰的页才会断开接收端");
                 }
+                drop(permit);
             })?;
-        Ok(Self {
-            revision,
+        Ok(Some(Self {
+            key,
             cancelled,
             result,
-        })
-    }
-
-    fn poll(&self) -> Option<io::Result<T>> {
-        match self.result.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                Some(Err(io::Error::other("Markdown 正文读取线程意外结束")))
-            }
-        }
+        }))
     }
 }
 
@@ -142,166 +276,110 @@ impl<T> Drop for PendingRead<T> {
     }
 }
 
-/// 文本树已经是 UTF-8，直接按树块拼接。只读磁盘快照复用选区解码器，保留原换行及无效字节的替代字符。
-fn read_source(document: &Document, mut keep_going: impl FnMut() -> bool) -> io::Result<String> {
-    if let Document::Edited(snapshot) = document {
-        let mut text = String::new();
-        text.try_reserve_exact(snapshot.utf8_len() as usize)?;
-        for chunk in snapshot.utf8_chunks() {
-            if !keep_going() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "已取消 Markdown 正文读取",
-                ));
-            }
-            text.push_str(chunk);
+/// 未确认的页包在无法被本页原文闭合的围栏中，CommonMark 将整个片段作为代码处理。
+fn literal_page(text: &str) -> String {
+    let longest = text.split(|c| c != '~').map(str::len).max().unwrap_or(0);
+    let fence = "~".repeat((longest + 1).max(3));
+    format!("{fence}\n{text}\n{fence}")
+}
+
+/// 以有限回看选取共同页界。优先完整空行，其次普通换行，巨行只能按编码标量拆分。
+fn page_boundary(
+    document: &Document,
+    page: u64,
+    keep_going: &mut impl FnMut() -> bool,
+) -> io::Result<u64> {
+    let nominal = page.saturating_mul(MARKDOWN_PAGE_BYTES).min(document.len());
+    if nominal == 0 || nominal == document.len() {
+        return Ok(nominal);
+    }
+    let encoding = document.encoding();
+    let unit = encoding.unit_bytes();
+    let base = nominal - BOUNDARY_LOOKBACK as u64;
+    let bytes = document.read(DocumentOffset(base), BOUNDARY_LOOKBACK + unit)?;
+    let mut last_break = None;
+    let mut last_paragraph = None;
+    for at in encoding.breaks(&bytes[..BOUNDARY_LOOKBACK]) {
+        if at >= unit
+            && encoding.ascii(&bytes, at) == Some(b'\n')
+            && encoding.ascii(&bytes, at - unit) == Some(b'\r')
+        {
+            continue;
         }
-        Ok(text)
-    } else {
-        decode_range(document, 0..document.len(), false, keep_going)
+        let end = at + encoding.break_width(&bytes, at);
+        if end > BOUNDARY_LOOKBACK {
+            // 原网格边界落在 CRLF 之间，保留它给下一页。
+            return Ok(base + last_paragraph.or(last_break).unwrap_or(at) as u64);
+        }
+        if let Some(previous) = last_break
+            && (previous..at)
+                .step_by(unit)
+                .all(|at| matches!(encoding.ascii(&bytes, at), Some(b' ' | b'\t')))
+        {
+            last_paragraph = Some(end);
+        }
+        last_break = Some(end);
+    }
+    if let Some(end) = last_paragraph.or(last_break) {
+        return Ok(base + end as u64);
+    }
+    document.preview_scalar_start(nominal, keep_going)
+}
+
+/// 仅当目标处的 GB 边界确实有歧义才等待共享行索引，不为预览另外扫描前面的文件。
+pub(super) fn read_session_page(
+    shared: &Shared,
+    document: &Document,
+    page: u64,
+    mut keep_going: impl FnMut() -> bool,
+) -> io::Result<String> {
+    match read_page(document, page, &mut keep_going) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            let end = ((page + 1).saturating_mul(MARKDOWN_PAGE_BYTES)).min(document.len());
+            while shared.index.scanned() < end {
+                if !keep_going() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "已取消 Markdown 页读取",
+                    ));
+                }
+                if let Some(error) = shared.failure.get() {
+                    return Err(io::Error::other(error.clone()));
+                }
+                thread::sleep(super::INDEX_WAKE_INTERVAL);
+            }
+            read_page(document, page, keep_going)
+        }
+        result => result,
+    }
+}
+
+/// 读取指定页的原始正文；相邻页共用同一边界函数，不重复或丢弃行尾及残缺编码字节。
+pub(super) fn read_page(
+    document: &Document,
+    page: u64,
+    mut keep_going: impl FnMut() -> bool,
+) -> io::Result<String> {
+    if page >= markdown_page_count(document.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Markdown 页码超出文档范围",
+        ));
+    }
+    if !keep_going() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "已取消 Markdown 页读取",
+        ));
+    }
+    document.validate()?;
+    let start = page_boundary(document, page, &mut keep_going)?;
+    let end = page_boundary(document, page + 1, &mut keep_going)?;
+    match document {
+        Document::Edited(snapshot) => snapshot.utf8_text(start..end),
+        Document::Source { .. } => decode_range(document, start..end, false, keep_going),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{EDIT_LIMIT_BYTES, TextEncoding};
-    use std::{
-        fs,
-        io::{Seek, SeekFrom, Write},
-        time::{Duration, Instant},
-    };
-
-    fn plain(text: String, _: Option<&Path>) -> io::Result<String> {
-        Ok(text)
-    }
-
-    fn wait_for_source(cache: &mut MarkdownSource<String>, session: &Session, expected: &str) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some((revision, text)) = cache.update(session, plain).unwrap()
-                && revision == session.revision()
-            {
-                assert_eq!(text, expected);
-                return;
-            }
-            assert!(Instant::now() < deadline, "等待读取 Markdown 版本超时");
-            thread::yield_now();
-        }
-    }
-
-    #[test]
-    fn editing_undo_and_switching_sessions_only_publish_matching_snapshots() {
-        let mut cache = MarkdownSource::default();
-        let mut doc = Session::untitled(|| {}).unwrap();
-        wait_for_source(&mut cache, &doc, "");
-        let end = doc.replace(0..0, "# 标题").unwrap();
-        let _ = cache.update(&doc, plain).unwrap();
-        doc.replace(end..end, "\r\n最后一段").unwrap();
-        wait_for_source(&mut cache, &doc, "# 标题\r\n最后一段");
-        for _ in 0..3 {
-            assert_eq!(
-                cache.update(&doc, plain).unwrap().unwrap().1,
-                "# 标题\r\n最后一段"
-            );
-            assert!(cache.pending.is_none());
-        }
-        doc.undo().unwrap();
-        wait_for_source(&mut cache, &doc, "# 标题");
-        doc.redo().unwrap();
-        wait_for_source(&mut cache, &doc, "# 标题\r\n最后一段");
-
-        let mut next = Session::untitled(|| {}).unwrap();
-        next.replace(0..0, "另一份文档").unwrap();
-        assert!(cache.update(&next, plain).unwrap().is_none());
-        wait_for_source(&mut cache, &next, "另一份文档");
-    }
-
-    #[test]
-    fn background_prepare_receives_the_file_path_and_recovers_on_the_next_revision() {
-        fn prepare(text: String, path: Option<&Path>) -> io::Result<String> {
-            assert_eq!(thread::current().name(), Some("vast-markdown-source"));
-            let name = path.unwrap().file_name().unwrap().to_str().unwrap();
-            if text.is_empty() {
-                Err(io::Error::other("测试解析错误"))
-            } else {
-                Ok(format!("{name}: {text}"))
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("手册.md");
-        fs::write(&path, []).unwrap();
-        let mut session = Session::open(path, || {}).unwrap();
-        let mut cache = MarkdownSource::default();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Err(message) = cache.update(&session, prepare) {
-                assert_eq!(message, "测试解析错误");
-                break;
-            }
-            assert!(Instant::now() < deadline, "应交付解析错误");
-            thread::yield_now();
-        }
-        assert_eq!(cache.update(&session, prepare), Err("测试解析错误"));
-        assert!(cache.pending.is_none());
-        session.replace(0..0, "# 新版").unwrap();
-        loop {
-            if let Some((revision, text)) = cache.update(&session, prepare).unwrap() {
-                assert_eq!(revision, session.revision());
-                assert_eq!(text, "手册.md: # 新版");
-                break;
-            }
-            assert!(Instant::now() < deadline, "新版本应重新解析");
-            thread::yield_now();
-        }
-    }
-
-    #[test]
-    fn disk_source_decodes_all_encodings_at_block_edges_and_reports_file_changes() {
-        for encoding in [
-            TextEncoding::Utf8,
-            TextEncoding::Utf16Le,
-            TextEncoding::Utf16Be,
-            TextEncoding::Gbk,
-            TextEncoding::Gb18030,
-        ] {
-            let glyph = if encoding == TextEncoding::Gbk {
-                "中"
-            } else {
-                "🌊"
-            };
-            let pad = "x".repeat(64 * 1024 / encoding.unit_bytes() - 1);
-            let body = format!("{pad}{glyph}\r\n[链接]: /a");
-            let mut encoded = Vec::new();
-            encoding.try_encode_into(&body, &mut encoded).unwrap();
-            let mut bytes = [encoding.bom(), &encoded].concat();
-            // 残缺字节与只读源码视口采用相同的替换字符。
-            bytes.push(0xff);
-            let file = tempfile::NamedTempFile::new().unwrap();
-            fs::write(file.path(), &bytes).unwrap();
-            let doc = Document::open_with_encoding(file.path(), Some(encoding)).unwrap();
-            assert_eq!(read_source(&doc, || true).unwrap(), format!("{body}�"));
-            let mut blocks = 0;
-            let error = read_source(&doc, || {
-                blocks += 1;
-                blocks < 2
-            })
-            .unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-            fs::write(file.path(), []).unwrap();
-            assert!(read_source(&doc, || true).is_err());
-        }
-    }
-
-    #[test]
-    fn disk_source_reaches_references_past_the_editing_limit() {
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(b"See [last].\n").unwrap();
-        file.seek(SeekFrom::Start(EDIT_LIMIT_BYTES)).unwrap();
-        file.write_all(b"\n[last]: /end\n").unwrap();
-        let doc = Document::open_with_encoding(file.path(), Some(TextEncoding::Utf8)).unwrap();
-        let text = read_source(&doc, || true).unwrap();
-        assert!(text.starts_with("See [last].\n"));
-        assert_eq!(&text[EDIT_LIMIT_BYTES as usize..], "\n[last]: /end\n");
-    }
-}
+mod tests;

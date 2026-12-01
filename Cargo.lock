@@ -3410,7 +3410,7 @@ dependencies = [
 
 [[package]]
 name = "vast"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ab_glyph",
  "async-process",
@@ -3422,6 +3422,7 @@ dependencies = [
  "image",
  "libc",
  "memchr",
+ "percent-encoding",
  "pulldown-cmark",
  "regex-automata",
  "regex-syntax",

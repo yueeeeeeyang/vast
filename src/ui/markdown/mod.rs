@@ -20,10 +20,21 @@ pub(super) struct MarkdownView {
     source_fraction: Option<f32>,
     divider_grab_offset: f32,
     renderer: render::MarkdownRenderer,
-    source: vast::MarkdownSource<render::PreparedDocument>,
+    anchor_search: Option<vast::MarkdownPageSearch<String>>,
 }
 
 impl MarkdownView {
+    /// 另存改变了相对链接的基准目录；仍为 Markdown 时保留阅读位置与分栏宽度。
+    pub(super) fn refresh_path(&mut self, is_markdown: bool) {
+        self.anchor_search = None;
+        if is_markdown {
+            self.renderer.clear_pages();
+        } else {
+            self.mode = Mode::Source;
+            self.renderer = Default::default();
+        }
+    }
+
     /// 以两栏可用宽度保存比例，缩放窗口时仍保留阅读空间。分隔线单独命中，避免与源码滑块争抢拖动。
     fn divider_rect(&mut self, ui: &Ui, bounds: Rect, id: egui::Id) -> Rect {
         let radius = ui
@@ -57,17 +68,47 @@ impl MarkdownView {
         Rect::from_x_y_ranges(left..=left + 2.0 * radius, bounds.y_range())
     }
 
-    /// 后台读取期间继续呈现上一份完整预览；首次加载和读取失败均在预览栏中反馈。
-    fn show(&mut self, ui: &mut Ui, session: &vast::Session) {
-        match self.source.update(session, render::PreparedDocument::new) {
-            Ok(Some((revision, document))) => self.renderer.show(ui, document, revision),
-            Ok(None) => {
+    /// 两种布局共享同一读取窗口，离开预览时随视图释放。
+    fn show(&mut self, ui: &mut Ui, session: &vast::Session) -> Option<String> {
+        if self
+            .anchor_search
+            .as_ref()
+            .is_some_and(|search| search.revision() != session.revision())
+        {
+            self.anchor_search = None;
+        }
+        if self.anchor_search.is_some() {
+            ui.horizontal(|ui| {
                 ui.spinner();
+                ui.label("正在查找文档锚点…");
+                if ui.button("取消").clicked() {
+                    self.anchor_search = None;
+                }
+            });
+        }
+        // 先受理本帧点击，再领取后台结果，防止早先的查找覆盖最新的跳转。
+        if let Some(action) = self.renderer.show(ui, session) {
+            self.anchor_search = None;
+            ui.ctx().request_repaint();
+            match action {
+                render::AnchorAction::Local(fragment) => self.renderer.go_to_anchor(0, fragment),
+                render::AnchorAction::Find(fragment) => {
+                    match render::find_anchor(session, &fragment) {
+                        Ok(task) => self.anchor_search = Some(task),
+                        Err(error) => return Some(format!("无法开始查找 Markdown 锚点：{error}")),
+                    }
+                }
             }
-            Err(message) => {
-                ui.colored_label(ui.visuals().error_fg_color, message);
+        } else if let Some(result) = self.anchor_search.as_ref().and_then(|search| search.poll()) {
+            self.anchor_search = None;
+            ui.ctx().request_repaint();
+            match result {
+                Ok(Some((page, fragment))) => self.renderer.go_to_anchor(page, fragment),
+                Ok(None) => return Some("文档中没有找到此 Markdown 锚点。".into()),
+                Err(error) => return Some(format!("无法定位 Markdown 锚点：{error}")),
             }
         }
+        None
     }
 }
 
@@ -136,7 +177,7 @@ impl Reader {
         }
     }
 
-    /// 预览使用整篇文档，菜单覆盖正文、链接、图片及文末留白。
+    /// 阅读和分栏均按需读取，菜单覆盖正文、链接、图片及文末留白。
     fn markdown_preview(&mut self, ui: &mut Ui, bounds: Rect) {
         let Some(session) = &self.session else { return };
         let mut preview = ui.new_child(
@@ -146,12 +187,93 @@ impl Reader {
         );
         preview.shrink_clip_rect(bounds);
         let area = preview.interact(bounds, preview.id().with("菜单"), Sense::hover());
-        self.markdown.show(&mut preview, session);
+        if let Some(notice) = self.markdown.show(&mut preview, session) {
+            self.notice = Some(notice);
+        }
         let open = preview.is_enabled()
             && preview.rect_contains_pointer(bounds)
             && preview.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary));
         egui::Popup::context_menu(&area)
             .open_memory(open.then_some(egui::SetOpenCommand::Bool(true)))
             .show(|ui| self.document_menu(ui));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn local_anchor_click_cancels_an_older_document_search() {
+        for fragment in ["#", "#local"] {
+            let mut session = vast::Session::untitled(|| {}).unwrap();
+            session
+                .replace(0..0, &format!("[Go]({fragment})\n\n# Local"))
+                .unwrap();
+            let (release, blocked) = mpsc::channel();
+            let search = vast::MarkdownPageSearch::start(&session, move |_, _| {
+                blocked
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(std::io::Error::other)?;
+                Ok(Some("obsolete".to_owned()))
+            })
+            .unwrap();
+            let mut view = MarkdownView {
+                anchor_search: Some(search),
+                ..Default::default()
+            };
+            let ctx = egui::Context::default();
+            let mut frame = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(500.0, 300.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            assert_eq!(view.show(ui, &session), None);
+                        });
+                    },
+                )
+            };
+            let limit = Instant::now() + Duration::from_secs(5);
+            let pos = loop {
+                if let Some(pos) = frame(vec![]).shapes.into_iter().find_map(|item| {
+                    if let egui::Shape::Text(text) = item.shape
+                        && text.galley.text() == "Go"
+                    {
+                        Some(text.visual_bounding_rect().center())
+                    } else {
+                        None
+                    }
+                }) {
+                    break pos;
+                }
+                assert!(Instant::now() < limit, "没有显示待点击的锚点");
+                std::thread::yield_now();
+            };
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            assert!(
+                view.anchor_search.is_none(),
+                "点击 {fragment} 后仍保留了旧导航"
+            );
+            drop(release);
+        }
     }
 }

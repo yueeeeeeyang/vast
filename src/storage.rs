@@ -89,6 +89,21 @@ impl Source {
         Ok(())
     }
 
+    /// 固定块复制原始快照，保留 BOM 和不可解码字节。源文件变化时终止临时文件的发布。
+    pub(crate) fn copy_to(&self, writer: &mut impl io::Write) -> io::Result<()> {
+        const BLOCK_BYTES: usize = 256 * 1024;
+        self.validate()?;
+        let mut offset = 0;
+        let mut block = vec![0; self.length.min(BLOCK_BYTES as u64) as usize];
+        while offset < self.length {
+            let count = (self.length - offset).min(block.len() as u64) as usize;
+            self.read_exact(SourceOffset(offset), &mut block[..count])?;
+            writer.write_all(&block[..count])?;
+            offset += count as u64;
+        }
+        self.validate()
+    }
+
     /// 从物理位置填满指定缓冲。系统短读会继续，提前结束表示快照已失效。
     pub(crate) fn read_exact(
         &self,

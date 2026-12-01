@@ -63,10 +63,14 @@ impl Session {
         }
     }
 
-    /// 异步识别或首次保存确定语法时，保留用户在等待期间设置的开关。
+    /// 异步识别或另存为改变语法时，更换着色线程并保留用户选择的开关。
     pub(super) fn select_highlight_language(&mut self, language: Option<SyntaxLanguage>) {
-        self.highlight_language = language;
-        self.set_highlight_enabled(self.highlight_requested);
+        if self.highlight_language != language {
+            let requested = self.highlight_requested;
+            self.set_highlight_enabled(false);
+            self.highlight_language = language;
+            self.set_highlight_enabled(requested);
+        }
     }
 
     /// 仅在可见片段变更后发布请求。各行分别提供文档范围，横向裁切和超长行之间的空隙不占用结果缓存。

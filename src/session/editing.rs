@@ -38,7 +38,7 @@ pub(super) fn selected_text(
     decode_range(document, range, strict, keep_going)
 }
 
-/// 从同一快照按完整标量分块解码。调用者验证所需范围，全文预览可以跨过编辑和选区上限。
+/// 从同一快照按完整标量分块解码。调用者分别验证选区或预览页的范围。
 pub(super) fn decode_range(
     document: &Document,
     range: Range<u64>,
@@ -190,14 +190,62 @@ impl Session {
         &mut self,
         revision: Option<u64>,
         source: Arc<Source>,
-        first_save_language: Option<SyntaxLanguage>,
-    ) {
-        if self.path.is_none() {
-            self.path = Some(source.path().to_owned());
-            self.select_highlight_language(first_save_language);
+        target_language: Option<SyntaxLanguage>,
+    ) -> io::Result<()> {
+        if self.path.as_deref() != Some(source.path()) {
+            let path = source.path().to_owned();
+            if self.edited_document.is_none() {
+                if self.is_editable() {
+                    // 首次编辑前视口仍依赖原路径，切到已验证的文本快照才能独立浏览新文件。
+                    let shared = self.shared.clone();
+                    let mut mailbox = shared.mailbox.lock().expect("请求邮箱已损坏");
+                    if shared.failure.get().is_some() {
+                        drop(mailbox);
+                        return self.reopen_saved_copy(source);
+                    }
+                    self.history = Some(EditHistory::new(self.edit_snapshot()?));
+                    self.publish_edit(&mut mailbox, 0);
+                } else {
+                    return self.reopen_saved_copy(source);
+                }
+            }
+            self.path = Some(path);
+            self.select_highlight_language(target_language);
         }
         self.saved_source = Some(source);
         self.saved_revision = revision;
+        Ok(())
+    }
+
+    /// 只读视口和行索引均持有旧文件。用新句柄重建并沿用当前编码、首行和横向滚动位置。
+    fn reopen_saved_copy(&mut self, source: Arc<Source>) -> io::Result<()> {
+        let encoding = self
+            .current_document()
+            .ok_or_else(Self::not_ready)?
+            .encoding();
+        let mut reopened = Self::start(
+            Some(source.path().to_owned()),
+            Some(encoding),
+            Some(source),
+            self.shared.notify.clone(),
+        )?;
+        reopened.set_highlight_enabled(self.highlight_requested);
+        reopened.word_wrap = self.word_wrap;
+        let (rows, columns) = self.dimensions;
+        let anchor = self.view.as_ref().map_or(0, |view| view.anchor);
+        reopened.navigate(Navigation::ScrollToByte(anchor), rows, columns);
+        if let Some(view) = &self.view
+            && view.horizontal_offset != 0
+            && !self.word_wrap
+        {
+            reopened.navigate(
+                Navigation::HorizontalTo(view.horizontal_offset),
+                rows,
+                columns,
+            );
+        }
+        *self = reopened;
+        Ok(())
     }
 
     /// 返回当前快照的逻辑字节区间。只读文件在取数期间变更时返回错误。
@@ -216,7 +264,7 @@ impl Session {
     }
 
     /// 首次编辑前优先取已验证的内存快照，避免使用已被外部修改的磁盘字节。
-    pub(super) fn selection_document(&self) -> io::Result<Arc<Document>> {
+    pub(crate) fn selection_document(&self) -> io::Result<Arc<Document>> {
         let document = self.current_document().ok_or_else(Self::not_ready)?;
         if matches!(document.as_ref(), Document::Source { .. }) && self.is_editable() {
             return Ok(Arc::new(Document::Edited(self.edit_snapshot()?)));

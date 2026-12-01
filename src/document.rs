@@ -155,6 +155,31 @@ impl Document {
         self.scalar_start_cancellable(at, || true)
     }
 
+    /// 后台预览远跳只能读附近字节。若连续 GB 字节无法局部消歧，等已有行索引到达再试。
+    pub(crate) fn preview_scalar_start(
+        &self,
+        at: u64,
+        keep_going: impl FnMut() -> bool,
+    ) -> io::Result<u64> {
+        if let Self::Source {
+            encoding,
+            boundaries,
+            ..
+        } = self
+            && encoding.is_gb()
+        {
+            boundaries.resolve(
+                *encoding,
+                at,
+                |base, size| self.read(DocumentOffset(base), size),
+                false,
+                keep_going,
+            )
+        } else {
+            self.scalar_start_cancellable(at, keep_going)
+        }
+    }
+
     /// 按逻辑位置读取，尾部截短到正文边界。底层提前 EOF 会作为错误上报。
     pub(crate) fn read(&self, start: DocumentOffset, length: usize) -> io::Result<Vec<u8>> {
         let start = start.0.min(self.len());

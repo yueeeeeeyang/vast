@@ -248,3 +248,147 @@ fn dragging_the_source_thumb_past_the_divider_keeps_the_pane_width() {
     let frame = scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerMoved(start)]);
     assert_eq!(painted_thumb_areas(&frame)[1], Some(rail));
 }
+
+/// 标题必须真正进入阅读窗格，预排版生成的屏外字形不算到达目标。
+fn preview_shows(output: &egui::FullOutput, label: &str, pane_left: f32) -> bool {
+    output.shapes.iter().any(|item| {
+        matches!(&item.shape, egui::Shape::Text(run)
+            if run.galley.text() == label && run.pos.x >= pane_left
+                && item.clip_rect.contains(run.visual_bounding_rect().center()))
+    })
+}
+
+#[test]
+fn preview_drag_jumps_across_gibibytes_and_returns_to_start() {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut file = tempfile::Builder::new().suffix(".md").tempfile().unwrap();
+    file.write_all(b"# Start\n\n").unwrap();
+    // 尾部有单独一页的正常段落，覆盖文件末页很短、需连同上一页显示的情形。
+    file.seek(SeekFrom::Start(4 * 1024 * 1024 * 1024 - 32))
+        .unwrap();
+    file.write_all(b"\n\n# Before the last page\n\n\n\n\n\n\n\n# Final heading\n")
+        .unwrap();
+    for mode in [markdown::Mode::Reading, markdown::Mode::Split] {
+        let ctx = egui::Context::default();
+        let mut reader = Reader::new(&ctx, Some(file.path().to_owned()));
+        ready(&ctx, &mut reader);
+        reader.markdown.mode = mode;
+        let pane_left = if mode == markdown::Mode::Split {
+            WINDOW.x * 0.5
+        } else {
+            0.0
+        };
+        let hover = egui::pos2(WINDOW.x - 80.0, 120.0);
+        let wait = |reader: &mut Reader, label: &str| {
+            let limit = Instant::now() + Duration::from_secs(8);
+            loop {
+                let frame = scroll_frame(&ctx, reader, WINDOW, vec![Event::PointerMoved(hover)]);
+                if preview_shows(&frame, label, pane_left) {
+                    break frame;
+                }
+                assert!(Instant::now() < limit, "应在阅读窗格内直接显示 {label}");
+                thread::yield_now();
+            }
+        };
+        let mut frame = wait(&mut reader, "Start");
+        for (bottom, label) in [(true, "Final heading"), (false, "Start")] {
+            let rail = painted_thumb_areas(&frame)[1].expect("应允许从极远位置拖回第一页");
+            let thumb = thumb_in_area(&frame, rail).center();
+            let target = if bottom {
+                rail.right_bottom()
+            } else {
+                rail.right_top()
+            };
+            scroll_frame(
+                &ctx,
+                &mut reader,
+                WINDOW,
+                vec![Event::PointerMoved(thumb), primary_button(thumb, true)],
+            );
+            scroll_frame(
+                &ctx,
+                &mut reader,
+                WINDOW,
+                vec![Event::PointerMoved(target), primary_button(target, false)],
+            );
+            frame = wait(&mut reader, label);
+        }
+    }
+}
+
+#[test]
+fn wheel_crosses_back_and_forth_between_demand_loaded_pages() {
+    let mut text = String::new();
+    for page in 0..4 {
+        let start = text.len();
+        for section in 0..35 {
+            text.push_str(&format!("# Page {page} heading {section}\n\n"));
+        }
+        // 大注释不占预览行高，允许用普通滚轮步长跨过 64 KiB 源页边界。
+        text.push_str("<!--");
+        text.extend(std::iter::repeat_n(
+            'x',
+            start + vast::MARKDOWN_PAGE_BYTES as usize - text.len() - 5,
+        ));
+        text.push_str("-->\n\n");
+    }
+    let file = tempfile::Builder::new().suffix(".md").tempfile().unwrap();
+    std::fs::write(file.path(), text).unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(file.path().to_owned()));
+    ready(&ctx, &mut reader);
+    reader.markdown.mode = markdown::Mode::Reading;
+    let mut sequence = vec![(0.0, "Page 0 heading 0")];
+    sequence.extend([
+        (-160.0, "Page 1 heading 3"),
+        (-160.0, "Page 2 heading 3"),
+        (-160.0, "Page 3 heading 34"),
+        (160.0, "Page 2 heading 6"),
+        (160.0, "Page 0 heading 0"),
+    ]);
+    for (delta, target) in sequence {
+        let limit = Instant::now() + Duration::from_secs(6);
+        loop {
+            let frame = scroll_frame(&ctx, &mut reader, WINDOW, wheel_input(delta).events);
+            if preview_shows(&frame, target, 0.0) {
+                break;
+            }
+            assert!(Instant::now() < limit, "滚轮应能连续读到 {target}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[test]
+fn several_short_rendered_pages_do_not_block_wheel_navigation() {
+    let mut text = String::new();
+    for page in 0..8 {
+        let start = text.len();
+        text.push_str(&format!("# Marker {page}\n\n<!--"));
+        text.extend(std::iter::repeat_n(
+            ' ',
+            start + vast::MARKDOWN_PAGE_BYTES as usize - text.len() - 5,
+        ));
+        text.push_str("-->\n\n");
+    }
+    let file = tempfile::Builder::new().suffix(".md").tempfile().unwrap();
+    std::fs::write(file.path(), text).unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(file.path().to_owned()));
+    ready(&ctx, &mut reader);
+    reader.markdown.mode = markdown::Mode::Reading;
+    for (delta, target) in [(0.0, "Marker 0"), (-80.0, "Marker 7"), (80.0, "Marker 0")] {
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            let frame = scroll_frame(&ctx, &mut reader, WINDOW, wheel_input(delta).events);
+            if preview_shows(&frame, target, 0.0) {
+                break;
+            }
+            assert!(
+                Instant::now() < limit,
+                "源页渲染后比屏幕短，仍应能读到 {target}"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}

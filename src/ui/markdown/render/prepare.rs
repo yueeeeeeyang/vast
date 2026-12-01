@@ -1,6 +1,7 @@
 //! 保留源文本范围，用整篇 CommonMark 解析得到的定义补齐分页后的引用。
 
-use std::{borrow::Cow, collections::HashMap, io, ops::Range, path::Path};
+use super::images::{ImageUris, image_uri};
+use std::{borrow::Cow, collections::HashMap, io, ops::Range, path::Path, sync::Arc};
 
 use htmd::HtmlToMarkdown;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html};
@@ -21,6 +22,7 @@ pub(in crate::ui::markdown) struct PreparedDocument {
     pub(super) text: String,
     pub(super) sections: Vec<Section>,
     pub(super) base: Option<Url>,
+    pub(super) image_uris: Arc<ImageUris>,
     anchors: HashMap<String, usize>,
 }
 
@@ -33,9 +35,22 @@ pub(super) struct Section {
 impl PreparedDocument {
     /// HTML 先按 CommonMark 识别，再交给 HTML5 解析器。代码中的尖括号保留为字面量。
     pub(in crate::ui::markdown) fn new(source: String, path: Option<&Path>) -> io::Result<Self> {
+        Self::with_anchors(source, path, |_, _| {})
+    }
+
+    /// 分页查找与显示共用同一套 HTML 转换和标题命名规则，回调按原文顺序给出基本名称和页内名称。
+    pub(super) fn with_anchors(
+        source: String,
+        path: Option<&Path>,
+        found: impl FnMut(&str, &str),
+    ) -> io::Result<Self> {
         let mut doc = Self {
             base: path.and_then(|path| Url::from_file_path(path).ok()),
             ..Self::default()
+        };
+        let source = match vast::markdown_visible_html(&source) {
+            Cow::Owned(visible) => visible,
+            Cow::Borrowed(_) => source,
         };
         let text = match render_embedded_html(&source)? {
             Cow::Owned(converted) => converted,
@@ -45,7 +60,7 @@ impl PreparedDocument {
             Cow::Owned(resolved) => resolved,
             Cow::Borrowed(_) => text,
         };
-        doc.index(&text);
+        doc.index(&text, found);
         doc.text = text;
         Ok(doc)
     }
@@ -71,7 +86,7 @@ impl PreparedDocument {
         self.anchors.get(fragment).copied()
     }
 
-    fn index(&mut self, text: &str) {
+    fn index(&mut self, text: &str, mut found: impl FnMut(&str, &str)) {
         let mut events = Parser::new_ext(text, options()).into_offset_iter();
         let mut referenced = Vec::new();
         let mut start = 0;
@@ -98,12 +113,16 @@ impl PreparedDocument {
             }
             match event {
                 Event::Start(tag) => {
+                    if let Tag::Image { dest_url, .. } = &tag {
+                        Arc::make_mut(&mut self.image_uris).insert(image_uri(dest_url));
+                    }
                     if depth == 0 && matches!(tag, Tag::Heading { .. }) {
                         heading = Some(String::new());
                     }
                     if let Tag::FootnoteDefinition(name) = &tag {
-                        self.anchors
-                            .insert(footnote_anchor(name), self.sections.len());
+                        let anchor = vast::markdown_footnote_anchor(name);
+                        found(&anchor, &anchor);
+                        self.anchors.insert(anchor, self.sections.len());
                     }
                     if let Tag::Link { id, .. } | Tag::Image { id, .. } = tag
                         && !id.is_empty()
@@ -135,6 +154,7 @@ impl PreparedDocument {
                             *duplicate += 1;
                             name = format!("{slug}-{duplicate}");
                         }
+                        found(&slug, &name);
                         if let Some(base) = self.base.as_ref() {
                             let mut encoded = base.clone();
                             encoded.set_fragment(Some(&name));
@@ -147,9 +167,7 @@ impl PreparedDocument {
                 }
                 Event::FootnoteReference(name) => {
                     // 脚注定义可能在另一页；把全文已经解析成功的引用转为指向定义页的链接。
-                    let label = escape_label(&name);
-                    let anchor = footnote_anchor(&name);
-                    footnote_links.push((span, format!("[\\[{label}\\]](#{anchor})")));
+                    footnote_links.push((span, vast::markdown_footnote_link(&name)));
                 }
                 Event::Code(value) | Event::Text(value) if heading.is_some() => {
                     if let Some(title) = &mut heading {
@@ -208,12 +226,6 @@ fn escape_label(label: &str) -> String {
         .replace('\\', "\\\\")
         .replace('[', "\\[")
         .replace(']', "\\]")
-}
-
-fn footnote_anchor(name: &str) -> String {
-    let encoded: String =
-        url::form_urlencoded::byte_serialize(name.to_lowercase().as_bytes()).collect();
-    format!("fn-{encoded}")
 }
 
 fn render_embedded_html(source: &str) -> io::Result<Cow<'_, str>> {
@@ -365,6 +377,17 @@ mod tests {
                 format!("file://{}", dir.path().join("素材/图 片(一).png").display()),
                 "https://example.org/a.png".to_owned()
             ]
+        );
+        assert_eq!(*doc.image_uris, targets.into_iter().collect());
+    }
+
+    #[test]
+    fn preview_tracks_renderable_inline_html_and_relative_images_only() {
+        let source = "![图](same.png) ![第二次](same.png)\n\n<img src='html.png'>\n\n`![字面](hidden.png)`\n\n[普通链接](page.png)";
+        let doc = PreparedDocument::new(source.into(), None).unwrap();
+        assert_eq!(
+            *doc.image_uris,
+            ImageUris::from(["file://same.png".into(), "file://html.png".into()])
         );
     }
 

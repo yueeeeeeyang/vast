@@ -21,6 +21,15 @@ fn filename(path: Option<&Path>) -> Cow<'_, str> {
     })
 }
 
+/// 另存时从原目录和文件名开始选择，未命名草稿使用窗口中显示的默认名。
+fn choose_save_path(path: Option<&Path>) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_file_name(filename(path));
+    if let Some(parent) = path.and_then(Path::parent) {
+        dialog = dialog.set_directory(parent);
+    }
+    dialog.save_file()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TitleState {
     Untitled,
@@ -32,10 +41,15 @@ pub(super) struct FileActions {
     title: Option<TitleState>,
     pending: Option<Departure>,
     save_before_leaving: bool,
-    task: Option<SaveTask>,
+    task: Option<PendingSave>,
     save_again: bool,
     allow_close: bool,
     failure: Option<String>,
+}
+
+struct PendingSave {
+    task: SaveTask,
+    previous_path: Option<PathBuf>,
 }
 
 enum Departure {
@@ -61,6 +75,11 @@ impl Reader {
         self.session
             .as_ref()
             .is_some_and(|session| session.path().is_none() || session.is_dirty())
+    }
+
+    /// 已打开的只读文件也可以另存；同一文档每次只允许一个保存任务。
+    pub(super) fn can_save_as(&self) -> bool {
+        self.files.task.is_none() && self.session.as_ref().and_then(Session::length).is_some()
     }
 
     /// 请求打开文件时保留当前会话，直到未保存内容得到明确处置。
@@ -95,11 +114,7 @@ impl Reader {
 
     /// 连续保存合并到最新修改版本；失败仍由发起保存的文档显示原因。
     pub(super) fn save(&mut self, ctx: &egui::Context) {
-        self.save_with_dialog(ctx, || {
-            rfd::FileDialog::new()
-                .set_file_name(UNTITLED_NAME)
-                .save_file()
-        });
+        self.save_with_dialog(ctx, || choose_save_path(None));
     }
 
     /// 首次保存才向用户选择路径；取消时恢复当前文档，包括从离开确认发起的保存。
@@ -115,27 +130,57 @@ impl Reader {
             self.files.save_again = true;
             return;
         }
+        if session.path().is_none() {
+            self.save_as_with_dialog(ctx, choose_path);
+        } else if session.is_dirty() {
+            self.start_save(ctx, None);
+        } else if let Some(reason) = session.read_only_reason() {
+            self.notice = Some(format!("Read-only: {reason}"));
+        }
+    }
+
+    pub(super) fn save_as(&mut self, ctx: &egui::Context) {
+        let path = self
+            .session
+            .as_ref()
+            .and_then(Session::path)
+            .map(Path::to_owned);
+        self.save_as_with_dialog(ctx, || choose_save_path(path.as_deref()));
+    }
+
+    /// 即使当前文件没有改动，也让用户指定保存位置；取消后保留当前文档及其修改。
+    pub(super) fn save_as_with_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        choose_path: impl FnOnce() -> Option<PathBuf>,
+    ) {
+        if !self.can_save_as() {
+            return;
+        }
+        if let Some(target) = choose_path() {
+            self.start_save(ctx, Some(target));
+        } else {
+            self.files.cancel_departure();
+            ctx.request_repaint();
+        }
+    }
+
+    /// 原位保存和另存共用完成通知与错误处理；记录旧路径以便成功后刷新依赖文件位置的视图。
+    fn start_save(&mut self, ctx: &egui::Context, target: Option<PathBuf>) {
+        let Some(session) = &self.session else { return };
         let repaint = ctx.clone();
         let notify = move || repaint.request_repaint();
-        let result = if session.path().is_none() {
-            let Some(target) = choose_path() else {
-                self.files.cancel_departure();
-                ctx.request_repaint();
-                return;
-            };
-            SaveTask::start_as(session, target, notify)
-        } else if session.is_dirty() {
-            SaveTask::start(session, notify)
-        } else {
-            if let Some(reason) = session.read_only_reason() {
-                self.notice = Some(format!("Read-only: {reason}"));
-            }
-            return;
+        let result = match target {
+            Some(path) => SaveTask::start_as(session, path, notify),
+            None => SaveTask::start(session, notify),
         };
         match result {
             Ok(task) => {
                 self.files.failure = None;
-                self.files.task = Some(task);
+                self.files.task = Some(PendingSave {
+                    task,
+                    previous_path: session.path().map(Path::to_owned),
+                });
             }
             Err(error) => self.save_failed(error),
         }
@@ -156,11 +201,15 @@ impl Reader {
         if self.poll_copy(ctx) {
             return;
         }
-        if let (Some(task), Some(session)) = (&mut self.files.task, &mut self.session)
-            && let Some(result) = task.poll(session)
+        if let (Some(pending), Some(session)) = (&self.files.task, &mut self.session)
+            && let Some(result) = pending.task.poll(session)
         {
+            if pending.previous_path.as_deref() != session.path() {
+                self.files.title = None;
+                self.markdown.refresh_path(session.is_markdown());
+            }
             self.files.task = None;
-            // 本帧已绘制正文和状态栏，下一帧才会使用首次保存后的文件名及语法规则。
+            // 本帧已绘制正文和状态栏，下一帧才会使用保存后的文件名及语法规则。
             ctx.request_repaint();
             match result {
                 Err(error) => self.save_failed(error),

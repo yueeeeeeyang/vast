@@ -233,13 +233,21 @@ impl Reader {
             ui.close();
             self.choose_file(ui.ctx());
         }
-        if self.session.as_ref().is_some_and(Session::is_editable)
-            && ui
-                .add_enabled(self.document_needs_save(), egui::Button::new("Save"))
-                .clicked()
+        let can_save =
+            self.session.as_ref().is_some_and(Session::is_editable) && self.document_needs_save();
+        if ui
+            .add_enabled(can_save, egui::Button::new("Save"))
+            .clicked()
         {
             ui.close();
             self.save(ui.ctx());
+        }
+        if ui
+            .add_enabled(self.can_save_as(), egui::Button::new("Save As…"))
+            .clicked()
+        {
+            ui.close();
+            self.save_as(ui.ctx());
         }
         if ui
             .add_enabled(can_navigate, egui::Button::new("Find…"))
