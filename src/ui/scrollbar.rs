@@ -2,7 +2,6 @@ use eframe::egui::{self, PointerButton, Rect, Response, Sense, Ui};
 use vast::{Navigation, Session};
 
 const THUMB_WIDTH: f32 = 7.0;
-const THUMB_RADIUS: u8 = 3;
 const MIN_THUMB_LENGTH: f32 = 16.0;
 
 #[derive(Clone, Copy)]
@@ -94,11 +93,8 @@ impl Thumb {
     /// 正文和选区绘制完毕后叠加滑块，避免字形遮住拖动反馈。
     pub(super) fn paint(self, ui: &Ui) {
         if let Some(state) = self.visible_state {
-            ui.painter_at(self.bounds).rect_filled(
-                self.rect,
-                THUMB_RADIUS,
-                state.color(ui.visuals()),
-            );
+            ui.painter_at(self.bounds)
+                .rect_filled(self.rect, 0, state.color(ui.visuals()));
         }
     }
 }
@@ -697,10 +693,10 @@ mod tests {
                 if show_thumb {
                     let egui::Shape::Rect(thumb) = &shapes.next().expect("应绘制滑块").shape
                     else {
-                        panic!("滑块应为圆角矩形");
+                        panic!("滑块应为矩形");
                     };
                     assert_eq!(thumb.rect, Rect::from_min_max(start, end));
-                    assert_eq!(thumb.corner_radius, egui::CornerRadius::same(3));
+                    assert_eq!(thumb.corner_radius, egui::CornerRadius::ZERO);
                     assert_eq!(thumb.fill, ThumbState::Idle.color(&ctx.style().visuals));
                 }
                 assert!(shapes.next().is_none(), "滚动区域中应省略轨道");

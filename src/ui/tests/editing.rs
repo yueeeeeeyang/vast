@@ -71,8 +71,188 @@ fn horizontal_thumb_tracks_text_insertions_and_undo() {
 }
 
 #[test]
+fn repeated_backspace_on_chinese_keeps_the_painted_text_and_caret_together() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    let file = tempfile::Builder::new().suffix(".java").tempfile().unwrap();
+    let original = "// 常\nA甲乙丙丁Z";
+    fs::write(file.path(), original).unwrap();
+    let pause = Arc::new(AtomicBool::new(false));
+    let gate = pause.clone();
+    let (stopped, waiting) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    let resumed = Mutex::new(resumed);
+    let session = Session::open(file.path().into(), move || {
+        if thread::current().name() == Some("vast-reader") && gate.swap(false, Ordering::AcqRel) {
+            stopped.send(()).unwrap();
+            resumed
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
+    })
+    .unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, None);
+    reader.use_session(&ctx, session, true);
+    ready(&ctx, &mut reader);
+    let size = ctx.content_rect().size();
+    wait_for(&ctx, &mut reader, |reader| {
+        reader
+            .session
+            .as_ref()
+            .unwrap()
+            .highlight_spans()
+            .iter()
+            .any(|span| span.range.contains(&3) && span.kind == vast::SyntaxKind::Comment)
+    });
+    let tail = painted_text(&ctx, &mut reader)
+        .into_iter()
+        .find(|(text, _)| text == "Z")
+        .unwrap()
+        .1;
+    click(&ctx, &mut reader, tail, egui::PointerButton::Primary);
+    reader.editor.cursor.place(original.len() as u64 - 1, false);
+
+    // 阻止下一版视口交付，让退格后的每一帧都可检查，不依赖读线程恰好慢于绘制。
+    pause.store(true, Ordering::Release);
+    reader.navigate(Navigation::Refresh);
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut frames = vec![scroll_frame(&ctx, &mut reader, size, vec![])];
+    for repeat in [false, true, true] {
+        let backspace = Event::Key {
+            key: Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: Modifiers::NONE,
+        };
+        frames.push(scroll_frame(&ctx, &mut reader, size, vec![backspace]));
+        frames.push(scroll_frame(&ctx, &mut reader, size, vec![]));
+    }
+    resume.send(()).unwrap();
+    let mut comment = None;
+    for frame in &frames {
+        let glyph = frame
+            .shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                egui::Shape::Text(t) if t.galley.text() == "常" => {
+                    Some((t.pos, t.galley.job.sections[0].format.color))
+                }
+                _ => None,
+            })
+            .expect("连续退格的每一帧都应绘制未修改的中文");
+        assert_eq!(
+            glyph,
+            *comment.get_or_insert(glyph),
+            "未修改的汉字应保持位置和墨色"
+        );
+        let block = frame
+            .platform_output
+            .ime
+            .as_ref()
+            .expect("连续退格时方块光标应可见")
+            .cursor_rect;
+        let inverted = frame.shapes.iter().find_map(|item| match &item.shape {
+            egui::Shape::Text(t) if item.clip_rect == block => Some(t.galley.text()),
+            _ => None,
+        });
+        assert_eq!(
+            inverted,
+            Some("Z"),
+            "方块光标应与本帧显示的正文属于同一版本"
+        );
+    }
+    ready(&ctx, &mut reader);
+    assert_eq!(
+        reader.session.as_ref().unwrap().view().unwrap().rows[1].text,
+        "A甲Z"
+    );
+    assert_eq!(reader.editor.cursor.head, "// 常\nA甲".len() as u64);
+}
+
+#[test]
+fn block_caret_inverts_the_grapheme_and_covers_one_cell_on_empty_text() {
+    let (_directory, _path, ctx, mut reader) = opened("Ae\u{301}界\tZ\n\n".as_bytes());
+    let (_, center) = painted_text(&ctx, &mut reader)
+        .into_iter()
+        .find(|(text, _)| text == "界")
+        .unwrap();
+    click(&ctx, &mut reader, center, egui::PointerButton::Primary);
+    let size = ctx.content_rect().size();
+    let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(FONT_SIZE), '0'));
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        ctx.set_theme(theme);
+        for (byte, width, glyph) in [
+            (0, 1, Some("A")),
+            (1, 1, Some("e\u{301}")),
+            (4, 2, Some("界")),
+            (7, 1, None),
+            (8, 1, Some("Z")),
+            (9, 1, None),
+            (10, 1, None),
+        ] {
+            reader.editor.cursor.place(byte, false);
+            let output = scroll_frame(&ctx, &mut reader, size, vec![]);
+            let block = output.platform_output.ime.unwrap().cursor_rect;
+            assert!((block.width() - width as f32 * cell).abs() < 0.01, "{byte}");
+            let paper = ctx.style().visuals.panel_fill;
+            let fill = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.rect == block => Some(r.fill),
+                _ => None,
+            });
+            assert!(fill.is_some_and(|color| color != paper));
+            let in_block = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if shape.clip_rect == block => {
+                    assert_eq!(t.galley.job.sections[0].format.color, paper);
+                    Some(t.galley.text())
+                }
+                _ => None,
+            });
+            assert_eq!(in_block, glyph);
+        }
+    }
+    reader.editor.cursor.place(4, false);
+    find_input(&ctx, &mut reader, vec![Event::Text("新".into())]);
+    assert_eq!(contents(&reader), "Ae\u{301}新界\tZ\n\n");
+}
+
+#[test]
+fn block_caret_clips_a_wide_glyph_at_the_gutter_and_hides_offscreen() {
+    let line = format!("a界{}", "x".repeat(300));
+    let (_directory, _path, ctx, mut reader) = opened(line.as_bytes());
+    reader.show_line_numbers = true;
+    let (_, center) = painted_text(&ctx, &mut reader)
+        .into_iter()
+        .find(|(text, _)| text == "界")
+        .unwrap();
+    click(&ctx, &mut reader, center, egui::PointerButton::Primary);
+    reader.editor.cursor.place(1, false);
+    reader.navigate(Navigation::HorizontalTo(2));
+    ready(&ctx, &mut reader);
+    let size = ctx.content_rect().size();
+    let output = scroll_frame(&ctx, &mut reader, size, vec![]);
+    let ime = output.platform_output.ime.unwrap();
+    let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(FONT_SIZE), '0'));
+    assert_eq!(ime.cursor_rect.left(), ime.rect.left());
+    assert!((ime.cursor_rect.width() - cell).abs() < 0.01);
+
+    reader.navigate(Navigation::HorizontalTo(3));
+    ready(&ctx, &mut reader);
+    let output = scroll_frame(&ctx, &mut reader, size, vec![]);
+    assert!(output.platform_output.ime.is_none());
+}
+
+#[test]
 fn composition_selection_history_and_save_use_the_current_document() {
     let (_directory, path, ctx, mut reader) = opened("\u{feff}abc\r\n二".as_bytes());
+    ctx.set_theme(egui::Theme::Dark);
     let (_, center) = painted_text(&ctx, &mut reader)
         .into_iter()
         .find(|(text, _)| text == "abc")
@@ -98,11 +278,20 @@ fn composition_selection_history_and_save_use_the_current_document() {
     assert_eq!(contents(&reader), "abc\r\n二");
     let output = scroll_frame(&ctx, &mut reader, egui::vec2(900.0, 600.0), vec![]);
     assert!(output.platform_output.ime.is_some());
-    assert!(
-        output.shapes.iter().any(
-            |item| matches!(&item.shape, egui::Shape::Text(run) if run.galley.job.text == "he")
-        )
-    );
+    let ink = |output: &egui::FullOutput, text: &str| {
+        output
+            .shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                egui::Shape::Text(run) if run.galley.text() == text => {
+                    Some(run.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("缺少绘制片段 {text:?}"))
+    };
+    let preedit_ink = ink(&output, "he");
+    assert_eq!(preedit_ink, ink(&output, "abc"));
     find_input(
         &ctx,
         &mut reader,
@@ -115,6 +304,9 @@ fn composition_selection_history_and_save_use_the_current_document() {
         ],
     );
     assert_eq!(contents(&reader), "ab河\r\n\r\n二");
+    ready(&ctx, &mut reader);
+    let committed = scroll_frame(&ctx, &mut reader, egui::vec2(900.0, 600.0), vec![]);
+    assert_eq!(ink(&committed, "河"), preedit_ink);
     find_input(
         &ctx,
         &mut reader,
@@ -252,7 +444,12 @@ fn conflicted_save_keeps_the_draft_and_pending_open_can_be_discarded() {
     let (directory, path, ctx, mut reader) = opened(b"abc");
     let other = directory.path().join("其他.txt");
     fs::write(&other, b"xyz").unwrap();
-    find_input(&ctx, &mut reader, vec![Event::Text("草稿".into())]);
+    expect_title(
+        &ctx,
+        &mut reader,
+        vec![Event::Text("草稿".into())],
+        "正文.txt*",
+    );
     fs::write(&path, "外部修改").unwrap();
     drop_file(&ctx, &mut reader, &other);
     button(&ctx, &mut reader, "Save");
@@ -268,6 +465,7 @@ fn conflicted_save_keeps_the_draft_and_pending_open_can_be_discarded() {
         thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(contents(&reader), "草稿abc");
+    assert!(reader.session.as_ref().unwrap().is_dirty());
     assert!(reader.files.has_dialog());
     button(&ctx, &mut reader, "Discard Changes");
     ready(&ctx, &mut reader);
@@ -275,19 +473,27 @@ fn conflicted_save_keeps_the_draft_and_pending_open_can_be_discarded() {
     assert_eq!(fs::read_to_string(path).unwrap(), "外部修改");
 }
 
-/// 通过正常窗口输出取得原生标题，覆盖打开结果异步到达的情况。
-fn expect_title(ctx: &egui::Context, reader: &mut Reader, expected: &str) {
+fn title_command(out: &egui::FullOutput) -> Option<&str> {
+    out.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            egui::ViewportCommand::Title(title) => Some(title.as_str()),
+            _ => None,
+        })
+}
+
+/// 原生标题可能随后台打开或保存结果异步到达，输入事件只发送一次。
+fn expect_title(ctx: &egui::Context, reader: &mut Reader, mut events: Vec<Event>, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let out = scroll_frame(ctx, reader, egui::vec2(900.0, 600.0), vec![]);
-        if let Some(title) = out.viewport_output[&egui::ViewportId::ROOT]
-            .commands
-            .iter()
-            .find_map(|c| match c {
-                egui::ViewportCommand::Title(title) => Some(title),
-                _ => None,
-            })
-        {
+        let out = scroll_frame(
+            ctx,
+            reader,
+            egui::vec2(900.0, 600.0),
+            std::mem::take(&mut events),
+        );
+        if let Some(title) = title_command(&out) {
             assert_eq!(title, expected);
             return;
         }
@@ -305,7 +511,7 @@ fn oversized_file_uses_its_basename_as_title_and_stays_read_only() {
     let ctx = egui::Context::default();
     let mut reader = Reader::default();
     reader.open(&ctx, path.clone());
-    expect_title(&ctx, &mut reader, "大文件.txt");
+    expect_title(&ctx, &mut reader, vec![], "大文件.txt");
     assert_eq!(
         reader.session.as_ref().unwrap().read_only_reason(),
         Some("File exceeds 64 MiB")
@@ -325,7 +531,7 @@ fn oversized_file_uses_its_basename_as_title_and_stays_read_only() {
 }
 
 #[test]
-fn title_follows_opened_file_and_is_stable_while_editing_and_saving() {
+fn title_tracks_the_saved_revision_across_edits_undo_redo_and_file_changes() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = egui::Context::default();
     let mut reader = Reader::default();
@@ -333,24 +539,171 @@ fn title_follows_opened_file_and_is_stable_while_editing_and_saving() {
         let path = dir.path().join(filename);
         fs::write(&path, b"abc").unwrap();
         reader.open(&ctx, path);
-        expect_title(&ctx, &mut reader, filename);
+        expect_title(&ctx, &mut reader, vec![], filename);
         ready(&ctx, &mut reader);
-        for event in [
-            Event::Text("X".into()),
-            key_event(Key::S, Modifiers::COMMAND),
-        ] {
-            let output = scroll_frame(&ctx, &mut reader, egui::vec2(900.0, 600.0), vec![event]);
-            assert!(
-                output.viewport_output[&egui::ViewportId::ROOT]
-                    .commands
-                    .iter()
-                    .all(|cmd| !matches!(cmd, egui::ViewportCommand::Title(t) if t != filename))
-            );
+        let modified = format!("{filename}*");
+        expect_title(&ctx, &mut reader, vec![Event::Text("X".into())], &modified);
+        expect_title(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::Z, Modifiers::COMMAND)],
+            filename,
+        );
+        expect_title(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::Y, Modifiers::COMMAND)],
+            &modified,
+        );
+
+        // 先固定旧版本开始保存，再编辑。旧版本写完时仍应显示同一个星号。
+        let session = reader.session.as_mut().unwrap();
+        let save = vast::SaveTask::start(session, || {}).unwrap();
+        session.replace(0..0, "Y").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(result) = save.poll(session) {
+                result.unwrap();
+                break;
+            }
+            assert!(Instant::now() < deadline, "旧版本保存超时");
+            thread::sleep(Duration::from_millis(1));
         }
-        wait_for(&ctx, &mut reader, |r| {
-            !r.session.as_ref().unwrap().is_dirty()
-        });
+        drop(save);
+        let out = scroll_frame(&ctx, &mut reader, egui::vec2(900.0, 600.0), vec![]);
+        assert!(title_command(&out).is_none());
+        assert!(reader.session.as_ref().unwrap().is_dirty());
+        expect_title(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::S, Modifiers::COMMAND)],
+            filename,
+        );
+        assert!(!reader.session.as_ref().unwrap().is_dirty());
     }
     reader.open(&ctx, dir.path().join("不存在.txt"));
-    expect_title(&ctx, &mut reader, "Vast");
+    expect_title(&ctx, &mut reader, vec![], "未命名*");
+}
+
+#[test]
+fn first_save_binds_the_selected_name_and_preserves_newer_edits_and_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("路线.md");
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, None);
+    expect_title(&ctx, &mut reader, vec![], "未命名*");
+    ready(&ctx, &mut reader);
+    find_input(&ctx, &mut reader, vec![Event::Text("# 起点".into())]);
+    reader.save_with_dialog(&ctx, || Some(target.clone()));
+    expect_title(
+        &ctx,
+        &mut reader,
+        vec![Event::Text("和终点".into())],
+        "路线.md*",
+    );
+    let session = reader.session.as_ref().unwrap();
+    assert_eq!(session.path(), Some(target.as_path()));
+    assert!(session.is_dirty() && session.is_highlight_enabled());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "# 起点");
+    assert_eq!(contents(&reader), "# 起点和终点");
+    expect_title(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::Z, Modifiers::COMMAND)],
+        "路线.md",
+    );
+    expect_title(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::Y, Modifiers::COMMAND)],
+        "路线.md*",
+    );
+    expect_title(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::S, Modifiers::COMMAND)],
+        "路线.md",
+    );
+    assert_eq!(fs::read_to_string(target).unwrap(), "# 起点和终点");
+}
+
+#[test]
+fn closing_an_untitled_document_only_prompts_for_edits() {
+    let ctx = egui::Context::default();
+    for edited in [false, true] {
+        let mut reader = Reader::new(&ctx, None);
+        let mut input = egui::RawInput::default();
+        if edited {
+            input.events.push(Event::Text("草稿".into()));
+        }
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let output = ctx.run(input, |ctx| reader.show(ctx));
+        let cancelled = output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::CancelClose));
+        assert_eq!(cancelled, edited);
+        assert_eq!(reader.files.has_dialog(), edited);
+    }
+}
+
+#[test]
+fn empty_draft_can_be_saved_and_a_cancelled_first_save_abandons_pending_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let empty = directory.path().join("空白.txt");
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, None);
+    ready(&ctx, &mut reader);
+    reader.save_with_dialog(&ctx, || Some(empty.clone()));
+    expect_title(&ctx, &mut reader, vec![], "空白.txt");
+    assert!(fs::read(&empty).unwrap().is_empty());
+
+    let mut reader = Reader::new(&ctx, None);
+    ready(&ctx, &mut reader);
+    find_input(&ctx, &mut reader, vec![Event::Text("草稿".into())]);
+    reader.open(&ctx, empty.clone());
+    assert!(reader.files.has_dialog());
+    assert!(
+        painted_text(&ctx, &mut reader)
+            .iter()
+            .any(|(text, _)| text == file_actions::UNTITLED_NAME)
+    );
+    reader.save_with_dialog(&ctx, || None);
+    assert!(!reader.files.has_dialog());
+    assert!(reader.session.as_ref().unwrap().path().is_none());
+    assert_eq!(contents(&reader), "草稿");
+    find_input(&ctx, &mut reader, vec![Event::Text("继续".into())]);
+    assert_eq!(contents(&reader), "草稿继续");
+
+    reader.open(&ctx, empty.clone());
+    let missing_parent = directory.path().join("不存在").join("草稿.txt");
+    reader.save_with_dialog(&ctx, || Some(missing_parent));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !painted_text(&ctx, &mut reader)
+        .iter()
+        .any(|(label, _)| label.contains("Could not save the file"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "首次保存失败应保留原稿并显示错误"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(reader.files.has_dialog());
+    assert!(reader.session.as_ref().unwrap().path().is_none());
+    assert_eq!(contents(&reader), "草稿继续");
+    let draft = directory.path().join("草稿.txt");
+    reader.save_with_dialog(&ctx, || Some(draft.clone()));
+    wait_for(&ctx, &mut reader, |r| !r.files.has_dialog());
+    ready(&ctx, &mut reader);
+    assert_eq!(fs::read_to_string(draft).unwrap(), "草稿继续");
+    assert_eq!(
+        reader.session.as_ref().unwrap().path(),
+        Some(empty.as_path())
+    );
 }

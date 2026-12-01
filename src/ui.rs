@@ -8,8 +8,6 @@ mod grid;
 mod navigation;
 mod scrollbar;
 mod status;
-mod welcome;
-mod window_metrics;
 
 use std::{path::PathBuf, time::Duration};
 
@@ -18,7 +16,8 @@ use vast::{Navigation, Row, Session, TextEncoding, WindowOffset};
 
 use navigation::{parse_jump, scroll_steps};
 
-const FONT_SIZE: f32 = 15.0;
+const FONT_SIZE: f32 = 14.0;
+const STATUS_BAR_HEIGHT: f32 = 24.0;
 const ROW_PADDING: f32 = 4.0;
 const GUTTER_LEFT_PADDING: f32 = 3.0;
 const GUTTER_BACKGROUND_TINT: f32 = 0.06;
@@ -27,7 +26,12 @@ const EXTRA_GUTTER_DIGIT_WIDTH: f32 = 0.75;
 const RAIL_WIDTH: f32 = 15.0;
 const JUMP_FIELD_ID: &str = "跳转目标";
 
-/// 欢迎页线稿与查找模式使用相同的墨色，并随编辑区主题切换。
+/// 正文与状态栏共用字形和字号，使中英文在两处的视觉大小一致。
+fn editor_font() -> FontId {
+    FontId::monospace(FONT_SIZE)
+}
+
+/// 查找控件与对话框的强调色随编辑区主题切换。
 fn ink_color(dark: bool) -> egui::Color32 {
     if dark {
         egui::Color32::from_rgb(207, 220, 211)
@@ -40,13 +44,14 @@ fn ink_color(dark: bool) -> egui::Color32 {
 pub struct Reader {
     startup_window: crate::window::StartupWindow,
     session: Option<Session>,
-    focus_after_reopen: bool,
+    focus_editor_on_load: bool,
     editor: editor::Editor,
     files: file_actions::FileActions,
     copy_job: Option<vast::TranscodeTask>,
     copy_status: Option<String>,
     close_after_copy: bool,
     status: status::CaretStatus,
+    show_line_numbers: bool,
     find: Option<find::FindBar>,
     jump_input: String,
     jump_open: bool,
@@ -75,7 +80,7 @@ enum JumpMark {
 }
 
 impl Reader {
-    /// 初始化字体，提供初始路径时启动后台打开任务。
+    /// 初始化字体与编辑区，直接启动时创建未命名文档，带路径时打开指定文件。
     pub fn new(ctx: &egui::Context, initial_file: Option<PathBuf>) -> Self {
         let mut reader = Self {
             font_notice: fonts::install_chinese_font(ctx)
@@ -86,41 +91,63 @@ impl Reader {
         if let Some(path) = initial_file {
             reader.open(ctx, path);
         }
+        if reader.session.is_none() {
+            reader.start_untitled(ctx);
+        }
         reader
+    }
+
+    /// 未命名文档直接取得输入焦点，首次按键可以写入第一行。
+    fn start_untitled(&mut self, ctx: &egui::Context) {
+        let repaint = ctx.clone();
+        match Session::untitled(move || repaint.request_repaint()) {
+            Ok(session) => {
+                self.use_session(ctx, session, true);
+                self.editor.active = true;
+                self.editor.cursor.place(0, false);
+            }
+            Err(error) => {
+                let message = format!("无法创建未命名文档：{error}");
+                self.notice = Some(match self.notice.take() {
+                    Some(previous) => format!("{previous}\n{message}"),
+                    None => message,
+                });
+            }
+        }
     }
 
     /// 替换当前文件会话。工作线程只负责唤醒窗口，桌面状态始终由主线程更新。
     fn load_file(&mut self, ctx: &egui::Context, path: PathBuf, encoding: Option<TextEncoding>) {
-        let filename = path
-            .file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy()
-            .into_owned();
         let repaint = ctx.clone();
-        match Session::open_with_encoding(path, encoding, move || repaint.request_repaint()) {
+        match Session::open_with_encoding(path.clone(), encoding, move || repaint.request_repaint())
+        {
             Ok(session) => {
-                self.close_find(ctx);
-                self.session = Some(session);
-                self.focus_after_reopen = encoding.is_some();
-                self.editor = editor::Editor::default();
-                self.status = status::CaretStatus::default();
-                self.files.opened(filename);
+                self.use_session(ctx, session, encoding.is_some());
                 self.notice = None;
-                self.dimensions = (0, 0);
-                self.widest_visible_line = 0;
-                self.wheel_remainder = Vec2::ZERO;
-                self.displayed_inset = 0.0;
-                self.dragging_vertical = false;
-                self.jump_mark = None;
-                self.jump_caret_pending = false;
-                self.requested_column = None;
-                self.jump_input.clear();
-                self.close_jump(ctx);
-                self.dismissed_error = None;
-                self.waiting_since = None;
             }
-            Err(error) => self.notice = Some(format!("Could not open {filename}: {error}")),
+            Err(error) => self.notice = Some(format!("Could not open {}: {error}", path.display())),
         }
+    }
+
+    fn use_session(&mut self, ctx: &egui::Context, session: Session, focus_editor: bool) {
+        self.close_find(ctx);
+        self.session = Some(session);
+        self.focus_editor_on_load = focus_editor;
+        self.editor = editor::Editor::default();
+        self.status = status::CaretStatus::default();
+        self.files = file_actions::FileActions::default();
+        self.dimensions = (0, 0);
+        self.widest_visible_line = 0;
+        self.wheel_remainder = Vec2::ZERO;
+        self.displayed_inset = 0.0;
+        self.dragging_vertical = false;
+        self.jump_mark = None;
+        self.jump_caret_pending = false;
+        self.requested_column = None;
+        self.jump_input.clear();
+        self.close_jump(ctx);
+        self.dismissed_error = None;
+        self.waiting_since = None;
     }
 
     /// 调用系统文件选择器，仅在用户选定路径后替换会话。
@@ -192,10 +219,7 @@ impl Reader {
         }
         if self.session.as_ref().is_some_and(Session::is_editable)
             && ui
-                .add_enabled(
-                    self.session.as_ref().is_some_and(Session::is_dirty),
-                    egui::Button::new("Save"),
-                )
+                .add_enabled(self.document_needs_save(), egui::Button::new("Save"))
                 .clicked()
         {
             ui.close();
@@ -220,6 +244,12 @@ impl Reader {
         {
             ui.close();
             self.open_jump(ui.ctx());
+        }
+        if ui
+            .checkbox(&mut self.show_line_numbers, "Show Line Numbers")
+            .changed()
+        {
+            ui.close();
         }
         if let Some(session) = self
             .session
@@ -254,10 +284,17 @@ impl Reader {
     /// 查找和跳转共用正文的导航入口，一次只保留一个键盘输入框。
     fn open_find(&mut self, ctx: &egui::Context) {
         self.close_jump(ctx);
+        let find = self.find.get_or_insert_with(|| {
+            let mut find = find::FindBar::default();
+            if self.editor.active
+                && let Some(session) = &self.session
+            {
+                find.read_selection(session, self.editor.cursor.selection());
+            }
+            find
+        });
         self.editor.blur();
-        self.find
-            .get_or_insert_with(find::FindBar::default)
-            .focus(ctx);
+        find.focus(ctx);
     }
 
     /// 撤回在途读取，同时清除当前文件的命中和输入焦点。
@@ -405,7 +442,7 @@ impl Reader {
             return;
         }
         let bottom = if self.session.as_ref().and_then(Session::length).is_some() {
-            window_metrics::status_bar_height(ctx)
+            STATUS_BAR_HEIGHT
         } else {
             0.0
         };
@@ -461,11 +498,12 @@ impl Reader {
             .filter(|session| session.view().is_some() || session.error().is_none())
         else {
             self.dragging_vertical = false;
-            welcome::show(ui).context_menu(|ui| self.document_menu(ui));
+            ui.allocate_response(ui.available_size(), Sense::click())
+                .context_menu(|ui| self.document_menu(ui));
             return;
         };
         let length = session.length();
-        let font = FontId::monospace(FONT_SIZE);
+        let font = editor_font();
         let (cell, font_height) =
             ui.fonts_mut(|fonts| (fonts.glyph_width(&font, '0'), fonts.row_height(&font)));
         let row_height = font_height.ceil() + ROW_PADDING;
@@ -484,22 +522,24 @@ impl Reader {
             }
             self.displayed_inset = self.wheel_remainder.y.min(row_height);
         }
-        let digits = session.line_number_digits().unwrap_or(1);
-        let gutter_left = bounds.left() + GUTTER_LEFT_PADDING;
-        // 大文件用字节数给行号位数定上界。高位预留得紧一些，首屏和末页共用同一栏宽。
-        let full_digits = digits.min(FULL_WIDTH_GUTTER_DIGITS);
-        let gutter_cells =
-            full_digits as f32 + (digits - full_digits) as f32 * EXTRA_GUTTER_DIGIT_WIDTH;
-        let gutter_right = gutter_left + gutter_cells * cell;
-        let text_x = (gutter_right + cell).min(bounds.right());
+        let gutter_layout = self.show_line_numbers.then(|| {
+            let digits = session.line_number_digits().unwrap_or(1);
+            // 大文件用字节数给行号位数定上界。高位预留得紧一些，首屏和末页共用同一栏宽。
+            let full_digits = digits.min(FULL_WIDTH_GUTTER_DIGITS);
+            let cells =
+                full_digits as f32 + (digits - full_digits) as f32 * EXTRA_GUTTER_DIGIT_WIDTH;
+            let number_right = bounds.left() + GUTTER_LEFT_PADDING + cells * cell;
+            let edge = (number_right + cell / 2.0).min(bounds.right());
+            let rect = Rect::from_min_max(bounds.min, Pos2::new(edge, bounds.bottom()));
+            let visuals = ui.visuals();
+            let fill = visuals
+                .panel_fill
+                .lerp_to_gamma(visuals.text_color(), GUTTER_BACKGROUND_TINT);
+            ui.painter().rect_filled(rect, 0, fill);
+            (rect, number_right, cells)
+        });
+        let text_x = gutter_layout.map_or(bounds.left(), |(rect, _, _)| rect.right());
         let text_rect = Rect::from_min_max(Pos2::new(text_x, bounds.top()), bounds.max);
-        let gutter_edge = (gutter_right + cell / 2.0).min(text_x);
-        let gutter_rect = Rect::from_min_max(bounds.min, Pos2::new(gutter_edge, bounds.bottom()));
-        let visuals = ui.visuals();
-        let gutter_fill = visuals
-            .panel_fill
-            .lerp_to_gamma(visuals.text_color(), GUTTER_BACKGROUND_TINT);
-        ui.painter().rect_filled(gutter_rect, 0, gutter_fill);
         // 整个正文区域都参与排版，额外预读一行供亚行滚动使用。
         let row_capacity = (text_rect.height() / row_height).max(1.0);
         let rows = row_capacity.ceil() as usize + 1;
@@ -538,18 +578,16 @@ impl Reader {
             session.request_highlight(visible_rows);
         }
         let Some(session) = &self.session else { return };
-        let highlights = session
-            .is_highlight_enabled()
-            .then(|| session.highlight_spans());
-        let spans = highlights.as_deref().unwrap_or_default();
-        let marked_byte = self.marked_byte();
+        let current_view = session.view().is_some();
+        let marked_byte = self.marked_byte().filter(|_| current_view);
         let mut move_find_bar = false;
-        if self.focus_after_reopen && session.view().is_some() {
+        if self.focus_editor_on_load && (session.view().is_some() || session.path().is_none()) {
             pane.request_focus();
-            self.focus_after_reopen = false;
+            self.focus_editor_on_load = false;
         }
         // 行号只展示元数据，点击时保留原有的正文焦点和输入法位置。
-        if pane.lost_focus()
+        if let Some((gutter_rect, _, _)) = gutter_layout
+            && pane.lost_focus()
             && viewport.contains_pointer()
             && ui.input(|input| {
                 input
@@ -618,110 +656,110 @@ impl Reader {
         };
         let selecting_text = selection_enabled && self.editor.active;
         let editing = selecting_text && editable;
-        let selection = self.editor.cursor.selection();
+        if current_view {
+            self.editor.painted_cursor = self.editor.cursor.clone();
+        }
+        let selection = self.editor.painted_cursor.selection();
         let mut caret_visible = false;
-        if let Some(view) = session.view() {
-            let painter = ui.painter_at(bounds);
-            let text_painter = painter.with_clip_rect(text_rect);
-            let gutter_painter = ui.painter_at(gutter_rect);
-            let weak = ui.visuals().weak_text_color();
+        if let Some((view, highlights)) = session.view_for_paint() {
+            let text_painter = ui.painter_at(text_rect);
             let find_rect = self
                 .find_match()
                 .and_then(|_| ui.memory(|memory| memory.area_rect(egui::Id::new(find::AREA_ID))));
-            let (first_number, prefix, number_hint) =
-                match (view.first_line_number, view.estimated_first_line_number) {
-                    (Some(exact), _) => (exact, "", None),
-                    (None, Some(estimate)) => (
-                        estimate,
-                        "≈",
-                        Some("Estimated line number. Updates when indexing reaches this line."),
-                    ),
-                    (None, None) => (
-                        1,
-                        "+",
-                        Some("Line number within this view while the file is being indexed."),
-                    ),
-                };
             let rows = &view.rows[..visible_rows.min(view.rows.len())];
-            let last_number = first_number.saturating_add(rows.len().saturating_sub(1) as u64);
-            let label_digits = last_number.max(1).ilog10() + 1 + u32::from(!prefix.is_empty());
-            // 仅在整页最长标签放不下时统一缩小行号，给估算标记和高位数字留足空间。
-            let number_font =
-                FontId::monospace(font.size * (gutter_cells / label_digits as f32).min(1.0));
-            for (index, row) in rows.iter().enumerate() {
-                let y = bounds.top() + index as f32 * row_height - self.displayed_inset;
-                let number = first_number.saturating_add(index as u64);
-                let number_rect = gutter_painter.text(
-                    Pos2::new(gutter_right, y + font_height / 2.0),
-                    Align2::RIGHT_CENTER,
-                    number,
-                    number_font.clone(),
-                    weak,
-                );
-                if !prefix.is_empty() {
-                    gutter_painter.text(
-                        number_rect.left_center(),
+            if let Some((gutter_rect, gutter_right, gutter_cells)) = gutter_layout {
+                let gutter_left = gutter_rect.left() + GUTTER_LEFT_PADDING;
+                let gutter_painter = ui.painter_at(gutter_rect);
+                let weak = ui.visuals().weak_text_color();
+                let (first_number, prefix, number_hint) =
+                    match (view.first_line_number, view.estimated_first_line_number) {
+                        (Some(exact), _) => (exact, "", None),
+                        (None, Some(estimate)) => (
+                            estimate,
+                            "≈",
+                            Some("Estimated line number. Updates when indexing reaches this line."),
+                        ),
+                        (None, None) => (
+                            1,
+                            "+",
+                            Some("Line number within this view while the file is being indexed."),
+                        ),
+                    };
+                let last_number = first_number.saturating_add(rows.len().saturating_sub(1) as u64);
+                let label_digits = last_number.max(1).ilog10() + 1 + u32::from(!prefix.is_empty());
+                // 仅在整页最长标签放不下时统一缩小行号，给估算标记和高位数字留足空间。
+                let number_font =
+                    FontId::monospace(font.size * (gutter_cells / label_digits as f32).min(1.0));
+                for (index, row) in rows.iter().enumerate() {
+                    let y = bounds.top() + index as f32 * row_height - self.displayed_inset;
+                    let number = first_number.saturating_add(index as u64);
+                    let number_rect = gutter_painter.text(
+                        Pos2::new(gutter_right, y + font_height / 2.0),
                         Align2::RIGHT_CENTER,
-                        prefix,
+                        number,
                         number_font.clone(),
                         weak,
                     );
-                }
-                let line_rect = Rect::from_min_max(
-                    Pos2::new(bounds.left(), y),
-                    Pos2::new(gutter_edge, y + row_height),
-                );
-                let gutter = ui.interact(
-                    line_rect.intersect(gutter_rect),
-                    ui.id().with(("行号", index)),
-                    Sense::hover(),
-                );
-                if !row.invalid.is_empty() {
-                    gutter_painter.line_segment(
-                        [
-                            Pos2::new(gutter_left, y + font_height),
-                            Pos2::new(gutter_right, y + font_height),
-                        ],
-                        (1.5, ui.visuals().warn_fg_color),
-                    );
-                    let mut ranges = row
-                        .invalid
-                        .iter()
-                        .take(8)
-                        .map(|range| format!("[{}, {})", range.start, range.end))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    if row.invalid.len() > 8 {
-                        ranges.push('…');
+                    if !prefix.is_empty() {
+                        gutter_painter.text(
+                            number_rect.left_center(),
+                            Align2::RIGHT_CENTER,
+                            prefix,
+                            number_font.clone(),
+                            weak,
+                        );
                     }
-                    gutter.on_hover_text(format!(
-                        "Invalid {} sequences: {}. Byte ranges: {ranges}",
-                        session
-                            .file_format()
-                            .map_or("text", |format| format.encoding.name()),
-                        row.invalid.len()
-                    ));
-                } else {
-                    gutter.on_hover_ui(|ui| {
-                        if let Some(hint) = number_hint {
-                            ui.label(hint);
-                        }
-                        ui.label(format!("Starting at byte {}", row.start));
-                    });
-                }
-                if row.continues_left {
-                    painter.text(
-                        Pos2::new(text_x - cell, y),
-                        Align2::LEFT_TOP,
-                        "‹",
-                        font.clone(),
-                        weak,
+                    let line_rect = Rect::from_min_max(
+                        Pos2::new(bounds.left(), y),
+                        Pos2::new(text_x, y + row_height),
                     );
+                    let gutter = ui.interact(
+                        line_rect.intersect(gutter_rect),
+                        ui.id().with(("行号", index)),
+                        Sense::hover(),
+                    );
+                    if !row.invalid.is_empty() {
+                        gutter_painter.line_segment(
+                            [
+                                Pos2::new(gutter_left, y + font_height),
+                                Pos2::new(gutter_right, y + font_height),
+                            ],
+                            (1.5, ui.visuals().warn_fg_color),
+                        );
+                        let mut ranges = row
+                            .invalid
+                            .iter()
+                            .take(8)
+                            .map(|range| format!("[{}, {})", range.start, range.end))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if row.invalid.len() > 8 {
+                            ranges.push('…');
+                        }
+                        gutter.on_hover_text(format!(
+                            "Invalid {} sequences: {}. Byte ranges: {ranges}",
+                            session
+                                .file_format()
+                                .map_or("text", |format| format.encoding.name()),
+                            row.invalid.len()
+                        ));
+                    } else {
+                        gutter.on_hover_ui(|ui| {
+                            if let Some(hint) = number_hint {
+                                ui.label(hint);
+                            }
+                            ui.label(format!("Starting at byte {}", row.start));
+                        });
+                    }
                 }
+            }
+            for (index, row) in rows.iter().enumerate() {
+                let y = bounds.top() + index as f32 * row_height - self.displayed_inset;
                 let origin = Pos2::new(text_x - row.leading_clip as f32 * cell, y);
+                let mut marked_columns = None;
                 if selecting_text
                     && !selection.is_empty()
-                    && let Some((_, highlight)) = match_bounds(
+                    && let Some((_, columns, highlight)) = match_bounds(
                         row,
                         &selection,
                         origin,
@@ -730,10 +768,12 @@ impl Reader {
                         view.horizontal_offset,
                     )
                 {
+                    marked_columns = Some(columns);
                     text_painter.rect_filled(highlight, 0.0, ui.visuals().selection.bg_fill);
                 }
-                if let Some(hit) = self.find_match()
-                    && let Some((covered, highlight)) =
+                if current_view
+                    && let Some(hit) = self.find_match()
+                    && let Some((covered, columns, highlight)) =
                         match_bounds(row, hit, origin, cell, font_height, view.horizontal_offset)
                 {
                     let clip = text_painter.clip_rect();
@@ -743,6 +783,7 @@ impl Reader {
                     if covered.start == hit.start && obscured && !session.is_loading() {
                         move_find_bar = true;
                     }
+                    marked_columns = Some(columns);
                     text_painter.rect_filled(highlight, 0.0, ui.visuals().selection.bg_fill);
                 }
                 if let Some(offset) = marked_byte
@@ -764,7 +805,7 @@ impl Reader {
                         (2.0, ui.visuals().selection.stroke.color),
                     );
                 }
-                let ink = grid::RowInk::new(row, spans, ui.visuals());
+                let ink = grid::RowInk::new(row, &highlights, ui.visuals(), marked_columns);
                 let painted_columns = ink.paint(&text_painter, origin, &font, cell);
                 let preview_x = origin.x + painted_columns as f32 * cell;
                 if let Some(glyph) = row.right_preview
@@ -780,9 +821,14 @@ impl Reader {
                 }
                 if editing && pane.has_focus() {
                     let first_cell = Rect::from_min_size(origin, egui::vec2(cell, font_height));
-                    caret_visible |=
-                        self.editor
-                            .paint_caret(ui, &text_painter, row, first_cell, &font);
+                    caret_visible |= self.editor.paint_caret(
+                        ui,
+                        &text_painter,
+                        row,
+                        first_cell,
+                        &font,
+                        ink.plain,
+                    );
                 }
             }
         }
@@ -925,6 +971,16 @@ impl Reader {
             self.dragging_vertical = false;
             self.poll_viewport(false);
         }
+        if let Some(error) = self
+            .session
+            .as_ref()
+            .filter(|session| session.path().is_some() && session.length().is_none())
+            .and_then(Session::error)
+        {
+            self.notice = Some(error.to_owned());
+            self.session = None;
+            self.start_untitled(ctx);
+        }
         let length = self.session.as_ref().and_then(Session::length);
         if !self.files.has_dialog()
             && length.is_some()
@@ -988,7 +1044,7 @@ fn match_bounds(
     cell: f32,
     height: f32,
     horizontal: u64,
-) -> Option<(std::ops::Range<u64>, Rect)> {
+) -> Option<(std::ops::Range<u64>, std::ops::Range<usize>, Rect)> {
     let (covered, columns) = if hit.is_empty() {
         // 短行已被横向滚动完全移出时，空文本片段没有可见的插入点。
         if horizontal > row.width_columns {
@@ -1018,6 +1074,7 @@ fn match_bounds(
     };
     Some((
         covered,
+        columns,
         Rect::from_min_size(Pos2::new(x, origin.y), Vec2::new(width, height)),
     ))
 }
@@ -1094,7 +1151,6 @@ mod tests {
     mod selection;
     mod status_bar;
     mod utf16_benchmark;
-    use super::window_metrics::FALLBACK_STATUS_HEIGHT;
     use super::*;
     use std::{
         io::Write,
@@ -1543,7 +1599,7 @@ mod tests {
         let line = "日常记录\n";
         std::fs::write(file.path(), format!("{}位于屏幕外的命中", line.repeat(150))).unwrap();
         let ctx = egui::Context::default();
-        let mut reader = Reader::default();
+        let mut reader = reader_with_line_numbers();
         reader.open(&ctx, file.path().to_owned());
         ready(&ctx, &mut reader);
         find_input(
@@ -1866,13 +1922,13 @@ mod tests {
         reader.open(&ctx, file.path().to_owned());
         ready(&ctx, &mut reader);
         let plain = painted_text(&ctx, &mut reader);
-        let status_top = ctx.content_rect().bottom() - FALLBACK_STATUS_HEIGHT;
+        let status_top = ctx.content_rect().bottom() - STATUS_BAR_HEIGHT;
         let body: Vec<_> = plain
             .iter()
             .filter(|(_, center)| center.y < status_top)
             .map(|(label, _)| label.as_str())
             .collect();
-        assert_eq!(body, ["1", "first line", "2", "second line"]);
+        assert_eq!(body, ["first line", "second line"]);
         assert!(plain.iter().any(|(label, center)| center.y >= status_top
             && label == file.path().to_string_lossy().as_ref()));
         let first = plain
@@ -1956,11 +2012,11 @@ mod tests {
     }
 
     #[test]
-    fn text_interaction_area_reaches_the_right_edge_and_the_status_bar() {
+    fn text_interaction_area_fills_the_space_between_gutter_window_and_status_bar() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(b"one line").unwrap();
         let ctx = egui::Context::default();
-        let mut reader = Reader::default();
+        let mut reader = reader_with_line_numbers();
         reader.open(&ctx, file.path().to_owned());
         ready(&ctx, &mut reader);
         click(
@@ -1974,25 +2030,24 @@ mod tests {
             .unwrap();
         let bounds = ctx.read_response(pane).unwrap().rect;
         let screen = ctx.content_rect();
-        let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(FONT_SIZE), '0'));
         let output = scroll_frame(&ctx, &mut reader, screen.size(), vec![]);
         let gutter = output
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
                 egui::Shape::Rect(rect)
-                    if rect.rect.min == screen.min && rect.rect.width() < bounds.left() =>
+                    if rect.rect.min == screen.min && rect.rect.width() < screen.width() =>
                 {
                     Some(rect.rect)
                 }
                 _ => None,
             })
             .expect("行号栏应从视口左上角开始");
-        assert!((bounds.left() - gutter.right() - cell / 2.0).abs() < 0.01);
+        assert_eq!(bounds.left(), gutter.right());
         assert_eq!(bounds.top(), screen.top());
         assert_eq!(bounds.right(), screen.right());
         assert_eq!(bounds.bottom(), gutter.bottom());
-        assert_eq!(bounds.bottom(), screen.bottom() - FALLBACK_STATUS_HEIGHT);
+        assert_eq!(bounds.bottom(), screen.bottom() - STATUS_BAR_HEIGHT);
     }
 
     #[test]
@@ -2016,15 +2071,17 @@ mod tests {
             thread::yield_now();
         };
         click(&ctx, &mut reader, close, egui::PointerButton::Primary);
+        ready(&ctx, &mut reader);
+        let session = reader.session.as_ref().unwrap();
+        assert!(session.path().is_none() && session.is_editable());
+        assert_eq!(session.length(), Some(0));
         let labels = painted_text(&ctx, &mut reader);
-        assert_eq!(
+        assert!(
             labels
                 .iter()
-                .map(|(label, _)| label.as_str())
-                .collect::<Vec<_>>(),
-            ["Cmd + O"],
-            "关闭打开失败提示后应回到欢迎页",
+                .any(|(label, _)| label == file_actions::UNTITLED_NAME)
         );
+        assert!(!labels.iter().any(|(label, _)| label == "Dismiss"));
         let existing = dir.path().join("重试.txt");
         std::fs::write(&existing, "再次打开成功").unwrap();
         frame(
@@ -2046,37 +2103,44 @@ mod tests {
     }
 
     #[test]
-    fn welcome_only_shows_the_platform_open_shortcut_in_the_lower_left_and_keeps_the_menu() {
-        use egui::os::OperatingSystem;
-        for (os, shortcut) in [
-            (OperatingSystem::Mac, "Cmd + O"),
-            (OperatingSystem::Windows, "Win + O"),
-            (OperatingSystem::Nix, "Ctrl + O"),
-        ] {
-            let ctx = egui::Context::default();
-            ctx.set_os(os);
-            let mut reader = Reader::default();
-            let cover = painted_text(&ctx, &mut reader);
-            let [(label, center)] = cover.as_slice() else {
-                panic!("欢迎页应只显示打开快捷键 {cover:?}");
-            };
-            assert_eq!(label, shortcut);
-            let bounds = ctx.content_rect();
-            assert!(bounds.contains(*center));
-            assert!(center.x < bounds.left() + bounds.width() * 0.15);
-            assert!(center.y > bounds.bottom() - bounds.height() * 0.15);
-            // 键帽只是提示，右击它也应由整张欢迎页接收。
-            click(&ctx, &mut reader, *center, egui::PointerButton::Secondary);
-            assert!(
-                painted_text(&ctx, &mut reader)
-                    .iter()
-                    .any(|(text, _)| text == "Open File…")
-            );
+    fn startup_accepts_input_in_the_untitled_document_without_a_click() {
+        let ctx = egui::Context::default();
+        let mut reader = Reader::new(&ctx, None);
+        let session = reader.session.as_ref().unwrap();
+        assert!(session.path().is_none() && session.is_editable() && !session.is_dirty());
+        assert_eq!(session.line_count(), Some(1));
+
+        let first = scroll_frame(
+            &ctx,
+            &mut reader,
+            egui::vec2(900.0, 600.0),
+            vec![egui::Event::Text("第一行".into())],
+        );
+        assert!(
+            first.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(
+                    |cmd| matches!(cmd, egui::ViewportCommand::Title(title) if title == "未命名*")
+                )
+        );
+        ready(&ctx, &mut reader);
+        let session = reader.session.as_ref().unwrap();
+        assert!(session.is_dirty());
+        assert_eq!(session.view().unwrap().rows[0].text, "第一行");
+        assert_eq!(reader.editor.cursor.head, "第一行".len() as u64);
+        let labels = painted_text(&ctx, &mut reader);
+        assert!(labels.iter().any(|(name, _)| name == "Editable"));
+        let point = ctx.content_rect().center();
+        click(&ctx, &mut reader, point, egui::PointerButton::Secondary);
+        let menu = painted_text(&ctx, &mut reader);
+        for label in ["Open File…", "Save"] {
+            assert!(menu.iter().any(|(name, _)| name == label));
         }
     }
 
     #[test]
-    fn welcome_and_document_paint_the_same_theme_background() {
+    fn untitled_and_named_documents_paint_the_same_theme_background() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let size = egui::vec2(900.0, 600.0);
         let screen = Rect::from_min_size(Pos2::ZERO, size);
@@ -2113,16 +2177,15 @@ mod tests {
                     })
                     .expect("视口应有铺满窗口的背景")
             };
-            let welcome_fill = background(&mut reader, screen);
+            let body =
+                Rect::from_min_max(screen.min, screen.max - egui::vec2(0.0, STATUS_BAR_HEIGHT));
+            ready(&ctx, &mut reader);
+            let untitled_fill = background(&mut reader, body);
             reader.open(&ctx, file.path().to_owned());
             ready(&ctx, &mut reader);
-            let body = Rect::from_min_max(
-                screen.min,
-                screen.max - egui::vec2(0.0, FALLBACK_STATUS_HEIGHT),
-            );
             let document_fill = background(&mut reader, body);
             assert_eq!(document_fill, panel_fill);
-            assert_eq!(welcome_fill, document_fill);
+            assert_eq!(untitled_fill, document_fill);
         }
     }
 
@@ -2191,7 +2254,7 @@ mod tests {
     }
 
     #[test]
-    fn status_strip_and_both_scrollbars_follow_native_title_bar_height() {
+    fn status_strip_keeps_the_same_editor_boundary_with_or_without_window_decorations() {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), format!("{}\n", "x".repeat(160)).repeat(60)).unwrap();
         let ctx = egui::Context::default();
@@ -2199,20 +2262,28 @@ mod tests {
         reader.open(&ctx, file.path().into());
         ready(&ctx, &mut reader);
         let size = egui::vec2(900.0, 600.0);
-        for title_height in [32.0, 40.0, 26.0] {
+        let top = size.y - STATUS_BAR_HEIGHT;
+        for (title_height, fullscreen) in [(32.0, false), (40.0, false), (0.0, true)] {
             let mut input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
                 events: vec![egui::Event::PointerMoved((size * 0.5).to_pos2())],
                 ..Default::default()
             };
             let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            viewport.fullscreen = Some(fullscreen);
             viewport.inner_rect = Some(Rect::from_min_size(egui::pos2(40.0, 100.0), size));
             viewport.outer_rect = Some(Rect::from_min_max(
                 egui::pos2(37.0, 100.0 - title_height),
                 egui::pos2(943.0, 703.0),
             ));
             let output = ctx.run(input, |ctx| reader.show(ctx));
-            let top = size.y - title_height;
+            let text_clip = output.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with('x') => {
+                    Some(item.clip_rect)
+                }
+                _ => None,
+            });
+            assert_eq!(text_clip.expect("应绘制正文").bottom(), top);
             let [Some(horizontal), Some(vertical)] = painted_thumb_areas(&output) else {
                 panic!("鼠标在正文时应显示两个滑块");
             };
@@ -2248,12 +2319,12 @@ mod tests {
                 if let Some(horizontal) = areas[0] {
                     assert_eq!(
                         thumb_in_area(&output, horizontal).bottom(),
-                        size.y - FALLBACK_STATUS_HEIGHT
+                        size.y - STATUS_BAR_HEIGHT
                     );
                     assert_eq!(horizontal.right(), size.x);
                 }
                 if let Some(vertical) = areas[1] {
-                    assert_eq!(vertical.bottom(), size.y - FALLBACK_STATUS_HEIGHT);
+                    assert_eq!(vertical.bottom(), size.y - STATUS_BAR_HEIGHT);
                     assert_eq!(thumb_in_area(&output, vertical).right(), size.x);
                 }
                 return;
@@ -2266,7 +2337,7 @@ mod tests {
     #[test]
     fn scrollable_thumbs_reach_the_editor_corner_at_their_limits() {
         let size = egui::vec2(900.0, 600.0);
-        let corner = egui::pos2(size.x, size.y - FALLBACK_STATUS_HEIGHT);
+        let corner = egui::pos2(size.x, size.y - STATUS_BAR_HEIGHT);
         for (columns, lines, expected) in [
             (240, 1, [true, false]),
             (1, 100, [false, true]),
@@ -2342,7 +2413,7 @@ mod tests {
             (egui::Event::PointerMoved(egui::pos2(0.0, 0.0)), true),
             (egui::Event::PointerMoved(egui::pos2(895.0, 300.0)), true),
             (
-                egui::Event::PointerMoved(egui::pos2(300.0, size.y - FALLBACK_STATUS_HEIGHT - 5.0)),
+                egui::Event::PointerMoved(egui::pos2(300.0, size.y - STATUS_BAR_HEIGHT - 5.0)),
                 true,
             ),
             (
@@ -2523,7 +2594,7 @@ mod tests {
                 size,
                 vec![egui::Event::PointerMoved(start), button(start, true)],
             );
-            let status = egui::pos2(size.x / 2.0, size.y - FALLBACK_STATUS_HEIGHT / 2.0);
+            let status = egui::pos2(size.x / 2.0, size.y - STATUS_BAR_HEIGHT / 2.0);
             for event in [
                 egui::Event::PointerMoved(status),
                 egui::Event::PointerGone,
@@ -2590,7 +2661,7 @@ mod tests {
         let records = b"draggable row\n".repeat(4096);
         for y in [100.0, 180.0, 300.0, 500.0] {
             // 滑块的末端落在正文底边，按下时抓取点距滑块顶部 8 点。
-            let fraction = (y - 8.0) / (600.0 - f64::from(FALLBACK_STATUS_HEIGHT) - 16.0);
+            let fraction = (y - 8.0) / (600.0 - f64::from(STATUS_BAR_HEIGHT) - 16.0);
             let target = (LENGTH as f64 * fraction) as u64;
             file.seek(SeekFrom::Start(target - records.len() as u64 / 2))
                 .unwrap();
@@ -2621,6 +2692,7 @@ mod tests {
         .unwrap();
         let mut reader = Reader {
             session: Some(session),
+            show_line_numbers: byte_length.is_some(),
             ..Default::default()
         };
         ready(&ctx, &mut reader);
@@ -2714,7 +2786,7 @@ mod tests {
         third.unpark();
         ready(&ctx, &mut reader);
         let expected =
-            (1000.0 * (500.0 - 8.0) / (size.y - FALLBACK_STATUS_HEIGHT - 16.0)).round() as u64;
+            (1000.0 * (500.0 - 8.0) / (size.y - STATUS_BAR_HEIGHT - 16.0)).round() as u64;
         assert!(position(&reader).abs_diff(expected) <= 2);
     }
 
@@ -2733,7 +2805,7 @@ mod tests {
             .ceil()
             + ROW_PADDING;
         for (width, rows) in [(900.0, 3), (300.0, 3), (300.0, 7)] {
-            let size = egui::vec2(width, row_height * rows as f32 + FALLBACK_STATUS_HEIGHT);
+            let size = egui::vec2(width, row_height * rows as f32 + STATUS_BAR_HEIGHT);
             check_scrollbar_layout(&ctx, &mut reader, size, [width == 300.0, true]);
             // 额外一行仅供预读，翻页使用状态栏上方实际能绘制的行数。
             assert_eq!(reader.dimensions.0, rows + 1);
@@ -2771,10 +2843,10 @@ mod tests {
         let font = FontId::monospace(FONT_SIZE);
         let (cell, glyph_height) =
             ctx.fonts_mut(|fonts| (fonts.glyph_width(&font, '0'), fonts.row_height(&font)));
-        // 一位行号和间隔占两格，再留半格，避免浮点取整改变能完整容纳的列数。
-        let width = (GUTTER_LEFT_PADDING + (LINE_WIDTH as f32 + 2.5) * cell).round();
+        // 多留半格，避免窗口宽度取整改变完整列数。
+        let width = ((LINE_WIDTH as f32 + 0.5) * cell).round();
         let narrow_width = (width - cell).round();
-        let height = 3.0 * (glyph_height.ceil() + ROW_PADDING) + FALLBACK_STATUS_HEIGHT;
+        let height = 3.0 * (glyph_height.ceil() + ROW_PADDING) + STATUS_BAR_HEIGHT;
         for (window_width, window_height, expected) in [
             (width, height, [false, false]),
             (narrow_width, height, [true, false]),
@@ -2810,7 +2882,7 @@ mod tests {
             .fonts_mut(|fonts| fonts.row_height(&FontId::monospace(FONT_SIZE)))
             .ceil()
             + ROW_PADDING;
-        let size = egui::vec2(570.0, height * 3.0 + FALLBACK_STATUS_HEIGHT);
+        let size = egui::vec2(570.0, height * 3.0 + STATUS_BAR_HEIGHT);
         check_scrollbar_layout(&ctx, &mut reader, size, [false, true]);
         let view = reader.session.as_ref().unwrap().view().unwrap();
         assert_eq!(view.rows[3].width_columns, 800);
@@ -2915,6 +2987,13 @@ mod tests {
         assert!(reader.marked_byte().is_none());
     }
 
+    fn reader_with_line_numbers() -> Reader {
+        Reader {
+            show_line_numbers: true,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn gutter_background_reaches_the_status_bar_beside_the_horizontal_scrollbar() {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -2923,7 +3002,7 @@ mod tests {
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
             let ctx = egui::Context::default();
             ctx.set_theme(theme);
-            let mut reader = Reader::default();
+            let mut reader = reader_with_line_numbers();
             reader.open(&ctx, file.path().to_owned());
             ready(&ctx, &mut reader);
             let frame = scroll_frame(
@@ -2941,13 +3020,13 @@ mod tests {
                         return None;
                     };
                     (shape.rect.min == Pos2::ZERO
-                        && shape.rect.bottom() == size.y - FALLBACK_STATUS_HEIGHT
+                        && shape.rect.bottom() == size.y - STATUS_BAR_HEIGHT
                         && shape.rect.right() < size.x)
                         .then_some((i, shape))
                 })
                 .expect("行号栏底色应从窗口左上角一直延伸到状态栏");
             let horizontal = painted_thumb_areas(&frame)[0].expect("横向滑块应位于行号栏右侧");
-            assert!(horizontal.left() >= band.rect.right());
+            assert_eq!(thumb_in_area(&frame, horizontal).left(), band.rect.right());
             assert_eq!(horizontal.bottom(), band.rect.bottom());
             let panel = ctx.style().visuals.panel_fill;
             assert_eq!(band.fill.r(), band.fill.g());
@@ -2969,7 +3048,7 @@ mod tests {
                 if label == "1" {
                     assert!(band.rect.contains_rect(text));
                 } else {
-                    assert!(band.rect.right() < text.left());
+                    assert!((band.rect.right() - text.left()).abs() <= 0.5);
                 }
             }
         }
@@ -2978,7 +3057,7 @@ mod tests {
     #[test]
     fn gutter_has_the_same_left_inset_for_one_and_two_digit_numbers() {
         let ctx = egui::Context::default();
-        let mut reader = Reader::default();
+        let mut reader = reader_with_line_numbers();
         for line_count in [12, 1] {
             let mut file = tempfile::NamedTempFile::new().unwrap();
             file.write_all(vec!["x"; line_count].join("\n").as_bytes())
@@ -2995,7 +3074,7 @@ mod tests {
             let right = center_x(&number) + half_number;
             let text_left = center_x("x") - cell / 2.0;
             assert!((left - ctx.content_rect().left() - 3.0).abs() < 0.5);
-            assert!((text_left - right - cell).abs() < 0.5);
+            assert!((text_left - right - cell / 2.0).abs() < 0.5);
         }
     }
 
@@ -3028,7 +3107,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut reader = Reader {
             session: Some(session),
-            ..Default::default()
+            ..reader_with_line_numbers()
         };
         ready(&ctx, &mut reader);
         let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(FONT_SIZE), '0'));
@@ -3070,7 +3149,7 @@ mod tests {
         file.write_all(vec!["x"; 110].join("\n").as_bytes())
             .unwrap();
         let ctx = egui::Context::default();
-        let mut reader = Reader::default();
+        let mut reader = reader_with_line_numbers();
         reader.open(&ctx, file.path().to_owned());
         for line in [1, 9, 10, 99, 100, 110] {
             if line != 1 {
@@ -3080,7 +3159,7 @@ mod tests {
             let labels = painted_text(&ctx, &mut reader);
             let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(FONT_SIZE), '0'));
             let first_text = labels.iter().find(|(text, _)| text == "x").unwrap().1;
-            let expected_left = ctx.content_rect().left() + GUTTER_LEFT_PADDING + 4.0 * cell;
+            let expected_left = ctx.content_rect().left() + GUTTER_LEFT_PADDING + 3.5 * cell;
             assert!(
                 (first_text.x - cell / 2.0 - expected_left).abs() < 0.5,
                 "行 {line}"
@@ -3157,7 +3236,7 @@ mod tests {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         write!(file, "起始行\r\n{}\n\r结尾", "日志".repeat(160)).unwrap();
         let ctx = egui::Context::default();
-        let mut reader = Reader::default();
+        let mut reader = reader_with_line_numbers();
         reader.open(&ctx, file.path().to_owned());
         let numbers = |reader: &mut Reader| {
             ready(&ctx, reader);
@@ -3207,7 +3286,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut reader = Reader {
             session: Some(session),
-            ..Default::default()
+            ..reader_with_line_numbers()
         };
         ready(&ctx, &mut reader);
         let check_numbers = |labels: &[(String, Pos2)], first: u64, count: u64, marker: &str| {

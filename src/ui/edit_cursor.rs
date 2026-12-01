@@ -3,7 +3,7 @@
 use std::{io, ops::Range};
 
 use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
-use vast::{Row, Session, WindowOffset, display_columns, display_columns_at};
+use vast::{DocumentOffset, Row, Session, WindowOffset, display_columns, display_columns_at};
 
 #[cfg(test)]
 const WINDOW: u64 = 8 * 1024;
@@ -172,23 +172,16 @@ pub(super) fn row_hit(row: &Row, column: f32) -> RowHit {
     }
 }
 
-/// 返回插入点相对于绘制片段原点的列，超出横向可见片段时返回空。
-pub(super) fn row_column(row: &Row, offset: u64) -> Option<usize> {
-    let end = row.document_offset(WindowOffset(row.text.len()))?.0;
-    if !(row.start..=end).contains(&offset) {
-        return None;
-    }
-    let mut column = 0;
-    for (at, ch) in row.text.char_indices() {
-        if row
-            .document_offset(WindowOffset(at))
-            .is_some_and(|pos| pos.0 == offset)
-        {
-            return Some(column);
-        }
-        column += display_columns(ch);
-    }
-    (offset == end).then_some(column)
+/// 返回插入点的片段内显示列及其右侧文本；位置被裁掉或处于字符内部时返回空。
+pub(super) fn row_cursor(row: &Row, offset: u64) -> Option<(usize, &str)> {
+    let at = row.window_offset(DocumentOffset(offset))?;
+    let (left, right) = row.text.split_at(at.0);
+    let column = if left.is_ascii() {
+        left.len()
+    } else {
+        left.chars().map(display_columns).sum()
+    };
+    Some((column, right))
 }
 
 fn not_ready() -> io::Error {
@@ -495,8 +488,8 @@ mod tests {
             assert_eq!(row_hit(row, column).caret, position, "列 {column}");
         }
         for (position, column) in [(0, 0), (1, 4), (4, 6), (7, 7)] {
-            assert_eq!(row_column(row, position), Some(column));
+            assert_eq!(row_cursor(row, position).unwrap().0, column);
         }
-        assert_eq!(row_column(row, 8), None);
+        assert_eq!(row_cursor(row, 8), None);
     }
 }

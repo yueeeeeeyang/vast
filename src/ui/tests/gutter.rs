@@ -1,6 +1,119 @@
 use super::*;
 
 #[test]
+fn line_numbers_default_to_hidden_and_follow_the_window_menu_across_files() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "first\nsecond").unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, None);
+    ready(&ctx, &mut reader);
+    let toggle = |reader: &mut Reader| {
+        click(
+            &ctx,
+            reader,
+            egui::pos2(240.0, 90.0),
+            egui::PointerButton::Secondary,
+        );
+        let item = painted_text(&ctx, reader)
+            .into_iter()
+            .find(|(label, _)| label == "Show Line Numbers")
+            .expect("正文菜单缺少行号选项");
+        click(&ctx, reader, item.1, egui::PointerButton::Primary);
+        ready(&ctx, reader);
+    };
+    let line_numbers = |reader: &mut Reader| {
+        painted_text(&ctx, reader)
+            .into_iter()
+            .map(|(text, _)| text)
+            .filter(|text| text == "1" || text == "2")
+            .collect::<Vec<_>>()
+    };
+    assert!(!reader.show_line_numbers);
+    assert!(line_numbers(&mut reader).is_empty());
+    toggle(&mut reader);
+    assert_eq!(line_numbers(&mut reader), ["1"]);
+
+    reader.open(&ctx, file.path().into());
+    ready(&ctx, &mut reader);
+    let body_left = |reader: &mut Reader| {
+        scroll_frame(&ctx, reader, ctx.content_rect().size(), vec![])
+            .shapes
+            .into_iter()
+            .find_map(|item| match item.shape {
+                egui::Shape::Text(text) if text.galley.text() == "first" => {
+                    Some(item.clip_rect.left())
+                }
+                _ => None,
+            })
+            .expect("缺少首行正文")
+    };
+    assert_eq!(line_numbers(&mut reader), ["1", "2"]);
+    let with_gutter = body_left(&mut reader);
+    assert!(with_gutter > ctx.content_rect().left());
+    toggle(&mut reader);
+    assert!(line_numbers(&mut reader).is_empty());
+    assert_eq!(body_left(&mut reader), ctx.content_rect().left());
+    toggle(&mut reader);
+    assert_eq!(line_numbers(&mut reader), ["1", "2"]);
+    assert_eq!(body_left(&mut reader), with_gutter);
+}
+
+#[test]
+fn horizontally_scrolled_text_can_be_selected_at_the_gutter_edge() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        file.path(),
+        format!("{}\nabcdefghijkl‹", "abcdef".repeat(100)),
+    )
+    .unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(file.path().into()));
+    reader.show_line_numbers = true;
+    ready(&ctx, &mut reader);
+    reader.navigate(Navigation::HorizontalTo(12));
+    ready(&ctx, &mut reader);
+
+    let frame = scroll_frame(&ctx, &mut reader, ctx.content_rect().size(), vec![]);
+    let glyph = |label: &str| {
+        frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some((
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                    shape.clip_rect,
+                )),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (number, gutter) = glyph("1");
+    let gutter_labels: Vec<_> = frame
+        .shapes
+        .iter()
+        .filter_map(|item| match &item.shape {
+            egui::Shape::Text(text) if item.clip_rect == gutter => Some(text.galley.text()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(gutter_labels, ["1", "2"]);
+    // 第二行的首个可见字符来自文件，可区分正文中的箭头与阅读器附加的标记。
+    let (body_glyph, body_clip) = glyph("‹");
+    assert_eq!(body_clip.left(), gutter.right());
+    assert!(body_glyph.intersect(body_clip).is_positive());
+
+    let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(FONT_SIZE), '0'));
+    let start = egui::pos2(gutter.right() + cell / 4.0, number.center().y);
+    drag_primary(
+        &ctx,
+        &mut reader,
+        start,
+        start + egui::vec2(2.0 * cell, 0.0),
+    );
+    assert_eq!(reader.editor.cursor.selection(), 12..14);
+}
+
+#[test]
 fn bottom_line_number_and_text_share_the_height_under_the_horizontal_thumb() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut contents = "a".repeat(512);
@@ -10,19 +123,20 @@ fn bottom_line_number_and_text_share_the_height_under_the_horizontal_thumb() {
     std::fs::write(file.path(), contents).unwrap();
     let ctx = egui::Context::default();
     let mut reader = Reader::new(&ctx, Some(file.path().into()));
+    reader.show_line_numbers = true;
     ready(&ctx, &mut reader);
     let font_height = ctx.fonts_mut(|fonts| fonts.row_height(&FontId::monospace(FONT_SIZE)));
     let row_height = font_height.ceil() + ROW_PADDING;
 
-    // 底部滑块会盖住不同位置的字形，正文和行号都应一直绘制到状态栏上缘。
-    for (body_overlap, inset, number, body) in [
-        ((font_height / 2.0).floor(), 0.0, "7", "row 7"),
-        (0.0, 0.0, "7", "row 7"),
-        (0.0, row_height - 4.0, "8", "row 8"),
+    // 分别让底边落在完整行末和截断行内，确保不同字号的末行都会被滑块覆盖。
+    for (last_row_height, inset, number, body) in [
+        (row_height, 0.0, "7", "row 7"),
+        (RAIL_WIDTH, 0.0, "7", "row 7"),
+        (RAIL_WIDTH, row_height - ROW_PADDING, "8", "row 8"),
     ] {
-        let overlay_top = row_height * 6.0 + body_overlap;
-        let status_top = overlay_top + RAIL_WIDTH;
-        let size = egui::vec2(600.0, status_top + FALLBACK_STATUS_HEIGHT);
+        let status_top = row_height * 6.0 + last_row_height;
+        let overlay_top = status_top - RAIL_WIDTH;
+        let size = egui::vec2(600.0, status_top + STATUS_BAR_HEIGHT);
         check_scrollbar_layout(&ctx, &mut reader, size, [true, true]);
         if inset > 0.0 {
             scroll_frame(
@@ -93,10 +207,11 @@ fn uncovered_edges_select_text_and_the_gutter_keeps_the_column() {
     .unwrap();
     let ctx = egui::Context::default();
     let mut reader = Reader::new(&ctx, Some(file.path().into()));
+    reader.show_line_numbers = true;
     ready(&ctx, &mut reader);
     reader.navigate(Navigation::HorizontalTo(40));
     ready(&ctx, &mut reader);
-    let y = ctx.content_rect().bottom() - FALLBACK_STATUS_HEIGHT - RAIL_WIDTH / 2.0;
+    let y = ctx.content_rect().bottom() - STATUS_BAR_HEIGHT - RAIL_WIDTH / 2.0;
     click(
         &ctx,
         &mut reader,

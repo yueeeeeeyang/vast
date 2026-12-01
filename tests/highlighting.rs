@@ -54,7 +54,7 @@ fn assert_colors(session: &mut Session, expected: &[(u64, SyntaxKind)]) {
 
 #[test]
 fn file_extensions_and_aliases_select_their_own_syntax() {
-    use SyntaxKind::{Comment, Keyword, Literal, Property, String as Str};
+    use SyntaxKind::{Comment, Function, Keyword, Literal, Number, Property, String as Str, Type};
     let directory = tempdir().unwrap();
     let cases = [
         (
@@ -71,6 +71,70 @@ fn file_extensions_and_aliases_select_their_own_syntax() {
             &["Rs"],
             "/* outer\n/* nested */\nstill a comment */\nfn main() {}",
             &[("still", Comment), ("fn", Keyword)],
+        ),
+        (
+            &["PrOpErTiEs"],
+            "# 配置\nview.name = 地图",
+            &[("配置", Comment), ("view.name", Property), ("地图", Str)],
+        ),
+        (
+            &["sQL"],
+            "SeLeCt count(*) FROM maps WHERE active = TRUE",
+            &[("SeLeCt", Keyword), ("count", Function), ("TRUE", Literal)],
+        ),
+        (
+            &["XmL"],
+            "<地图 unit='米'><!-- 注解 --></地图>",
+            &[
+                ("地图", Type),
+                ("unit", Property),
+                ("米", Str),
+                ("注解", Comment),
+            ],
+        ),
+        (
+            &["LoG"],
+            "2026-03-14 12:30:00 [INFO] ready\n[ERROR] interrupted",
+            &[("12:30:00", Number), ("INFO", Type), ("ERROR", Literal)],
+        ),
+        (
+            &["Sh"],
+            "#!/bin/sh\nif test -n \"$dir\"; then\n  printf '%s' \"$dir\"\nfi",
+            &[
+                ("#!/bin/sh", Comment),
+                ("if", Keyword),
+                ("test", Function),
+                ("$dir", Property),
+                ("'%s'", Str),
+            ],
+        ),
+        (
+            &["JsTaCk", "tDuMp", "ThreadDump", "LoG"],
+            "\"worker\" #8 daemon prio=5\n   java.lang.Thread.State: BLOCKED\n\tat maps.Route.run(Route.java:27)\n\t- waiting to lock <0x2a> (a maps.Route)",
+            &[
+                ("worker", Str),
+                ("BLOCKED", Literal),
+                ("maps.Route", Type),
+                ("run", Function),
+                ("27", Number),
+                ("waiting to lock", Keyword),
+                ("0x2a", Number),
+            ],
+        ),
+        (
+            &["HtMl"],
+            "<h1 class=title>地图 &amp; routes</h1>",
+            &[
+                ("h1", Type),
+                ("class", Property),
+                ("title", Str),
+                ("&amp;", Literal),
+            ],
+        ),
+        (
+            &["Md"],
+            "# 地图\n- [路线](map.md) 和 `path`",
+            &[("地图", Keyword), ("map.md", Function), ("path", Str)],
         ),
     ];
     for (extensions, source, tokens) in cases {
@@ -173,6 +237,87 @@ fn remote_java_view_recolors_after_edit_undo_and_redo() {
 }
 
 #[test]
+fn editing_keeps_only_unchanged_line_colors_in_the_new_view() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("Example.java");
+    let text = format!("// 地图\n{}\ncall\n(甲乙)", " ".repeat(400));
+    fs::write(&path, &text).unwrap();
+    let name = text.find("call").unwrap() as u64;
+    let opening = text.find('(').unwrap() as u64;
+    let mut session = open(&path);
+    session.navigate(Navigation::Byte(0), 4, 80);
+    assert_colors(
+        &mut session,
+        &[(3, SyntaxKind::Comment), (name, SyntaxKind::Function)],
+    );
+
+    session.replace(opening..opening + 1, ";").unwrap();
+    assert!(session.view().is_none());
+    let (previous, colors) = session.view_for_paint().unwrap();
+    assert_eq!(previous.rows[3].text, "(甲乙)");
+    assert!(colors.iter().any(|span| span.range.contains(&name)));
+
+    // 先只接收正文结果，将新视口早于词法扫描到达的间隙固定下来。
+    settle(&mut session);
+    let (current, colors) = session.view_for_paint().unwrap();
+    assert_eq!(current.rows[3].text, ";甲乙)");
+    assert!(
+        colors
+            .iter()
+            .any(|span| span.range.contains(&3) && span.kind == SyntaxKind::Comment)
+    );
+    assert!(colors.iter().all(|span| span.range.end <= name));
+    session.replace(0..2, "/*").unwrap();
+    assert!(session.highlight_spans().is_empty());
+    session.set_highlight_enabled(false);
+    assert!(session.view_for_paint().unwrap().1.is_empty());
+    session.set_highlight_enabled(true);
+    assert!(session.view_for_paint().unwrap().1.is_empty());
+    settle(&mut session);
+    assert!(session.view_for_paint().unwrap().1.is_empty());
+}
+
+#[test]
+fn dragging_to_a_cold_log_view_highlights_records_after_a_hundred_gibibytes() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("application.log");
+    let remote = (100_u64 << 30) + 241;
+    let mut file = File::create(&path).unwrap();
+    file.write_all(b"INFO start\n").unwrap();
+    file.seek(SeekFrom::Start(remote - 1)).unwrap();
+    let records = "WARN near end\r\n   java.lang.Thread.State: BLOCKED\n";
+    file.write_all(b"\n").unwrap();
+    file.write_all(records.as_bytes()).unwrap();
+    drop(file);
+    let mut session = open(&path);
+    assert_colors(&mut session, &[(0, SyntaxKind::Type)]);
+    session.navigate(Navigation::ScrollToByte(remote / 2), 4, 80);
+    settle(&mut session);
+    session.request_highlight(4);
+    session.navigate(Navigation::ScrollToByte(remote + 2), 4, 80);
+    assert_colors(
+        &mut session,
+        &[
+            (remote, SyntaxKind::Function),
+            (
+                remote + records.find("java.lang").unwrap() as u64,
+                SyntaxKind::Keyword,
+            ),
+            (
+                remote + records.find("BLOCKED").unwrap() as u64,
+                SyntaxKind::Literal,
+            ),
+        ],
+    );
+    assert!(
+        session
+            .highlight_spans()
+            .iter()
+            .all(|span| span.range.start >= remote)
+    );
+}
+
+#[test]
 fn cold_jump_supplies_text_and_can_cancel_or_switch_documents() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("Large.java");
@@ -201,7 +346,7 @@ fn cold_jump_supplies_text_and_can_cancel_or_switch_documents() {
     assert_colors(&mut session, &[(0, SyntaxKind::Keyword)]);
     drop(session);
 
-    let plain = directory.path().join("Large.log");
+    let plain = directory.path().join("Large.txt");
     fs::write(&plain, "class Near {}").unwrap();
     let mut session = open(&plain);
     settle(&mut session);

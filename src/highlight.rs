@@ -1,15 +1,28 @@
 //! 语法高亮独立于视口读取。冷跳转在后台从当前语言的词法检查点续扫，界面只读取已就绪的颜色。
 
+mod detect;
 mod java;
 mod json;
+mod log;
+mod markdown;
+mod markup;
+mod properties;
 mod python;
 mod rust;
+mod shell;
+mod sql;
+mod thread_dump;
 mod word;
 
 use java::JavaLexer;
 use json::JsonLexer;
+use markdown::MarkdownLexer;
+use markup::MarkupLexer;
+use properties::PropertiesLexer;
 use python::PythonLexer;
 use rust::RustLexer;
+use shell::ShellLexer;
+use sql::SqlLexer;
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
@@ -24,6 +37,7 @@ use std::{
 };
 
 use crate::{document::Document, encoding::TextEncoding, position::DocumentOffset};
+use thread_dump::ThreadDumpLexer;
 
 /// 与主题无关的词法类别，颜色由桌面端决定。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,26 +54,45 @@ pub enum SyntaxKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SyntaxLanguage {
+    Html,
     Java,
     Json,
     Jsonc,
+    Log,
+    Markdown,
+    Properties,
     Python,
     Rust,
+    Shell,
+    Sql,
+    ThreadDump,
+    Xml,
 }
 
 impl SyntaxLanguage {
-    /// 仅为有明确词法规则的扩展名创建后台任务；扩展名大小写不影响识别。
+    /// 根据扩展名选择词法规则，忽略大小写。
     pub(crate) fn from_path(path: &Path) -> Option<Self> {
         let extension = path.extension()?;
         const EXTENSIONS: &[(SyntaxLanguage, &[&str])] = &[
+            (SyntaxLanguage::Html, &["html"]),
             (SyntaxLanguage::Java, &["java"]),
             (
                 SyntaxLanguage::Json,
                 &["json", "jsonl", "ndjson", "geojson", "ipynb"],
             ),
             (SyntaxLanguage::Jsonc, &["jsonc"]),
+            (SyntaxLanguage::Log, &["log"]),
+            (SyntaxLanguage::Markdown, &["md"]),
+            (SyntaxLanguage::Properties, &["properties"]),
             (SyntaxLanguage::Python, &["py", "pyi", "pyw"]),
             (SyntaxLanguage::Rust, &["rs"]),
+            (SyntaxLanguage::Shell, &["sh"]),
+            (SyntaxLanguage::Sql, &["sql"]),
+            (
+                SyntaxLanguage::ThreadDump,
+                &["jstack", "tdump", "threaddump"],
+            ),
+            (SyntaxLanguage::Xml, &["xml"]),
         ];
         EXTENSIONS.iter().find_map(|(language, names)| {
             names
@@ -73,9 +106,16 @@ impl SyntaxLanguage {
     fn lookahead(self) -> u64 {
         match self {
             Self::Java => 2 * java::NAME_LOOKAHEAD,
+            Self::Log | Self::ThreadDump => 2 * thread_dump::LINE_PREFIX_LIMIT,
+            Self::Markdown => 2 * markdown::EMPHASIS_LOOKAHEAD,
             Self::Rust => 2 * (2 + 255 + 1),
             _ => 128,
         }
+    }
+
+    /// 日志词法状态在完整换行后归零，其他语言需保留跨行的字符串、注释等上下文。
+    fn restarts_at_line_break(self) -> bool {
+        matches!(self, Self::Log | Self::ThreadDump)
     }
 }
 
@@ -112,19 +152,35 @@ struct LexerState {
 enum Lexer {
     Java(JavaLexer),
     Json(JsonLexer),
+    Log(ThreadDumpLexer),
+    Markdown(MarkdownLexer),
+    Markup(MarkupLexer),
+    Properties(PropertiesLexer),
     Python(PythonLexer),
     Rust(RustLexer),
+    Shell(ShellLexer),
+    Sql(SqlLexer),
 }
 
 impl LexerState {
     fn new(language: SyntaxLanguage) -> Self {
         let lexer = match language {
+            SyntaxLanguage::Html | SyntaxLanguage::Xml => {
+                Lexer::Markup(MarkupLexer::new(language == SyntaxLanguage::Html))
+            }
             SyntaxLanguage::Java => Lexer::Java(JavaLexer::default()),
             SyntaxLanguage::Json | SyntaxLanguage::Jsonc => {
                 Lexer::Json(JsonLexer::new(language == SyntaxLanguage::Jsonc))
             }
+            SyntaxLanguage::Log | SyntaxLanguage::ThreadDump => {
+                Lexer::Log(ThreadDumpLexer::default())
+            }
+            SyntaxLanguage::Markdown => Lexer::Markdown(MarkdownLexer::default()),
+            SyntaxLanguage::Properties => Lexer::Properties(PropertiesLexer::default()),
             SyntaxLanguage::Python => Lexer::Python(PythonLexer::default()),
             SyntaxLanguage::Rust => Lexer::Rust(RustLexer::default()),
+            SyntaxLanguage::Shell => Lexer::Shell(ShellLexer::default()),
+            SyntaxLanguage::Sql => Lexer::Sql(SqlLexer::default()),
         };
         Self { lexer, gb_tail: 0 }
     }
@@ -142,8 +198,14 @@ impl Lexer {
         match self {
             Self::Java(lexer) => lexer.scan(bytes, start, eof, emit),
             Self::Json(lexer) => lexer.scan(bytes, start, eof, emit),
+            Self::Log(lexer) => lexer.scan(bytes, start, eof, emit),
+            Self::Markdown(lexer) => lexer.scan(bytes, start, eof, emit),
+            Self::Markup(lexer) => lexer.scan(bytes, start, eof, emit),
+            Self::Properties(lexer) => lexer.scan(bytes, start, eof, emit),
             Self::Python(lexer) => lexer.scan(bytes, start, eof, emit),
             Self::Rust(lexer) => lexer.scan(bytes, start, eof, emit),
+            Self::Shell(lexer) => lexer.scan(bytes, start, eof, emit),
+            Self::Sql(lexer) => lexer.scan(bytes, start, eof, emit),
         }
     }
 }
@@ -205,7 +267,13 @@ impl LexerInput {
 
 struct Job {
     document: Arc<Document>,
-    pages: Vec<u64>,
+    pages: Vec<RequestedPage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequestedPage {
+    number: u64,
+    first_visible: u64,
 }
 
 #[derive(Default)]
@@ -251,7 +319,7 @@ impl HighlightWorker {
         document: Arc<Document>,
         ranges: Vec<Range<u64>>,
     ) -> io::Result<()> {
-        let pages = requested_pages(document.len(), ranges)?;
+        let pages = requested_pages(document.len(), ranges, self.shared.language)?;
         if !self.started && !pages.is_empty() {
             let shared = self.shared.clone();
             thread::Builder::new()
@@ -266,14 +334,15 @@ impl HighlightWorker {
             if previous.pages == pages {
                 return Ok(());
             }
-            if !previous
-                .pages
-                .iter()
-                .any(|p| pages.binary_search(p).is_ok())
-            {
+            if !previous.pages.iter().any(|p| {
+                pages
+                    .binary_search_by_key(&p.number, |page| page.number)
+                    .is_ok()
+            }) {
                 mailbox.spans = Arc::default();
             }
-        } else {
+        } else if mailbox.request.is_some() {
+            // 直接换文档时旧色全部失效。编辑已撤回请求，只留下经前看边界验证的前缀。
             mailbox.spans = Arc::default();
         }
         mailbox.error = None;
@@ -282,11 +351,19 @@ impl HighlightWorker {
         Ok(())
     }
 
-    /// 编辑、撤销或重做时立即撤回旧着色。多次尚未消费的修改只保留共同的未改动前缀。
-    pub(crate) fn invalidate(&mut self, unchanged_prefix: u64) {
+    /// 撤回旧结果。新视口等待着色时，只有编辑行之前、已经过词法前看的词元可继续绘制。
+    pub(crate) fn invalidate(&mut self, unchanged_prefix: u64, unchanged_lines_end: u64) {
         let mut mailbox = self.shared.mailbox.lock().expect("高亮邮箱锁已损坏");
+        let certain_end = unchanged_prefix
+            .saturating_sub(self.shared.language.lookahead() + GB_LOOKAHEAD as u64)
+            .min(unchanged_lines_end);
+        let keep = mailbox
+            .spans
+            .partition_point(|span| span.range.end <= certain_end);
+        if keep < mailbox.spans.len() {
+            mailbox.spans = Arc::from(&mailbox.spans[..keep]);
+        }
         mailbox.request = None;
-        mailbox.spans = Arc::default();
         mailbox.error = None;
         mailbox.unchanged_prefix = Some(
             mailbox
@@ -325,7 +402,11 @@ impl Drop for HighlightWorker {
 }
 
 /// 窗口中的行按文件顺序返回。同一页只请求一次，极端多行或超长区间只着色预算内的部分。
-fn requested_pages(length: u64, ranges: Vec<Range<u64>>) -> io::Result<Vec<u64>> {
+fn requested_pages(
+    length: u64,
+    ranges: Vec<Range<u64>>,
+    language: SyntaxLanguage,
+) -> io::Result<Vec<RequestedPage>> {
     let mut pages = Vec::new();
     let mut prior_start = 0;
     for range in ranges {
@@ -337,9 +418,24 @@ fn requested_pages(length: u64, ranges: Vec<Range<u64>>) -> io::Result<Vec<u64>>
         }
         prior_start = range.start;
         if !range.is_empty() && pages.len() < REQUEST_PAGES {
-            let first = (range.start / PAGE).max(pages.last().map_or(0, |last| last + 1));
+            let first = (range.start / PAGE).max(
+                pages
+                    .last()
+                    .map_or(0, |last: &RequestedPage| last.number + 1),
+            );
             let last = (range.end - 1) / PAGE;
-            pages.extend((first..=last).take(REQUEST_PAGES - pages.len()));
+            pages.extend(
+                (first..=last)
+                    .take(REQUEST_PAGES - pages.len())
+                    .map(|number| RequestedPage {
+                        number,
+                        first_visible: if language.restarts_at_line_break() {
+                            (number * PAGE).max(range.start)
+                        } else {
+                            number * PAGE
+                        },
+                    }),
+            );
         }
     }
     Ok(pages)
@@ -410,7 +506,7 @@ impl Shared {
         let mut ready: Vec<_> = job
             .pages
             .iter()
-            .map(|page| cache.pages.get(page).cloned())
+            .map(|page| cache.pages.get(&page.number).cloned())
             .collect();
         let mut next_publish = Instant::now();
         let mut busy_since = Instant::now();
@@ -423,23 +519,47 @@ impl Shared {
         } else {
             0
         };
-        for (index, &page) in job.pages.iter().enumerate() {
+        let mut pending: VecDeque<_> = (0..job.pages.len())
+            .filter(|&index| ready[index].is_none())
+            .map(|index| (index, false))
+            .collect();
+        while let Some((index, recover_long_line)) = pending.pop_front() {
             if !self.current(serial) {
                 return Ok(());
             }
-            if ready[index].is_some() {
-                continue;
-            }
-            let start = page * PAGE;
-            let (mut position, mut lexer) = cache.nearest(start, self.language);
+            let page = job.pages[index];
+            let page_start = page.number * PAGE;
+            let end = page_start.saturating_add(PAGE).min(job.document.len());
+            let (mut position, mut lexer) = cache.nearest(page_start, self.language);
             // 下一处可见内容可能远在巨行另一端，先交付已就绪的可见片段。
-            if start - position > SCAN_BLOCK as u64
-                && Instant::now() >= next_publish
-                && ready.iter().any(Option::is_some)
-            {
-                self.publish(serial, merge_pages(&ready), None);
-                next_publish = Instant::now() + PUBLISH_INTERVAL;
+            if page_start - position > SCAN_BLOCK as u64 {
+                if (recover_long_line || Instant::now() >= next_publish)
+                    && ready.iter().any(Option::is_some)
+                {
+                    self.publish(serial, merge_pages(&ready), None);
+                    next_publish = Instant::now() + PUBLISH_INTERVAL;
+                }
+                if self.language.restarts_at_line_break() {
+                    // 日志状态在 CR 或 LF 后完全复位。优先交付附近完整行，巨行的未确认前缀最后再恢复。
+                    let restart = if recover_long_line {
+                        self.previous_log_line(serial, &job.document, position..page_start, buffer)?
+                    } else {
+                        let line = nearby_log_line(&job.document, page_start..end, buffer)?;
+                        if line.is_none_or(|at| at > page.first_visible) {
+                            pending.push_back((index, true));
+                        }
+                        if line.is_none() {
+                            continue;
+                        }
+                        line
+                    };
+                    if let Some(at) = restart {
+                        position = at;
+                        lexer = LexerState::new(self.language);
+                    }
+                }
             }
+            let start = page_start.max(position);
             while position < start {
                 if !self.current(serial) {
                     return Ok(());
@@ -466,7 +586,6 @@ impl Shared {
                     busy_since = Instant::now();
                 }
             }
-            let end = start.saturating_add(PAGE).min(job.document.len());
             let extended = end
                 .saturating_add(self.language.lookahead())
                 .min(job.document.len());
@@ -493,9 +612,12 @@ impl Shared {
                 emit,
             );
             let spans: Arc<[SyntaxSpan]> = spans.into();
-            cache.store_page(page, spans.clone());
+            // 页中换行后的状态可信，但仍有未知前缀的页面不能作为整页缓存复用。
+            if start == page_start {
+                cache.store_page(page.number, spans.clone());
+            }
             ready[index] = Some(spans);
-            if Instant::now() >= next_publish && index + 1 < ready.len() {
+            if Instant::now() >= next_publish && !pending.is_empty() {
                 job.document.validate()?;
                 self.publish(serial, merge_pages(&ready), None);
                 next_publish = Instant::now() + PUBLISH_INTERVAL;
@@ -505,6 +627,50 @@ impl Shared {
         self.publish(serial, merge_pages(&ready), None);
         Ok(())
     }
+
+    /// 超长日志行须从真实行首或已有检查点还原引号与多字节状态，每个读块都可取消。
+    fn previous_log_line(
+        &self,
+        serial: u64,
+        document: &Document,
+        range: Range<u64>,
+        buffer: &mut [u8],
+    ) -> io::Result<Option<u64>> {
+        let encoding = document.encoding();
+        let mut end = range.end;
+        while end > range.start && self.current(serial) {
+            let base = end.saturating_sub(SCAN_BLOCK as u64).max(range.start);
+            let bytes = &mut buffer[..(end - base) as usize];
+            document.read_exact(DocumentOffset(base), bytes)?;
+            if let Some(at) = encoding.rfind_break(bytes) {
+                return Ok(Some(base + (at + encoding.unit_bytes()) as u64));
+            }
+            end = base;
+        }
+        Ok(None)
+    }
+}
+
+/// 冷跳转只探测目标页及其前方一个读块。编码的换行查找保证返回位置是完整字符的边界。
+fn nearby_log_line(
+    document: &Document,
+    page: Range<u64>,
+    buffer: &mut [u8],
+) -> io::Result<Option<u64>> {
+    let base = page.start.saturating_sub(SCAN_BLOCK as u64 - PAGE);
+    let bytes = &mut buffer[..(page.end - base) as usize];
+    document.read_exact(DocumentOffset(base), bytes)?;
+    let (before, body) = bytes.split_at((page.start - base) as usize);
+    let encoding = document.encoding();
+    let width = encoding.unit_bytes();
+    Ok(encoding
+        .rfind_break(before)
+        .map(|at| base + (at + width) as u64)
+        .or_else(|| {
+            encoding
+                .find_break(body)
+                .map(|at| page.start + (at + width) as u64)
+        }))
 }
 
 fn append_span(spans: &mut Vec<SyntaxSpan>, range: Range<u64>, kind: SyntaxKind) {
@@ -676,6 +842,85 @@ mod tests {
     }
 
     #[test]
+    fn markdown_emphasis_across_utf16_pages_tracks_its_closing_marker() {
+        let consumer = thread::current();
+        let mut worker = HighlightWorker::new(
+            SyntaxLanguage::Markdown,
+            Arc::new(move || consumer.unpark()),
+        );
+        let prefix = "x".repeat(PAGE as usize / 2 - 3);
+        let phrase = "路线".repeat(60);
+        let opening = PAGE - 4;
+        let closing = PAGE + 2 * phrase.encode_utf16().count() as u64;
+        for end_marks in ["**", "  "] {
+            let source = format!("{prefix} **{phrase}{end_marks}\n# next");
+            let doc = Arc::new(Document::Edited(EditSnapshot::new(
+                &source,
+                TextEncoding::Utf16Le,
+                false,
+            )));
+            let end = doc.len();
+            if end_marks != "**" {
+                worker.invalidate(closing, 0);
+            }
+            worker.request(doc, window(opening..end)).unwrap();
+            await_result(&worker, |spans| {
+                spans
+                    .iter()
+                    .any(|s| s.kind == SyntaxKind::Keyword && s.range.end == end)
+            });
+            let spans = worker.spans();
+            if end_marks == "**" {
+                assert!(
+                    spans.iter().any(
+                        |s| s.kind == SyntaxKind::Property && s.range == (opening..closing + 4)
+                    )
+                );
+            } else {
+                assert!(spans.iter().all(|s| s.kind != SyntaxKind::Property));
+            }
+        }
+    }
+
+    #[test]
+    fn utf16_thread_header_recolors_when_its_id_changes_on_the_next_page() {
+        let consumer = thread::current();
+        let mut worker =
+            HighlightWorker::new(SyntaxLanguage::Log, Arc::new(move || consumer.unpark()));
+        let prefix = " ".repeat(PAGE as usize / 2 - 3);
+        let name = "\"线程\"";
+        let name_start = 2 * prefix.len() as u64;
+        let name_end = name_start + 2 * name.encode_utf16().count() as u64;
+        for thread_id in ["#7", "说明"] {
+            let source = format!("{prefix}{name} {thread_id}\nINFO");
+            let doc = Arc::new(Document::Edited(EditSnapshot::new(
+                &source,
+                TextEncoding::Utf16Le,
+                false,
+            )));
+            if thread_id != "#7" {
+                worker.invalidate(name_end + 2, 0);
+            }
+            let end = doc.len();
+            worker.request(doc, window(name_start..end)).unwrap();
+            await_result(&worker, |spans| {
+                spans
+                    .iter()
+                    .any(|span| span.kind == SyntaxKind::Type && span.range.end == end)
+            });
+            let spans = worker.spans();
+            if thread_id == "#7" {
+                assert!(
+                    spans.iter().any(|span| span.kind == SyntaxKind::String
+                        && span.range == (name_start..name_end))
+                );
+            } else {
+                assert!(spans.iter().all(|span| span.kind != SyntaxKind::String));
+            }
+        }
+    }
+
+    #[test]
     fn page_boundaries_preserve_multiline_context_keywords_and_utf8() {
         let mut text = " ".repeat(PAGE as usize - 2);
         text.push_str("class A { /*");
@@ -749,7 +994,7 @@ mod tests {
                 .iter()
                 .any(|s| s.range == member && s.kind == SyntaxKind::Function)
         );
-        worker.invalidate((paren * 2) as u64);
+        worker.invalidate((paren * 2) as u64, 0);
         text.replace_range(paren..paren + 2, "");
         let after = paint(&mut worker, &text);
         assert!(
@@ -826,7 +1071,7 @@ mod tests {
         );
 
         // 引号距第一页末超过普通语言的前看预算，修改它也应撤回上一页中前缀的颜色。
-        worker.invalidate((quote * 2) as u64);
+        worker.invalidate((quote * 2) as u64, 0);
         text.replace_range(quote..quote + 1, " ");
         let after = paint_first_page(&mut worker, &text);
         assert!(after.iter().all(|s| s.kind != SyntaxKind::String));
@@ -884,7 +1129,7 @@ mod tests {
                 .iter()
                 .any(|s| s.range.end == PAGE && s.kind == SyntaxKind::Keyword)
         });
-        worker.invalidate(PAGE);
+        worker.invalidate(PAGE, 0);
         assert!(worker.spans().is_empty());
         text.push_str("User return");
         let end = text.len() as u64;
@@ -895,7 +1140,7 @@ mod tests {
                 .any(|s| s.range.end == end && s.kind == SyntaxKind::Keyword)
         });
         assert_eq!(worker.spans().len(), 1);
-        worker.invalidate(0);
+        worker.invalidate(0, 0);
         text.replace_range(0..2, "/*");
         worker
             .request(snapshot(&text), window(end - 6..end))
@@ -971,16 +1216,79 @@ mod tests {
     }
 
     #[test]
+    fn remote_log_fragment_recovers_the_quote_before_a_long_field_in_every_encoding() {
+        // “上”的 UTF-16 码元含 0A，“乗”的 GB 尾字节为反斜杠，均不能改变当前引号状态。
+        let prefix = format!(
+            "{}\rmsg=\"{}上乗 ",
+            "x".repeat(SCAN_BLOCK * 2),
+            "x".repeat(SCAN_BLOCK * 2)
+        );
+        let source = format!("{prefix}[WARN]\" level=ERROR\nINFO");
+        for encoding in [
+            TextEncoding::Utf8,
+            TextEncoding::Utf16Le,
+            TextEncoding::Utf16Be,
+            TextEncoding::Gbk,
+            TextEncoding::Gb18030,
+        ] {
+            let doc = Arc::new(Document::Edited(EditSnapshot::new(
+                &source, encoding, false,
+            )));
+            let visible = encoding.try_encoded_len(&prefix).unwrap();
+            let width = encoding.unit_bytes() as u64;
+            let last = doc.len();
+            let consumer = thread::current();
+            let mut worker =
+                HighlightWorker::new(SyntaxLanguage::Log, Arc::new(move || consumer.unpark()));
+            // 先只显示页尾的独立日志行，再向左揭示同页中依赖巨行上下文的字段。
+            worker
+                .request(doc.clone(), window(last - 4 * width..last))
+                .unwrap();
+            await_result(&worker, |spans| {
+                spans.iter().any(|s| s.kind == SyntaxKind::Type)
+            });
+            assert!(worker.spans().iter().all(|s| s.kind != SyntaxKind::Literal));
+            worker.request(doc, window(visible..last)).unwrap();
+            await_result(&worker, |spans| {
+                spans.iter().any(|s| s.kind == SyntaxKind::Literal)
+            });
+            assert_eq!(
+                &*worker.spans(),
+                &[
+                    SyntaxSpan {
+                        range: last - 10 * width..last - 5 * width,
+                        kind: SyntaxKind::Literal
+                    },
+                    SyntaxSpan {
+                        range: last - 4 * width..last,
+                        kind: SyntaxKind::Type
+                    },
+                ],
+                "{encoding:?}"
+            );
+        }
+    }
+
+    #[test]
     fn sparse_requests_and_checkpoints_stay_bounded() {
-        let pages = requested_pages(u64::MAX, window(0..u64::MAX)).unwrap();
+        let pages = requested_pages(u64::MAX, window(0..u64::MAX), SyntaxLanguage::Log).unwrap();
         assert_eq!(pages.len(), REQUEST_PAGES);
         let end = u64::MAX;
         assert_eq!(
-            requested_pages(end, vec![0..1, end - 2..end]).unwrap(),
-            [0, (end - 1) / PAGE]
+            requested_pages(end, vec![0..1, end - 2..end], SyntaxLanguage::Log).unwrap(),
+            [
+                RequestedPage {
+                    number: 0,
+                    first_visible: 0
+                },
+                RequestedPage {
+                    number: (end - 1) / PAGE,
+                    first_visible: end - 2
+                }
+            ]
         );
-        assert!(requested_pages(7, window(6..8)).is_err());
-        assert!(requested_pages(7, vec![5..6, 0..2]).is_err());
+        assert!(requested_pages(7, window(6..8), SyntaxLanguage::Log).is_err());
+        assert!(requested_pages(7, vec![5..6, 0..2], SyntaxLanguage::Log).is_err());
         let mut cache = Cache::default();
         cache.use_snapshot(&snapshot(""), None, SyntaxLanguage::Java.lookahead());
         for i in 1..=MAX_CHECKPOINTS as u64 * 3 {

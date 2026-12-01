@@ -25,21 +25,43 @@ fn color(run: &egui::epaint::TextShape, fragment: &str) -> egui::Color32 {
         .color
 }
 
-/// 以线性 sRGB 的相对亮度检查实际排版使用的墨色。查找命中和选区共用同一底色。
-fn assert_readable(visuals: &egui::Visuals, inks: &[egui::Color32]) {
-    let luminance = |color| {
-        let rgb = egui::Rgba::from(color);
-        0.2126 * rgb.r() + 0.7152 * rgb.g() + 0.0722 * rgb.b()
-    };
+/// 以线性 sRGB 计算实际排版墨色的相对亮度。
+fn luminance(color: egui::Color32) -> f32 {
+    let rgb = egui::Rgba::from(color);
+    0.2126 * rgb.r() + 0.7152 * rgb.g() + 0.0722 * rgb.b()
+}
+
+/// 按实际文字和底色计算对比度。
+fn assert_contrast(ink: egui::Color32, paper: egui::Color32, minimum: f32) {
+    let foreground = luminance(ink);
+    let background = luminance(paper);
+    let ratio = (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05);
+    assert!(
+        ratio >= minimum,
+        "{ink:?} 在 {paper:?} 上的对比度为 {ratio:.2}，应至少达到 {minimum:.1}"
+    );
+}
+
+/// 注释在蓝色底纹内使用专用墨色，另以真实选区和搜索命中断言其对比度。
+fn assert_readable(visuals: &egui::Visuals, inks: &[egui::Color32], comment: egui::Color32) {
+    let minimum = if visuals.dark_mode { 4.5 } else { 7.0 };
     for &ink in inks {
-        for paper in [visuals.panel_fill, visuals.selection.bg_fill] {
-            let foreground = luminance(ink);
-            let background = luminance(paper);
-            let ratio = (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05);
-            assert!(
-                ratio >= 4.5,
-                "{ink:?} 在 {paper:?} 上的对比度仅为 {ratio:.2}"
-            );
+        assert_contrast(ink, visuals.panel_fill, minimum);
+        if ink != comment {
+            assert_contrast(ink, visuals.selection.bg_fill, minimum);
+        }
+    }
+}
+
+/// 深化颜色后仍要能按色相辨认声明、调用和字段，避免四种墨色一起趋近灰色。
+fn assert_distinct_code_hues(inks: [egui::Color32; 4]) {
+    let hues = inks.map(egui::ecolor::Hsva::from);
+    for (index, ink) in hues.iter().enumerate() {
+        assert!(ink.s >= 0.65, "{:?} 的饱和度过低", inks[index]);
+        for other in &hues[..index] {
+            let difference = (ink.h - other.h).abs();
+            let degrees = difference.min(1.0 - difference) * 360.0;
+            assert!(degrees >= 25.0, "两类代码墨色的色相仅相隔 {degrees:.1}°");
         }
     }
 }
@@ -61,7 +83,12 @@ fn java_styles_theme_and_plain_text_toggle_preserve_the_display_grid() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Tide.Java");
     let line = "class Tide { int n = 42; boolean ok = true; } // coast";
-    std::fs::write(&path, format!("{line}\r\n\treturn \"水e\u{301}\";")).unwrap();
+    let variable_line = "    ok = ready;";
+    std::fs::write(
+        &path,
+        format!("{line}\r\n\treturn \"水e\u{301}\";\r\n{variable_line}"),
+    )
+    .unwrap();
     let ctx = egui::Context::default();
     ctx.set_theme(egui::Theme::Light);
     let mut reader = Reader::new(&ctx, Some(path));
@@ -69,6 +96,11 @@ fn java_styles_theme_and_plain_text_toggle_preserve_the_display_grid() {
     let light = highlighted(&ctx, &mut reader, line);
     let head = run(&light, line);
     let plain = color(head, "ok");
+    assert_eq!(plain.r(), plain.g());
+    assert_eq!(plain.g(), plain.b());
+    assert_contrast(plain, ctx.style().visuals.panel_fill, 17.0);
+    assert_contrast(plain, color(head, "//"), 2.25);
+    assert_eq!(color(run(&light, variable_line), "ready"), plain);
     let keywords = color(head, "class");
     let string = color(run(&light, "    return \""), "\"");
     assert_eq!(color(head, "boolean"), color(head, "int"));
@@ -92,29 +124,73 @@ fn java_styles_theme_and_plain_text_toggle_preserve_the_display_grid() {
     ctx.set_theme(egui::Theme::Dark);
     let dark = highlighted(&ctx, &mut reader, line);
     let dark_code = run(&dark, line);
+    let dark_plain = color(dark_code, "ok");
+    assert_contrast(dark_plain, ctx.style().visuals.panel_fill, 12.0);
     for token in ["class", "int", "//", "42", "true"] {
         assert_ne!(color(dark_code, token), color(head, token));
     }
-    click(
-        &ctx,
-        &mut reader,
-        egui::pos2(330.0, 170.0),
-        egui::PointerButton::Secondary,
-    );
-    let toggle = painted_text(&ctx, &mut reader)
-        .into_iter()
-        .find(|(label, _)| label == "Syntax Highlighting")
-        .unwrap()
-        .1;
-    click(&ctx, &mut reader, toggle, egui::PointerButton::Primary);
+    let toggle = |reader: &mut Reader| {
+        click(
+            &ctx,
+            reader,
+            egui::pos2(330.0, 170.0),
+            egui::PointerButton::Secondary,
+        );
+        let item = painted_text(&ctx, reader)
+            .into_iter()
+            .find(|(label, _)| label == "Syntax Highlighting")
+            .unwrap()
+            .1;
+        click(&ctx, reader, item, egui::PointerButton::Primary);
+    };
+    toggle(&mut reader);
     assert!(!reader.session.as_ref().unwrap().is_highlight_enabled());
-    let off = scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
-    for text in [line, "    return \"", "水", "e\u{301}", "\";"] {
-        let before = run(&dark, text);
-        let after = run(&off, text);
-        assert_eq!(before.pos, after.pos);
-        assert_eq!(before.galley.size(), after.galley.size());
-        assert_eq!(after.galley.job.sections.len(), 1);
+    for (theme, highlighted) in [(egui::Theme::Light, &light), (egui::Theme::Dark, &dark)] {
+        ctx.set_theme(theme);
+        let off = scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
+        let expected = match theme {
+            egui::Theme::Dark => dark_plain,
+            egui::Theme::Light => plain,
+        };
+        for text in [
+            line,
+            "    return \"",
+            "水",
+            "e\u{301}",
+            "\";",
+            variable_line,
+        ] {
+            let before = run(highlighted, text);
+            let after = run(&off, text);
+            assert_eq!(before.pos, after.pos);
+            assert_eq!(before.galley.size(), after.galley.size());
+            for shape in [before, after] {
+                for section in &shape.galley.job.sections {
+                    assert_eq!(section.format.font_id.size, 14.0);
+                }
+            }
+            assert_eq!(after.galley.job.sections.len(), 1);
+            assert_eq!(after.galley.job.sections[0].format.color, expected);
+        }
+    }
+    toggle(&mut reader);
+    assert!(reader.session.as_ref().unwrap().is_highlight_enabled());
+    let restored = highlighted(&ctx, &mut reader, line);
+    assert_eq!(
+        run(&restored, line).galley.job.sections,
+        dark_code.galley.job.sections
+    );
+
+    let plain_path = dir.path().join("notes.txt");
+    std::fs::write(&plain_path, line).unwrap();
+    let mut notes = Reader::new(&ctx, Some(plain_path));
+    ready(&ctx, &mut notes);
+    for (theme, expected) in [(egui::Theme::Dark, dark_plain), (egui::Theme::Light, plain)] {
+        ctx.set_theme(theme);
+        let frame = scroll_frame(&ctx, &mut notes, WINDOW, vec![]);
+        let sections = &run(&frame, line).galley.job.sections;
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].format.color, expected);
     }
 }
 
@@ -159,14 +235,13 @@ fn java_connection_pool_types_methods_and_fields_have_distinct_inks_in_both_them
         let field_ink = color(expression, "URL");
         let doc = run(&frame, parameter_doc);
         let keyword_ink = color(class, "class");
-        let plain = ctx.style().visuals.text_color();
+        let plain = color(signature, "poolname");
         assert_eq!(color(signature, "String"), type_ink);
         assert_eq!(color(allocation, "BasicDataSource ds"), type_ink);
         assert_eq!(color(allocation, "BasicDataSource()"), type_ink);
         assert_eq!(color(expression, "contains"), function_ink);
         assert_eq!(color(expression, "setUrl"), function_ink);
         assert_eq!(color(doc, "@param"), keyword_ink);
-        assert_eq!(color(signature, "poolname"), plain);
         assert_eq!(color(allocation, "ds"), plain);
         assert_eq!(color(expression, "poolname"), plain);
         let mut inks = [
@@ -177,9 +252,66 @@ fn java_connection_pool_types_methods_and_fields_have_distinct_inks_in_both_them
             color(doc, "poolname"),
             plain,
         ];
-        assert_readable(&ctx.style().visuals, &inks[..5]);
+        assert_readable(&ctx.style().visuals, &inks, color(doc, "poolname"));
+        if theme == egui::Theme::Light {
+            assert_distinct_code_hues([keyword_ink, function_ink, type_ink, field_ink]);
+        }
         inks.sort_by_key(|ink| ink.to_array());
         assert!(inks.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+}
+
+#[test]
+fn dark_java_package_paths_and_variables_are_brighter_than_comments() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("Tile.java");
+    let package = "package orbit.maps;";
+    let import = "import orbit.shapes.Point;";
+    let field = "    int width; // Width in cells.";
+    let doc = " * Coordinates for one tile.";
+    let block = " * One unit per cell.";
+    std::fs::write(
+        &path,
+        [
+            "/**",
+            doc,
+            " */",
+            package,
+            import,
+            "/*",
+            block,
+            " */",
+            "class Tile {",
+            field,
+            "}",
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let ctx = egui::Context::default();
+    ctx.set_theme(egui::Theme::Dark);
+    let mut reader = Reader::new(&ctx, Some(path));
+    ready(&ctx, &mut reader);
+    let frame = highlighted(&ctx, &mut reader, import);
+    let plain = color(run(&frame, field), "width");
+    for (line, fragment) in [
+        (package, "maps"),
+        (import, "orbit"),
+        (import, "shapes"),
+        (import, "."),
+        (field, ";"),
+    ] {
+        assert_eq!(color(run(&frame, line), fragment), plain);
+    }
+    let comments = [(doc, "Coordinates"), (block, "One unit"), (field, "Width")];
+    for (line, fragment) in comments {
+        let comment = color(run(&frame, line), fragment);
+        let ratio = (luminance(plain) + 0.05) / (luminance(comment) + 0.05);
+        assert!(
+            ratio >= 1.5,
+            "暗色正文相对注释 {fragment:?} 的亮度对比仅为 {ratio:.2}"
+        );
+        assert_readable(&ctx.style().visuals, &[plain, comment], comment);
     }
 }
 
@@ -219,10 +351,77 @@ fn rust_and_json_tokens_are_distinct_and_readable_in_both_themes() {
             color(object, "42"),
             color(object, "true"),
         ];
-        assert_readable(&ctx.style().visuals, &inks);
+        assert_readable(&ctx.style().visuals, &inks, color(code, "//"));
         inks.sort_by_key(|ink| ink.to_array());
         assert!(inks.windows(2).all(|pair| pair[0] != pair[1]));
     }
+}
+
+#[test]
+fn comment_ink_follows_partial_selection_and_search_hit_in_both_themes() {
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        check_marked_comment(theme);
+    }
+}
+
+fn check_marked_comment(theme: egui::Theme) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("Tile.java");
+    let line = "int width; // first middle last";
+    std::fs::write(&path, line).unwrap();
+    let ctx = egui::Context::default();
+    ctx.set_theme(theme);
+    let mut reader = Reader::new(&ctx, Some(path));
+    ready(&ctx, &mut reader);
+    let original = highlighted(&ctx, &mut reader, line);
+    let code = run(&original, line);
+    let plain = color(code, "width");
+    let comment = color(code, "middle");
+    let start = line.find("middle").unwrap();
+    let range = start as u64..(start + "middle".len()) as u64;
+    let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(FONT_SIZE), '0'));
+    let middle = code.pos + egui::vec2((start as f32 + 0.5) * cell, 5.0);
+    let paper = ctx.style().visuals.selection.bg_fill;
+    let check_mark = |frame: &egui::FullOutput| {
+        assert!(
+            frame
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Rect(rect)
+            if rect.fill == paper && rect.rect.contains(middle)))
+        );
+        let code = run(frame, line);
+        let marked = color(code, "middle");
+        if theme == egui::Theme::Dark {
+            assert!(luminance(marked) > luminance(comment));
+            assert_contrast(marked, paper, 4.5);
+        } else {
+            assert!(luminance(marked) < luminance(comment));
+            assert_contrast(marked, paper, 7.0);
+        }
+        for fragment in ["first", "last"] {
+            assert_eq!(color(code, fragment), comment);
+        }
+        assert_eq!(color(code, "width"), plain);
+    };
+    click(&ctx, &mut reader, middle, egui::PointerButton::Primary);
+    reader.editor.cursor.place(range.start, false);
+    reader.editor.cursor.place(range.end, true);
+    check_mark(&scroll_frame(&ctx, &mut reader, WINDOW, vec![]));
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::Home, Modifiers::NONE)],
+    );
+    assert!(reader.editor.cursor.selection().is_empty());
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::F, Modifiers::COMMAND)],
+    );
+    find_input(&ctx, &mut reader, vec![egui::Event::Text("middle".into())]);
+    await_find(&ctx, &mut reader, vast::SearchStatus::Found(range));
+    check_mark(&scroll_frame(&ctx, &mut reader, WINDOW, vec![]));
 }
 
 #[test]
@@ -276,4 +475,49 @@ fn search_marks_and_selection_overlay_java_syntax_text() {
     find_input(&ctx, &mut reader, vec![egui::Event::Text("class".into())]);
     await_find(&ctx, &mut reader, vast::SearchStatus::Found(0..5));
     check_overlay(&scroll_frame(&ctx, &mut reader, WINDOW, vec![]));
+}
+
+#[test]
+fn dragging_the_vertical_thumb_to_a_large_logs_end_paints_thread_state_colors() {
+    use std::io::{Seek, SeekFrom};
+    let mut file = tempfile::Builder::new().suffix(".log").tempfile().unwrap();
+    let head = "ERROR startup record";
+    let tail = "java.lang.Thread.State: BLOCKED (on object monitor)";
+    writeln!(file, "{head}").unwrap();
+    file.write_all("INFO running\n".repeat(64).as_bytes())
+        .unwrap();
+    let tail_start = (100_u64 << 30) + 241;
+    file.seek(SeekFrom::Start(tail_start - 1)).unwrap();
+    write!(file, "\n{tail}").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(file.path().to_owned()));
+    ready(&ctx, &mut reader);
+    let first = highlighted(&ctx, &mut reader, head);
+    let severity_ink = color(run(&first, head), "ERROR");
+    let plain_ink = color(run(&first, head), "startup");
+    assert_ne!(severity_ink, plain_ink);
+
+    let frame = scroll_frame(
+        &ctx,
+        &mut reader,
+        WINDOW,
+        vec![egui::Event::PointerMoved((WINDOW * 0.5).to_pos2())],
+    );
+    let track = painted_thumb_areas(&frame)[1].unwrap();
+    let start = thumb_in_area(&frame, track).center();
+    drag_primary(
+        &ctx,
+        &mut reader,
+        start,
+        egui::pos2(start.x, track.bottom()),
+    );
+    ready(&ctx, &mut reader);
+    assert_eq!(
+        reader.session.as_ref().unwrap().view().unwrap().anchor,
+        tail_start
+    );
+    let last = highlighted(&ctx, &mut reader, tail);
+    assert_eq!(color(run(&last, tail), "BLOCKED"), severity_ink);
+    assert_eq!(color(run(&last, tail), "monitor"), plain_ink);
 }

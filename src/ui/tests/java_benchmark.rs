@@ -9,10 +9,10 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// 只统计正文裁剪区内有语法前景色的帧，排除行号、状态栏与通知。
 fn paint(ctx: &egui::Context, reader: &mut Reader, input: egui::RawInput) -> bool {
     let output = scroll_frame(ctx, reader, WINDOW, input.events);
-    let plain = ctx.style().visuals.text_color();
+    let plain = super::super::grid::editor_text_color(&ctx.style().visuals);
     let colored = output.shapes.iter().any(|item| {
-        item.clip_rect.left() > 0.0
-            && item.clip_rect.right() < WINDOW.x
+        item.clip_rect.right() == WINDOW.x
+            && item.clip_rect.bottom() < WINDOW.y
             && item.clip_rect.height() > WINDOW.y / 2.0
             && matches!(&item.shape, egui::Shape::Text(shape)
                 if shape.galley.job.sections.iter().any(|s|

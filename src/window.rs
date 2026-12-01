@@ -1,6 +1,7 @@
 use eframe::egui::{self, Vec2, ViewportCommand};
 
 pub(crate) const COMPACT_WINDOW: Vec2 = Vec2::new(540.0, 280.0);
+const MAX_INITIAL_SIZE: Vec2 = Vec2::new(1200.0, 800.0);
 const SCREEN_FRACTION: f32 = 2.0 / 3.0;
 
 #[derive(Default)]
@@ -38,10 +39,10 @@ impl StartupWindow {
             }
             return;
         };
-        // 显示器尺寸和窗口命令均以 egui 点计量，先换算为原生逻辑点再确定紧凑布局的下限。
+        // 以原生逻辑点约束初始尺寸，让界面缩放不影响窗口上限。
         let preferred = (monitor * zoom * SCREEN_FRACTION)
             .round()
-            .max(Vec2::splat(1.0));
+            .clamp(Vec2::splat(1.0), MAX_INITIAL_SIZE);
         let minimum = COMPACT_WINDOW.min(preferred);
         let inner_size = preferred / zoom;
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(minimum / zoom));
@@ -98,7 +99,9 @@ mod tests {
     fn initial_size_uses_the_current_logical_screen_and_only_applies_once() {
         let window = egui::vec2(800.0, 600.0);
         for (screen, scale, expected) in [
-            (egui::vec2(1920.0, 1080.0), 1.0, egui::vec2(1280.0, 720.0)),
+            (egui::vec2(1920.0, 1080.0), 1.0, egui::vec2(1200.0, 720.0)),
+            (egui::vec2(1080.0, 1920.0), 1.0, egui::vec2(720.0, 800.0)),
+            (egui::vec2(3840.0, 2160.0), 2.0, egui::vec2(1200.0, 800.0)),
             (egui::vec2(1440.0, 900.0), 2.0, egui::vec2(960.0, 600.0)),
             (egui::vec2(500.0, 320.0), 1.0, egui::vec2(333.0, 213.0)),
         ] {
@@ -128,21 +131,22 @@ mod tests {
         let zoom = 2.0;
         ctx.set_zoom_factor(zoom);
         let _ = ctx.run(egui::RawInput::default(), |_| {});
-        let screen = egui::vec2(1600.0, 1000.0);
         let window = egui::vec2(800.0, 600.0);
-        let (inner, minimum) = sizes(
-            &ctx,
-            &mut StartupWindow::default(),
-            window / zoom,
-            Some(screen / zoom),
-            2.0,
-            false,
-        );
-        assert_eq!(
-            inner.map(|size| size * zoom),
-            Some(egui::vec2(1067.0, 667.0))
-        );
-        assert_eq!(minimum.map(|size| size * zoom), Some(COMPACT_WINDOW));
+        for (screen, expected) in [
+            (egui::vec2(1600.0, 1000.0), egui::vec2(1067.0, 667.0)),
+            (egui::vec2(3200.0, 2000.0), egui::vec2(1200.0, 800.0)),
+        ] {
+            let (inner, minimum) = sizes(
+                &ctx,
+                &mut StartupWindow::default(),
+                window / zoom,
+                Some(screen / zoom),
+                2.0,
+                false,
+            );
+            assert_eq!(inner.map(|size| size * zoom), Some(expected));
+            assert_eq!(minimum.map(|size| size * zoom), Some(COMPACT_WINDOW));
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -6,23 +6,27 @@ mod toolbar;
 use std::{ops::Range, time::Duration};
 
 use eframe::egui::{self, Align2, Key, Vec2};
-use vast::{SearchCounts, SearchOptions, SearchStatus, Session};
+use vast::{MAX_QUERY_BYTES, SearchCounts, SearchOptions, SearchStatus, SelectionTask, Session};
 
 use toolbar::{Counter, Toolbar, mode_button};
 
 const TYPE_DELAY: Duration = Duration::from_millis(180);
 const FIELD_ID: &str = "查找文字";
+const SELECTION_TOO_LONG: &str =
+    "选区超过查找上限（UTF-8 编码最多 1 MiB），请缩短选区或直接输入查找内容。";
 pub(super) const AREA_ID: &str = "查找浮层";
 
 #[derive(Default)]
 pub(super) struct FindBar {
     query: String,
+    selection_read: Option<(u64, SelectionTask<String>)>,
     pub(super) hit: Option<Range<u64>>,
     options: SearchOptions,
     search_at: Option<f64>,
     offer_wrap: bool,
     start_error: Option<String>,
     needs_focus: bool,
+    opening_input: Vec<egui::Event>,
     at_bottom: bool,
     bounds: Option<egui::Rect>,
     enter_repeat: repeat::EnterRepeat,
@@ -52,10 +56,89 @@ fn pressed_outside(ctx: &egui::Context, rect: egui::Rect) -> bool {
 }
 
 impl FindBar {
+    /// 在原文快照上读取选区，保留制表符和换行。查找框关闭时会随之取消读取。
+    pub(super) fn read_selection(&mut self, session: &Session, range: Range<u64>) {
+        if range.is_empty() {
+            return;
+        }
+        // 支持的编码中，源字节最多为解码后 UTF-8 字节数的两倍。先排除确定超限的选区。
+        if range.end - range.start > 2 * MAX_QUERY_BYTES as u64 {
+            self.start_error = Some(SELECTION_TOO_LONG.to_owned());
+            return;
+        }
+        let start = range.start;
+        match session.copy_selection(range) {
+            Ok(task) => self.selection_read = Some((start, task)),
+            Err(error) => self.start_error = Some(format!("读取查找选区失败：{error}")),
+        }
+    }
+
+    /// 首次匹配从选区起点开始。选中预填的查询，方便直接输入替换。
+    fn poll_selection(&mut self, ctx: &egui::Context, session: &Session) -> Option<u64> {
+        let (start, task) = self.selection_read.as_ref()?;
+        let result = task.poll(session)?;
+        let start = *start;
+        self.selection_read = None;
+        match result {
+            Ok(text) if text.len() <= MAX_QUERY_BYTES => {
+                self.query = text;
+                let id = egui::Id::new(FIELD_ID);
+                let mut state = egui::text_edit::TextEditState::default();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::default(),
+                        egui::text::CCursor::new(self.query.chars().count()),
+                    )));
+                state.store(ctx, id);
+                Some(start)
+            }
+            Ok(_) => {
+                self.start_error = Some(SELECTION_TOO_LONG.to_owned());
+                None
+            }
+            Err(error) => {
+                self.start_error = Some(format!("读取查找选区失败：{error}"));
+                None
+            }
+        }
+    }
+
     /// 将焦点交给搜索框。首次显示时 egui 可能仍在测量浮层尺寸。
     pub(super) fn focus(&mut self, ctx: &egui::Context) {
         self.needs_focus = true;
         ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(FIELD_ID)));
+    }
+
+    /// 浮层首次测量时输入框暂不可交互，把紧随快捷键的编辑事件按原顺序交给可见的输入框。
+    fn focus_field(&mut self, ui: &egui::Ui) {
+        if !self.needs_focus {
+            return;
+        }
+        if !ui.is_visible() {
+            ui.input_mut(|input| {
+                self.opening_input
+                    .extend(input.events.extract_if(.., |event| {
+                        matches!(
+                            event,
+                            egui::Event::Text(_)
+                                | egui::Event::Paste(_)
+                                | egui::Event::Ime(_)
+                                | egui::Event::Key { .. }
+                                | egui::Event::Cut
+                                | egui::Event::Copy
+                        )
+                    }));
+            });
+            return;
+        }
+        ui.memory_mut(|memory| memory.request_focus(egui::Id::new(FIELD_ID)));
+        if !self.opening_input.is_empty() {
+            ui.input_mut(|input| {
+                input.events.splice(..0, self.opening_input.drain(..));
+            });
+        }
+        self.needs_focus = false;
     }
 
     /// 浮层消失时释放键盘焦点，使方向键可直接再次滚动正文。
@@ -81,10 +164,7 @@ impl FindBar {
             return Action::Close;
         }
         let (anchor, inset) = if self.at_bottom {
-            (
-                Align2::RIGHT_BOTTOM,
-                -20.0 - super::window_metrics::status_bar_height(ctx),
-            )
+            (Align2::RIGHT_BOTTOM, -20.0 - super::STATUS_BAR_HEIGHT)
         } else {
             (Align2::RIGHT_TOP, 10.0)
         };
@@ -109,11 +189,17 @@ impl FindBar {
     fn controls(&mut self, ui: &mut egui::Ui, session: &mut Session, current: u64) -> Action {
         ui.set_max_width((ui.ctx().content_rect().width() - 36.0).max(1.0));
         let bar = Toolbar::layout(ui, session.length().unwrap_or(0));
-        if self.needs_focus && ui.is_visible() {
-            ui.memory_mut(|memory| memory.request_focus(egui::Id::new(FIELD_ID)));
-            self.needs_focus = false;
-        }
+        self.focus_field(ui);
+        let selection_start = if ui.is_visible() {
+            self.poll_selection(ui.ctx(), session)
+        } else {
+            None
+        };
         let field = bar.text_edit(ui, &mut self.query);
+        let selection_start = selection_start.filter(|_| !field.changed());
+        if field.changed() {
+            self.selection_read = None;
+        }
         let case_clicked = mode_button(
             ui,
             bar.case_button,
@@ -166,7 +252,7 @@ impl FindBar {
         let enter = self
             .enter_repeat
             .advance(ui.ctx(), !field.has_focus(), repeat_ready);
-        let due = self.search_at.is_some_and(|at| at <= now);
+        let due = selection_start.is_some() || self.search_at.is_some_and(|at| at <= now);
         if enabled && (enter.is_some() || due || mode_changed) {
             let repeat_wrap = enter == Some(repeat::Advance::Repeat)
                 && navigation_counts.current.is_some()
@@ -174,7 +260,9 @@ impl FindBar {
             let start = if wrap || repeat_wrap {
                 0
             } else {
-                self.hit.as_ref().map_or(origin, |hit| hit.end)
+                self.hit
+                    .as_ref()
+                    .map_or(selection_start.unwrap_or(origin), |hit| hit.end)
             };
             // 文件末尾的零宽匹配也能继续查找，即使文档长度为零。
             self.offer_wrap = start != 0 || self.hit.is_some();

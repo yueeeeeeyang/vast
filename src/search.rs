@@ -16,7 +16,8 @@ use crate::{document::Document, position::DocumentOffset};
 use matcher::{BLOCK_BYTES, MatchProgram};
 
 const RESTART_CONTEXT: u64 = 64 * 1024;
-const MAX_QUERY_BYTES: usize = BLOCK_BYTES;
+/// 单次查询允许的 UTF-8 字节数，输入框和后台匹配器共用此上限。
+pub const MAX_QUERY_BYTES: usize = BLOCK_BYTES;
 const UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_CHECKPOINTS: u64 = 8192;
 

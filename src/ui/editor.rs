@@ -3,9 +3,10 @@
 use std::io;
 
 use eframe::egui::{self, Event, ImeEvent, Key, Rect, Response, Ui};
-use vast::{Row, SelectionTask, Session};
+use unicode_segmentation::UnicodeSegmentation;
+use vast::{Row, SelectionTask, Session, display_columns};
 
-use super::edit_cursor::{Cursor, Motion, row_column};
+use super::edit_cursor::{Cursor, Motion, row_cursor};
 
 mod pointer;
 pub(super) use pointer::TextArea;
@@ -13,6 +14,8 @@ pub(super) use pointer::TextArea;
 #[derive(Default)]
 pub(super) struct Editor {
     pub(super) cursor: Cursor,
+    /// 等待编辑后的视口时，绘制仍需使用与屏幕正文对应的字节位置。
+    pub(super) painted_cursor: Cursor,
     pub(super) active: bool,
     pub(super) reveal: bool,
     /// 候选串只在视口绘制，输入法确认后才产生一次撤销记录。
@@ -306,7 +309,7 @@ impl Editor {
         Ok(())
     }
 
-    /// 把输入法候选窗锚定到实际绘制的插入位置，预编辑不改变搜索和行索引。
+    /// 方块覆盖插入点右侧的字素，行尾保留一格。候选窗只锚定到视口内可见部分。
     pub(super) fn paint_caret(
         &self,
         ui: &Ui,
@@ -314,24 +317,33 @@ impl Editor {
         row: &Row,
         first_cell: Rect,
         font: &egui::FontId,
+        ink: egui::Color32,
     ) -> bool {
-        let Some(column) = row_column(row, self.cursor.head) else {
+        let Some((column, remaining)) = row_cursor(row, self.painted_cursor.head) else {
             return false;
         };
+        let mut preview = [0; 4];
+        let glyph = remaining
+            .graphemes(true)
+            .next()
+            .unwrap_or_else(|| row.right_preview.unwrap_or(' ').encode_utf8(&mut preview));
+        let columns = glyph.chars().map(display_columns).sum::<usize>().max(1);
         let position = first_cell.min + egui::vec2(column as f32 * first_cell.width(), 0.0);
-        let height = first_cell.height();
         let clip = painter.clip_rect();
-        if !clip.contains(position + egui::vec2(0.0, height * 0.5)) {
+        let cursor_rect = Rect::from_min_size(
+            position,
+            egui::vec2(columns as f32 * first_cell.width(), first_cell.height()),
+        )
+        .intersect(clip);
+        if !cursor_rect.is_positive() {
             return false;
         }
-        let cursor_rect = Rect::from_min_size(position, egui::vec2(1.5, height));
         ui.output_mut(|output| {
             output.ime = Some(egui::output::IMEOutput {
                 rect: clip,
                 cursor_rect,
             });
         });
-        let ink = ui.visuals().text_color();
         if let Some(value) = self.preedit.as_ref().filter(|s| !s.is_empty()) {
             let galley = painter.layout_no_wrap(value.clone(), font.clone(), ink);
             let bounds = Rect::from_min_size(position, galley.size());
@@ -340,6 +352,13 @@ impl Editor {
             painter.line_segment([bounds.left_bottom(), bounds.right_bottom()], (1.0, ink));
         } else {
             painter.rect_filled(cursor_rect, 0.0, ink);
+            if glyph != " " {
+                let paper = ui.visuals().panel_fill;
+                let galley = painter.layout_no_wrap(glyph.to_owned(), font.clone(), paper);
+                painter
+                    .with_clip_rect(cursor_rect)
+                    .galley(position, galley, paper);
+            }
         }
         true
     }

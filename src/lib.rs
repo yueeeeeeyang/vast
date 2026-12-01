@@ -19,7 +19,7 @@ pub use format::{FileFormat, LineEnding};
 pub use highlight::{SyntaxKind, SyntaxSpan};
 pub use position::{DocumentOffset, WindowOffset};
 pub use save::SaveTask;
-pub use search::{SearchCounts, SearchOptions, SearchStatus};
+pub use search::{MAX_QUERY_BYTES, SearchCounts, SearchOptions, SearchStatus};
 pub use session::{
     CaretPositionTask, IndexProgress, Navigation, SelectionTask, SelectionUnit, Session,
 };

@@ -1,7 +1,7 @@
 //! 状态栏沿用正文的显示格。可见光标取自当前布局，只有离屏或长行片段才需要后台查询。
 
-use super::{FONT_SIZE, Reader, edit_cursor::row_column};
-use eframe::egui::{self, Align, FontId, Label, Layout, Rect, Response, Ui, UiBuilder};
+use super::{Reader, STATUS_BAR_HEIGHT, edit_cursor::row_cursor, editor_font};
+use eframe::egui::{self, Align, Label, Layout, Rect, Response, RichText, Ui, UiBuilder};
 use vast::{CaretPositionTask, FileFormat, LineEnding, Session};
 
 #[derive(Default)]
@@ -34,7 +34,7 @@ impl CaretStatus {
         }
         if let Some(view) = session.view()
             && let Some((index, row, local)) = view.rows.iter().enumerate().find_map(|(i, row)| {
-                row_column(row, byte).map(|column| (i as u64, row, column as u64))
+                row_cursor(row, byte).map(|(column, _)| (i as u64, row, column as u64))
             })
         {
             self.line = view.first_line_number.map(|line| line + index);
@@ -97,39 +97,24 @@ fn line_ending_label(format: FileFormat) -> &'static str {
     }
 }
 
-/// egui 的强调文字只改变前景色。复用同一组字形横向扩一笔，中文回退字体也能得到粗体。
-fn bold_label(ui: &mut Ui, text: &str) -> Response {
-    const STROKE_EM: f32 = 0.04;
-    let scale = ui.pixels_per_point();
-    let stroke = (FONT_SIZE * STROKE_EM * scale).round().max(1.0) / scale;
-    let ink = ui.visuals().text_color();
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        text.to_owned(),
-        FontId::proportional(FONT_SIZE),
-        ink,
-    );
-    job.wrap =
-        egui::text::TextWrapping::truncate_at_width((ui.available_width() - stroke).max(0.0));
-    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-    let response = ui.add(Label::new(galley.clone()).selectable(false));
-    ui.painter().galley(
-        response.rect.left_top() + egui::vec2(stroke, 0.0),
-        galley,
-        ink,
-    );
-    response
+/// 状态字段与正文共用字体；窗口变窄时在一行内省略，保留悬停查看全文的能力。
+fn status_label(ui: &mut Ui, text: &str) -> Response {
+    ui.add(
+        Label::new(RichText::new(text).font(editor_font()))
+            .truncate()
+            .selectable(false),
+    )
 }
 
 impl Reader {
-    /// 先分配正文和轨道，再绘制本帧输入产生的状态；欢迎页继续占用整窗。
+    /// 待读取到文档长度后分配状态栏，显示本帧输入产生的位置和文件状态。
     pub(super) fn document_with_status(&mut self, ui: &mut Ui) {
         if self.session.as_ref().and_then(Session::length).is_none() {
             self.document(ui);
             return;
         }
         let bounds = ui.available_rect_before_wrap();
-        let top = (bounds.bottom() - super::window_metrics::status_bar_height(ui.ctx()))
-            .max(bounds.top());
+        let top = (bounds.bottom() - STATUS_BAR_HEIGHT).max(bounds.top());
         let content = Rect::from_min_max(bounds.min, egui::pos2(bounds.right(), top));
         let mut document = ui.new_child(UiBuilder::new().max_rect(content));
         document.shrink_clip_rect(content);
@@ -164,24 +149,24 @@ impl Reader {
         } else {
             "Ln —  Col —".into()
         };
-        bold_label(&mut strip, &position).on_hover_text(
+        status_label(&mut strip, &position).on_hover_text(
             self.status
                 .error
                 .as_deref()
                 .or_else(|| session.error())
                 .unwrap_or("Lines and columns start at 1. Columns count display cells."),
         );
-        bold_label(&mut strip, format.map_or("EOL —", line_ending_label))
+        status_label(&mut strip, format.map_or("EOL —", line_ending_label))
             .on_hover_text("Line endings");
-        bold_label(
+        status_label(
             &mut strip,
             &format.map_or_else(|| "Encoding —".to_owned(), encoding_label),
         )
         .on_hover_text("File encoding");
         if session.is_editable() {
-            bold_label(&mut strip, "Editable");
+            status_label(&mut strip, "Editable");
         } else {
-            let mode = bold_label(&mut strip, "Read-only");
+            let mode = status_label(&mut strip, "Read-only");
             if let Some(reason) = session.read_only_reason().or_else(|| session.error()) {
                 mode.on_hover_text(reason);
             }
@@ -194,7 +179,12 @@ impl Reader {
                     .layout(Layout::left_to_right(Align::Center)),
             );
             left.shrink_clip_rect(path_box);
-            bold_label(&mut left, &session.path().to_string_lossy());
+            let path = session.path().map(|path| path.to_string_lossy());
+            status_label(
+                &mut left,
+                path.as_deref()
+                    .unwrap_or(super::file_actions::UNTITLED_NAME),
+            );
         }
     }
 }

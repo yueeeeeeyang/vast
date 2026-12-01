@@ -39,7 +39,7 @@ impl TranscodeTask {
             io::Error::new(io::ErrorKind::WouldBlock, "The document is not ready")
         })?;
         let path = std::path::absolute(path)?;
-        if path == session.path() {
+        if session.path() == Some(path.as_path()) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "Choose a new filename for the encoded copy",

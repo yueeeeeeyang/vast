@@ -151,6 +151,7 @@ struct Mailbox {
 
 struct DocumentMetrics {
     document: Arc<Document>,
+    language: Option<SyntaxLanguage>,
     line_number_digits: u32,
     editable: Result<EditSnapshot, &'static str>,
     source: Arc<Source>,
@@ -196,13 +197,16 @@ struct Shared {
 
 /// 每次打开独立会话并持有自己的工作线程。切换文件时旧结果只会送回旧会话。
 pub struct Session {
-    path: PathBuf,
+    path: Option<PathBuf>,
     shared: Arc<Shared>,
     search: SearchWorker,
     highlight: Option<highlighting::Highlighting>,
+    highlight_language: Option<SyntaxLanguage>,
+    highlight_requested: bool,
     serial: u64,
     loading: bool,
     view: Option<View>,
+    previous_edit_view: Option<(View, Arc<[crate::SyntaxSpan]>)>,
     error: Option<String>,
     drag_preview: Option<DragPreview>,
     history: Option<EditHistory>,
@@ -227,11 +231,28 @@ impl Session {
         preferred: Option<TextEncoding>,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        let path = std::path::absolute(path)?;
+        Self::start(Some(std::path::absolute(path)?), preferred, notify)
+    }
+
+    /// 创建可立即编辑的 UTF-8 空文档。首次保存前没有磁盘路径，视口线程创建失败时返回错误。
+    pub fn untitled(notify: impl Fn() + Send + Sync + 'static) -> io::Result<Self> {
+        Self::start(None, None, notify)
+    }
+
+    fn start(
+        path: Option<PathBuf>,
+        preferred: Option<TextEncoding>,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Self> {
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(notify);
         let search = SearchWorker::new(notify.clone());
-        let highlight = SyntaxLanguage::from_path(&path)
-            .map(|language| highlighting::Highlighting::new(language, notify.clone()));
+        let (history, edited_document) = if path.is_none() {
+            let snapshot = EditSnapshot::from_bytes(&[], TextEncoding::Utf8, false)?;
+            let document = Arc::new(Document::Edited(snapshot.clone()));
+            (Some(EditHistory::new(snapshot)), Some(document))
+        } else {
+            (None, None)
+        };
         let shared = Arc::new(Shared {
             mailbox: Mutex::new(Mailbox {
                 request: Some(Request::new(0, 48, 120)),
@@ -242,37 +263,49 @@ impl Session {
             failure: OnceLock::new(),
             index: LineIndex::default(),
             viewport_reads: AtomicU64::new(0),
-            editing: AtomicBool::new(false),
+            editing: AtomicBool::new(edited_document.is_some()),
             notify,
         });
         let worker = shared.clone();
         let worker_path = path.clone();
+        let initial_document = edited_document.clone();
         thread::Builder::new()
             .name("vast-reader".into())
             .spawn(move || {
-                if let Err(error) = worker.run(&worker_path, preferred) {
+                let path = worker_path.as_deref();
+                let result = match path {
+                    Some(path) => worker.run(path, preferred),
+                    None => worker.read_views(initial_document.expect("未命名会话已建立空快照")),
+                };
+                if let Err(error) = result {
                     let mailbox = worker.mailbox.lock().expect("请求邮箱已损坏");
-                    worker.fail(&worker_path, error, mailbox);
+                    worker.fail(path, error, mailbox);
                 }
             })?;
-        Ok(Self {
+        let highlight_language = path.as_deref().and_then(SyntaxLanguage::from_path);
+        let mut session = Self {
             path,
             shared,
             search,
-            highlight,
+            highlight: None,
+            highlight_language,
+            highlight_requested: true,
             serial: 0,
             loading: true,
             view: None,
+            previous_edit_view: None,
             error: None,
             drag_preview: None,
-            history: None,
-            edited_document: None,
+            history,
+            edited_document,
             saved_source: None,
             saved_revision: Some(0),
             dimensions: (48, 120),
             edit_anchor: 0,
             save_in_progress: Arc::default(),
-        })
+        };
+        session.set_highlight_enabled(true);
+        Ok(session)
     }
 
     /// 提交导航目标和视口尺寸，合并未执行的请求。调用线程只更新邮箱。
@@ -329,6 +362,7 @@ impl Session {
         if self.shared.failure.get().is_some() {
             self.loading = false;
             self.view = None;
+            self.previous_edit_view = None;
             self.search.cancel();
             self.highlight = None;
             return;
@@ -337,6 +371,15 @@ impl Session {
             let mut mailbox = self.shared.mailbox.lock().expect("结果邮箱已损坏");
             (mailbox.reply.take(), mailbox.resolved_line.take())
         };
+        if self.highlight_language.is_none()
+            && let Some(language) = self
+                .shared
+                .document_metrics
+                .get()
+                .and_then(|metrics| metrics.language)
+        {
+            self.select_highlight_language(Some(language));
+        }
         if let Some((serial, result)) = reply
             && (serial == self.serial
                 || self
@@ -351,6 +394,7 @@ impl Session {
             if let Some(drag) = &mut self.drag_preview {
                 drag.first_serial = serial;
             }
+            self.previous_edit_view = None;
             match result {
                 Ok(view) => {
                     self.loading = serial != self.serial || view.horizontal_pending;
@@ -380,14 +424,24 @@ impl Session {
         }
     }
 
-    /// 返回打开时使用的绝对路径，保留用户选择的符号链接名称。
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// 返回打开或首次保存时使用的绝对路径，保留符号链接名称；未命名文档返回空值。
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
-    /// 返回最近一次已接受的视口。
+    /// 只返回当前文档版本的视口，供定位和命中测试使用。
     pub fn view(&self) -> Option<&View> {
         self.view.as_ref()
+    }
+
+    /// 编辑结果在途时继续绘制上一版正文及其配色，避免向屏幕提交空白帧。
+    pub fn view_for_paint(&self) -> Option<(&View, Arc<[crate::SyntaxSpan]>)> {
+        if let Some(view) = &self.view {
+            return Some((view, self.highlight_spans()));
+        }
+        self.previous_edit_view
+            .as_ref()
+            .map(|(view, spans)| (view, spans.clone()))
     }
     /// 返回去除 BOM 的正文长度，打开完成前为空。
     pub fn length(&self) -> Option<u64> {
@@ -451,10 +505,16 @@ impl Session {
     }
     /// 返回本次打开时为最长行号预留的位数，打开完成前为空。
     pub fn line_number_digits(&self) -> Option<u32> {
-        let initial = self.shared.document_metrics.get()?.line_number_digits;
-        Some(self.history.as_ref().map_or(initial, |history| {
-            initial.max(history.current.line_count().ilog10() + 1)
-        }))
+        let initial = self
+            .shared
+            .document_metrics
+            .get()
+            .map(|metrics| metrics.line_number_digits);
+        initial.max(
+            self.history
+                .as_ref()
+                .map(|history| history.current.line_count().ilog10() + 1),
+        )
     }
     /// 整份快照的逻辑行数，包含末尾换行产生的空行。索引尚未完成时为空。
     pub fn line_count(&self) -> Option<u64> {
@@ -542,9 +602,11 @@ fn project_columns(
 
 impl Shared {
     /// 任一工作线程发现快照失效时同时停止两端，唤醒等待导航的界面。
-    fn fail(&self, path: &Path, error: io::Error, mut mailbox: MutexGuard<'_, Mailbox>) {
-        self.failure
-            .get_or_init(|| format!("Could not read {}: {error}", path.display()));
+    fn fail(&self, path: Option<&Path>, error: io::Error, mut mailbox: MutexGuard<'_, Mailbox>) {
+        self.failure.get_or_init(|| match path {
+            Some(path) => format!("Could not read {}: {error}", path.display()),
+            None => format!("Could not read the untitled document: {error}"),
+        });
         mailbox.stop = true;
         drop(mailbox);
         self.changed.notify_one();
@@ -552,16 +614,19 @@ impl Shared {
     }
 
     /// 只在交付首个视口或首次导航确实需要索引后启动。每份快照至多分配一个扫描线程。
-    fn start_index(self: &Arc<Self>, document: Arc<Document>, path: &Path) -> io::Result<()> {
+    fn start_index(self: &Arc<Self>, document: Arc<Document>) -> io::Result<()> {
         let worker = self.clone();
-        let path = path.to_owned();
         thread::Builder::new()
             .name("vast-index".into())
             .spawn(move || {
                 if let Err(error) = worker.scan_document(&document) {
                     let mailbox = worker.mailbox.lock().expect("请求邮箱已损坏");
                     if !worker.editing.load(Ordering::Acquire) {
-                        worker.fail(&path, error, mailbox);
+                        let path = match document.as_ref() {
+                            Document::Source { source, .. } => Some(source.path()),
+                            Document::Edited(_) => None,
+                        };
+                        worker.fail(path, error, mailbox);
                     }
                 }
             })?;
@@ -621,11 +686,13 @@ impl Shared {
             preferred,
             contents.as_deref().ok(),
         )?);
+        let header = (source.len() - document.len()) as usize;
+        let body = contents.as_deref().ok().map(|bytes| &bytes[header..]);
+        let language = SyntaxLanguage::detect(path, &document, body)?;
         let editable = match contents {
             Err(reason) => Err(reason),
             Ok(bytes) => {
                 let encoding = document.encoding();
-                let header = bytes.len() - document.len() as usize;
                 match EditSnapshot::from_bytes(&bytes[header..], encoding, header != 0) {
                     Ok(snapshot) => Ok(snapshot),
                     Err(error) if error.kind() == io::ErrorKind::InvalidData => {
@@ -646,12 +713,13 @@ impl Shared {
         let line_number_digits = self.index.initial_line_number_digits(&document)?;
         self.document_metrics.get_or_init(|| DocumentMetrics {
             document: document.clone(),
+            language,
             source,
             editable,
             line_number_digits,
         });
         loop {
-            let Err(error) = self.read_views(document.clone(), path) else {
+            let Err(error) = self.read_views(document.clone()) else {
                 return Ok(());
             };
             let mailbox = self.mailbox.lock().expect("请求邮箱已损坏");
@@ -659,13 +727,13 @@ impl Shared {
                 // 编辑或保存可能先于旧视口的读盘结束，新快照仍能独立处理已排队的导航。
                 document = replacement.clone();
             } else {
-                self.fail(path, error, mailbox);
+                self.fail(Some(path), error, mailbox);
                 return Ok(());
             }
         }
     }
 
-    fn read_views(self: &Arc<Self>, mut document: Arc<Document>, path: &Path) -> io::Result<()> {
+    fn read_views(self: &Arc<Self>, mut document: Arc<Document>) -> io::Result<()> {
         let length = document.len();
         let mut cache = PageCache::new(document.clone());
         let mut anchor = 0;
@@ -807,7 +875,7 @@ impl Shared {
                 }
             }
             if let Some(snapshot) = index_to_start.take() {
-                self.start_index(snapshot, path)?;
+                self.start_index(snapshot)?;
             }
             if let Some(anchor) = pending_line_anchor
                 && self.index.scanned() >= anchor

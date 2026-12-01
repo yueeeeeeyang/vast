@@ -2818,7 +2818,6 @@ dependencies = [
  "ab_glyph",
  "eframe",
  "encoding_rs",
- "image",
  "libc",
  "memchr",
  "regex-automata",

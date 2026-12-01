@@ -4,6 +4,7 @@ mod platform;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Write},
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -12,7 +13,9 @@ use std::{
     thread,
 };
 
-use crate::{Session, storage::Source};
+use crate::{
+    EditSnapshot, Session, document::Document, highlight::SyntaxLanguage, storage::Source,
+};
 
 struct SavePermit(Arc<AtomicBool>);
 
@@ -27,10 +30,16 @@ struct Replacement {
     sync_result: io::Result<()>,
 }
 
+enum Destination {
+    Existing(Arc<Source>),
+    New(PathBuf),
+}
+
 /// 一次后台安全保存。窗口在收到唤醒后调用 poll，保存期间仍可继续编辑。
 pub struct SaveTask {
     permit: Arc<SavePermit>,
     revision: u64,
+    first_save_language: Option<SyntaxLanguage>,
     completed: Receiver<io::Result<Replacement>>,
 }
 
@@ -38,13 +47,58 @@ impl SaveTask {
     /// 固定当前修改版本并启动写入。无修改时返回 InvalidInput，已有保存时返回 WouldBlock。
     pub fn start(session: &Session, notify: impl FnOnce() + Send + 'static) -> io::Result<Self> {
         let snapshot = session.edit_snapshot()?;
+        if session.path().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose a filename for the untitled document",
+            ));
+        }
         if !session.is_dirty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "There are no changes to save",
             ));
         }
-        let baseline = session.save_source()?;
+        Self::spawn(
+            session,
+            snapshot,
+            Destination::Existing(session.save_source()?),
+            None,
+            notify,
+        )
+    }
+
+    /// 首次保存未命名文档，允许空文档。path 是保存对话框确认的新建或替换目标。
+    /// 固定现有文件身份；若原本不存在的目标在提交前出现，则保留它并报告冲突。
+    pub fn start_as(
+        session: &Session,
+        path: PathBuf,
+        notify: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
+        if session.path().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The document already has a filename",
+            ));
+        }
+        let path = std::path::absolute(path)?;
+        let snapshot = session.edit_snapshot()?;
+        let language = SyntaxLanguage::detect(&path, &Document::Edited(snapshot.clone()), None)?;
+        let target = match fs::symlink_metadata(&path) {
+            Ok(_) => Destination::Existing(Arc::new(Source::open(&path)?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Destination::New(path),
+            Err(error) => return Err(error),
+        };
+        Self::spawn(session, snapshot, target, language, notify)
+    }
+
+    fn spawn(
+        session: &Session,
+        snapshot: EditSnapshot,
+        target: Destination,
+        first_save_language: Option<SyntaxLanguage>,
+        notify: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
         session
             .save_in_progress
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -59,7 +113,14 @@ impl SaveTask {
             .name("vast-save".into())
             .spawn(move || {
                 // 即使调用者提前释放任务，也要等正在执行的替换结束才能开始下一次保存。
-                let result = write_version(&baseline, |writer| snapshot.write_to(writer));
+                let result = match target {
+                    Destination::Existing(source) => {
+                        write_version(&source, |writer| snapshot.write_to(writer))
+                    }
+                    Destination::New(path) => {
+                        create_version(&path, |writer| snapshot.write_to(writer))
+                    }
+                };
                 drop(worker_permit);
                 if sender.send(result).is_ok() {
                     notify();
@@ -68,6 +129,7 @@ impl SaveTask {
         Ok(Self {
             permit,
             revision,
+            first_save_language,
             completed,
         })
     }
@@ -89,10 +151,49 @@ impl SaveTask {
         };
         Some(result.and_then(|replacement| {
             let confirmed = replacement.sync_result.is_ok().then_some(self.revision);
-            session.mark_saved(confirmed, replacement.source);
+            session.mark_saved(confirmed, replacement.source, self.first_save_language);
             replacement.sync_result
         }))
     }
+}
+
+/// 新文件先在目标目录写完并同步，再以不覆盖方式发布。提交前准备好新基线，失败时草稿仍可重试。
+fn create_version(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<&File>) -> io::Result<()>,
+) -> io::Result<Replacement> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Could not determine the file’s parent folder"))?;
+    #[cfg(unix)]
+    let directory = File::open(parent)?;
+    let temporary = tempfile::Builder::new()
+        .prefix(".vast-")
+        .tempfile_in(parent)?;
+    let mut writer = BufWriter::new(temporary.as_file());
+    write(&mut writer)?;
+    writer.flush()?;
+    drop(writer);
+    temporary.as_file().sync_all()?;
+    let source = Arc::new(Source::from_file(path, temporary.reopen()?)?);
+    temporary.persist_noclobber(path)?;
+    Ok(Replacement {
+        source,
+        #[cfg(unix)]
+        sync_result: sync_directory(directory),
+        #[cfg(windows)]
+        sync_result: Ok(()),
+    })
+}
+
+#[cfg(unix)]
+fn sync_directory(directory: File) -> io::Result<()> {
+    directory.sync_all().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("The file was saved, but the folder could not be synced to disk: {e}"),
+        )
+    })
 }
 
 /// 写入、权限处理和快照校验都在替换前完成。同步目录失败须区分为“已替换”。
@@ -156,12 +257,7 @@ fn write_version(
     }
     platform::replace(temp_path, &path)?;
     #[cfg(unix)]
-    let sync_result = directory.sync_all().map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!("The file was replaced, but the folder could not be synced to disk: {e}"),
-        )
-    });
+    let sync_result = sync_directory(directory);
     #[cfg(windows)]
     let sync_result = Ok(());
     Ok(Replacement {
@@ -173,6 +269,112 @@ fn write_version(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn await_save(task: SaveTask, session: &mut Session) -> io::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(result) = task.poll(session) {
+                return result;
+            }
+            assert!(std::time::Instant::now() < deadline, "等待保存任务完成超时");
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn first_save_and_reopen_detect_a_thread_dump_without_overriding_the_switch() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("capture.txt");
+        let mut draft = Session::untitled(|| {}).unwrap();
+        draft
+            .replace(
+                0..0,
+                "Full thread dump OpenJDK 64-Bit Server VM (mixed mode):\n",
+            )
+            .unwrap();
+        let save = SaveTask::start_as(&draft, path.clone(), || {}).unwrap();
+        await_save(save, &mut draft).unwrap();
+        assert!(draft.supports_highlighting() && draft.is_highlight_enabled());
+
+        let mut reopened = Session::open(path, || {}).unwrap();
+        reopened.set_highlight_enabled(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.is_loading() {
+            reopened.poll();
+            assert!(std::time::Instant::now() < deadline, "等待正文识别超时");
+            thread::yield_now();
+        }
+        assert!(reopened.error().is_none());
+        assert!(reopened.supports_highlighting() && !reopened.is_highlight_enabled());
+        reopened.set_highlight_enabled(true);
+        assert!(reopened.is_highlight_enabled());
+    }
+
+    #[test]
+    fn first_save_binds_the_snapshot_without_losing_later_edits_or_undo_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("草稿.sql");
+        let mut session = Session::untitled(|| {}).unwrap();
+        assert!(session.path().is_none() && session.is_editable() && !session.is_dirty());
+        assert_eq!(session.length(), Some(0));
+        assert_eq!(session.line_count(), Some(1));
+        assert_eq!(session.line_number_digits(), Some(1));
+        let format = session.file_format().unwrap();
+        assert!(format.encoding == crate::TextEncoding::Utf8 && !format.has_bom);
+        assert!(!session.supports_highlighting());
+        session.replace(0..0, "SELECT").unwrap();
+        let task = SaveTask::start_as(&session, path.clone(), || {}).unwrap();
+        assert!(
+            matches!(SaveTask::start_as(&session, path.clone(), || {}), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        session.replace(6..6, " 文字").unwrap();
+        assert!(session.path().is_none());
+        await_save(task, &mut session).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "SELECT");
+        assert_eq!(session.path(), Some(path.as_path()));
+        assert!(session.is_dirty() && session.is_highlight_enabled());
+        session.undo().unwrap();
+        assert!(!session.is_dirty());
+        session.redo().unwrap();
+        assert!(session.is_dirty());
+        let save = SaveTask::start(&session, || {}).unwrap();
+        await_save(save, &mut session).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "SELECT 文字");
+        assert!(!session.is_dirty());
+    }
+
+    #[test]
+    fn first_save_can_retry_an_empty_draft_and_replace_a_chosen_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = Session::untitled(|| {}).unwrap();
+        let missing_parent = directory.path().join("不存在").join("草稿");
+        let failed = SaveTask::start_as(&session, missing_parent, || {}).unwrap();
+        assert_eq!(
+            await_save(failed, &mut session).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(session.path().is_none() && session.is_editable());
+        let existing = directory.path().join("选中的文件.txt");
+        fs::write(&existing, "已有内容").unwrap();
+        let save = SaveTask::start_as(&session, existing.clone(), || {}).unwrap();
+        await_save(save, &mut session).unwrap();
+        assert_eq!(session.path(), Some(existing.as_path()));
+        assert!(fs::read(existing).unwrap().is_empty());
+        assert!(!session.is_dirty());
+    }
+
+    #[test]
+    fn a_file_created_while_the_first_save_is_writing_wins_the_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("并发创建.txt");
+        let result = create_version(&path, |writer| {
+            writer.write_all(b"draft")?;
+            fs::write(&path, b"other")
+        });
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::AlreadyExists));
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn a_failed_write_keeps_the_original_and_removes_the_partial_file() {
@@ -273,6 +475,7 @@ mod tests {
         let task = SaveTask {
             permit: Arc::new(SavePermit(session.save_in_progress.clone())),
             revision: snapshot.revision(),
+            first_save_language: None,
             completed,
         };
         assert!(task.poll(&mut session).unwrap().is_err());

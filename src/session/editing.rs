@@ -4,6 +4,7 @@ use crate::{
     FileFormat,
     document::Document,
     edit::{EDIT_LIMIT_BYTES, EditHistory, EditSnapshot},
+    highlight::SyntaxLanguage,
     position::DocumentOffset,
     storage::Source,
 };
@@ -162,7 +163,16 @@ impl Session {
     }
 
     /// 原子替换后切换冲突检测基线。目录同步失败时，保留需要再次确认保存的状态。
-    pub(crate) fn mark_saved(&mut self, revision: Option<u64>, source: Arc<Source>) {
+    pub(crate) fn mark_saved(
+        &mut self,
+        revision: Option<u64>,
+        source: Arc<Source>,
+        first_save_language: Option<SyntaxLanguage>,
+    ) {
+        if self.path.is_none() {
+            self.path = Some(source.path().to_owned());
+            self.select_highlight_language(first_save_language);
+        }
         self.saved_source = Some(source);
         self.saved_revision = revision;
     }
@@ -234,13 +244,23 @@ impl Session {
         ));
         self.shared.editing.store(true, Ordering::Release);
         self.search.cancel();
-        if let Some(highlight) = &mut self.highlight {
-            highlight.invalidate(edit_start);
-        }
-        self.drag_preview = None;
         if let Some(previous) = self.view.take() {
             self.edit_anchor = previous.anchor;
+            self.previous_edit_view = Some((previous, self.highlight_spans()));
         }
+        if let Some(highlight) = &mut self.highlight {
+            let unchanged_lines_end = self
+                .previous_edit_view
+                .as_ref()
+                .and_then(|(view, _)| {
+                    view.rows
+                        .iter()
+                        .find_map(|row| row.known_line_at(edit_start))
+                })
+                .map_or(0, |line| line.start);
+            highlight.invalidate(edit_start, unchanged_lines_end);
+        }
+        self.drag_preview = None;
         self.edit_anchor = self.edit_anchor.min(document.len());
         self.edited_document = Some(document.clone());
         self.loading = true;

@@ -24,17 +24,18 @@ impl Highlighting {
     }
 
     /// 在下一版可见前作废已着色的文本。变更起点之前的字节仍可供后台复用。
-    pub(super) fn invalidate(&mut self, unchanged_prefix: u64) {
-        self.worker.invalidate(unchanged_prefix);
+    pub(super) fn invalidate(&mut self, unchanged_prefix: u64, unchanged_lines_end: u64) {
+        self.worker
+            .invalidate(unchanged_prefix, unchanged_lines_end);
         self.requested_rows = None;
         self.start_error = None;
     }
 }
 
 impl Session {
-    /// 当前文件的扩展名是否有关联的语法规则。
+    /// 当前文件名或已识别的正文格式是否有关联的语法规则。
     pub fn supports_highlighting(&self) -> bool {
-        SyntaxLanguage::from_path(&self.path).is_some()
+        self.highlight_language.is_some()
     }
 
     /// 当前会话是否启用语法着色。
@@ -44,13 +45,23 @@ impl Session {
 
     /// 开关只影响当前文件，关闭时丢弃已有结果并通知后台停止。
     pub fn set_highlight_enabled(&mut self, enabled: bool) {
+        self.highlight_requested = enabled;
         if !enabled {
             self.highlight = None;
+            if let Some((_, spans)) = &mut self.previous_edit_view {
+                *spans = Arc::default();
+            }
         } else if self.highlight.is_none()
-            && let Some(language) = SyntaxLanguage::from_path(&self.path)
+            && let Some(language) = self.highlight_language
         {
             self.highlight = Some(Highlighting::new(language, self.shared.notify.clone()));
         }
+    }
+
+    /// 异步识别或首次保存确定语法时，保留用户在等待期间设置的开关。
+    pub(super) fn select_highlight_language(&mut self, language: Option<SyntaxLanguage>) {
+        self.highlight_language = language;
+        self.set_highlight_enabled(self.highlight_requested);
     }
 
     /// 仅在可见片段变更后发布请求。各行分别提供文档范围，横向裁切和超长行之间的空隙不占用结果缓存。

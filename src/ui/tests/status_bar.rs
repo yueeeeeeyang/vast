@@ -3,7 +3,7 @@ use super::*;
 /// 只检查底部实际绘制的文字及位置，避免将正文中相同的字符串误作状态。
 fn drawn_fields(ctx: &egui::Context, reader: &mut Reader, size: Vec2) -> Vec<(String, Rect, bool)> {
     let output = scroll_frame(ctx, reader, size, vec![]);
-    let runs: Vec<_> = output
+    let mut items: Vec<_> = output
         .shapes
         .into_iter()
         .filter_map(|item| {
@@ -12,19 +12,8 @@ fn drawn_fields(ctx: &egui::Context, reader: &mut Reader, size: Vec2) -> Vec<(St
             };
             let rect = text.galley.rect.translate(text.pos.to_vec2());
             let visible = rect.intersect(item.clip_rect);
-            (visible.is_positive() && visible.center().y >= size.y - FALLBACK_STATUS_HEIGHT)
+            (visible.is_positive() && visible.center().y >= size.y - STATUS_BAR_HEIGHT)
                 .then(|| (text.galley.job.text.clone(), rect, text.galley.elided))
-        })
-        .collect();
-    let (pairs, remainder) = runs.as_chunks::<2>();
-    assert!(remainder.is_empty());
-    let mut items: Vec<_> = pairs
-        .iter()
-        .map(|pair| {
-            let (text, bounds, elided) = &pair[0];
-            assert_eq!(text, &pair[1].0);
-            assert_eq!(*elided, pair[1].2);
-            (text.clone(), bounds.union(pair[1].1), *elided)
         })
         .collect();
     items.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
@@ -418,7 +407,7 @@ fn long_path_is_elided_without_covering_status_fields_on_a_narrow_window() {
 }
 
 #[test]
-fn every_status_field_is_bold_at_the_body_size_on_standard_and_retina_displays() {
+fn status_fields_use_the_body_font_and_center_vertically_at_both_pixel_densities() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let body = "status body";
     std::fs::write(file.path(), body).unwrap();
@@ -450,38 +439,33 @@ fn every_status_field_is_bold_at_the_body_size_on_standard_and_retina_displays()
             .filter(|run| run.galley.job.text == body)
             .collect();
         assert_eq!(body_runs.len(), 1);
-        let body_size = body_runs[0].galley.job.sections[0].format.font_id.size;
-        let bar = Rect::from_min_max(
-            egui::pos2(0.0, size.y - FALLBACK_STATUS_HEIGHT),
-            size.to_pos2(),
+        let body_font = &body_runs[0].galley.job.sections[0].format.font_id;
+        assert_eq!(body_font, &FontId::monospace(14.0));
+        let bar = Rect::from_min_max(egui::pos2(0.0, size.y - 24.0), size.to_pos2());
+        assert!(
+            output.shapes.iter().any(|item| matches!(&item.shape,
+                egui::Shape::Rect(shape) if shape.rect == bar
+            )),
+            "状态栏应占用底部 24 个逻辑点"
         );
         let status_runs: Vec<_> = runs
             .into_iter()
             .filter(|run| bar.contains(run.galley.rect.translate(run.pos.to_vec2()).center()))
             .collect();
-        assert_eq!(status_runs.len(), 2 * 5);
-        for strokes in status_runs.as_chunks::<2>().0 {
-            assert!(std::sync::Arc::ptr_eq(
-                &strokes[0].galley,
-                &strokes[1].galley
-            ));
-            let shift = (strokes[1].pos - strokes[0].pos) * scale;
-            assert_eq!(shift.y, 0.0);
-            assert!(shift.x >= 1.0 && shift.x == shift.x.round());
-            for run in strokes {
-                let bounds = run.galley.rect.translate(run.pos.to_vec2());
-                assert!(
-                    bar.contains_rect(bounds),
-                    "状态栏文字应完整显示：{}",
+        assert_eq!(status_runs.len(), 5, "五个字段均应只绘制一次");
+        for run in status_runs {
+            let bounds = run.galley.rect.translate(run.pos.to_vec2());
+            let above = bounds.top() - bar.top();
+            let below = bar.bottom() - bounds.bottom();
+            assert!(bar.contains_rect(bounds), "{}", run.galley.job.text);
+            assert!(above >= 2.0 && below >= 2.0, "状态栏文字上下均应留白");
+            assert!((above - below).abs() <= 1.0 / scale, "状态栏文字应居中");
+            for section in &run.galley.job.sections {
+                assert_eq!(
+                    &section.format.font_id, body_font,
+                    "{}",
                     run.galley.job.text
                 );
-                for section in &run.galley.job.sections {
-                    assert_eq!(
-                        section.format.font_id.size, body_size,
-                        "{}",
-                        run.galley.job.text
-                    );
-                }
             }
         }
     }

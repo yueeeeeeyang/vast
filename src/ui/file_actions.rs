@@ -1,17 +1,35 @@
 //! 文件替换和退出共用一次性离开请求。成功写入对应版本后才能自动离开。
 mod encoding;
 
-use std::path::PathBuf;
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
 use eframe::egui;
 use vast::{SaveTask, Session};
 
 use super::{Reader, dialog};
 
+pub(super) const UNTITLED_NAME: &str = "未命名";
+
+fn filename(path: Option<&Path>) -> Cow<'_, str> {
+    path.map_or(Cow::Borrowed(UNTITLED_NAME), |path| {
+        path.file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TitleState {
+    Untitled,
+    Named { dirty: bool },
+}
+
 #[derive(Default)]
 pub(super) struct FileActions {
-    filename: String,
-    title_pending: bool,
+    title: Option<TitleState>,
     pending: Option<Departure>,
     save_before_leaving: bool,
     task: Option<SaveTask>,
@@ -26,20 +44,25 @@ enum Departure {
 }
 
 impl FileActions {
-    pub(super) fn opened(&mut self, filename: String) {
-        *self = Self {
-            filename,
-            title_pending: true,
-            ..Default::default()
-        };
-    }
-
     pub(super) fn has_dialog(&self) -> bool {
         self.pending.is_some()
+    }
+
+    fn cancel_departure(&mut self) {
+        self.pending = None;
+        self.save_before_leaving = false;
+        self.failure = None;
     }
 }
 
 impl Reader {
+    /// 未写盘的空白文档也允许首次保存，离开未编辑过的空白文档则直接放行。
+    pub(super) fn document_needs_save(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.path().is_none() || session.is_dirty())
+    }
+
     /// 请求打开文件时保留当前会话，直到未保存内容得到明确处置。
     pub(super) fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.request_departure(ctx, Departure::Open(path));
@@ -72,22 +95,49 @@ impl Reader {
 
     /// 连续保存合并到最新修改版本；失败仍由发起保存的文档显示原因。
     pub(super) fn save(&mut self, ctx: &egui::Context) {
+        self.save_with_dialog(ctx, || {
+            rfd::FileDialog::new()
+                .set_file_name(UNTITLED_NAME)
+                .save_file()
+        });
+    }
+
+    /// 首次保存才向用户选择路径；取消时恢复当前文档，包括从离开确认发起的保存。
+    pub(super) fn save_with_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        choose_path: impl FnOnce() -> Option<PathBuf>,
+    ) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
         if self.files.task.is_some() {
             self.files.save_again = true;
+            return;
+        }
+        let repaint = ctx.clone();
+        let notify = move || repaint.request_repaint();
+        let result = if session.path().is_none() {
+            let Some(target) = choose_path() else {
+                self.files.cancel_departure();
+                ctx.request_repaint();
+                return;
+            };
+            SaveTask::start_as(session, target, notify)
         } else if session.is_dirty() {
-            self.files.failure = None;
-            match SaveTask::start(session, {
-                let ctx = ctx.clone();
-                move || ctx.request_repaint()
-            }) {
-                Ok(task) => self.files.task = Some(task),
-                Err(error) => self.save_failed(error),
+            SaveTask::start(session, notify)
+        } else {
+            if let Some(reason) = session.read_only_reason() {
+                self.notice = Some(format!("Read-only: {reason}"));
             }
-        } else if let Some(reason) = session.read_only_reason() {
-            self.notice = Some(format!("Read-only: {reason}"));
+            return;
+        };
+        match result {
+            Ok(task) => {
+                self.files.failure = None;
+                self.files.task = Some(task);
+            }
+            Err(error) => self.save_failed(error),
         }
     }
 
@@ -110,6 +160,8 @@ impl Reader {
             && let Some(result) = task.poll(session)
         {
             self.files.task = None;
+            // 本帧已绘制正文和状态栏，下一帧才会使用首次保存后的文件名及语法规则。
+            ctx.request_repaint();
             match result {
                 Err(error) => self.save_failed(error),
                 Ok(()) => {
@@ -134,23 +186,31 @@ impl Reader {
         }
     }
 
-    /// 只在打开结果就绪时更换标题。打开失败返回欢迎页标题，编辑及保存不改动文件名。
+    /// 打开结果就绪或文档离开、回到已保存版本时，才向原生窗口发送新标题。
     pub(super) fn update_title(&mut self, ctx: &egui::Context) {
-        if !self.files.title_pending {
-            return;
-        }
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let title = if session.length().is_some() {
-            self.files.filename.as_str()
-        } else if session.error().is_some() {
-            "Vast"
+        let state = if session.path().is_none() {
+            TitleState::Untitled
+        } else if session.length().is_some() {
+            TitleState::Named {
+                dirty: session.is_dirty(),
+            }
         } else {
             return;
         };
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.into()));
-        self.files.title_pending = false;
+        if self.files.title == Some(state) {
+            return;
+        }
+        let title = match state {
+            TitleState::Untitled | TitleState::Named { dirty: true } => {
+                format!("{}*", filename(session.path()))
+            }
+            TitleState::Named { dirty: false } => filename(session.path()).into_owned(),
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        self.files.title = Some(state);
     }
 
     pub(super) fn confirm_departure(&mut self, ctx: &egui::Context) {
@@ -158,7 +218,9 @@ impl Reader {
             return;
         }
         let busy = self.files.task.is_some();
-        let dirty = self.session.as_ref().is_some_and(Session::is_dirty);
+        // 即使空白草稿的首次保存失败，离开确认也应允许重试该次保存。
+        let needs_save = self.document_needs_save();
+        let filename = filename(self.session.as_ref().and_then(Session::path));
         let mut save = false;
         let mut discard = false;
         let mut cancel = false;
@@ -182,7 +244,7 @@ impl Reader {
                     }
                     let title = if busy {
                         "Saving file…"
-                    } else if dirty {
+                    } else if needs_save {
                         "Save changes?"
                     } else {
                         "File saved"
@@ -195,10 +257,10 @@ impl Reader {
                     );
                 });
                 ui.add(
-                    egui::Label::new(egui::RichText::new(&self.files.filename).size(13.0).weak())
+                    egui::Label::new(egui::RichText::new(filename.as_ref()).size(13.0).weak())
                         .truncate(),
                 )
-                .on_hover_text(&self.files.filename);
+                .on_hover_text(filename.as_ref());
                 if let Some(error) = &self.files.failure {
                     ui.colored_label(visuals.error_fg_color, error);
                 }
@@ -209,14 +271,14 @@ impl Reader {
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
                         if !busy {
-                            if dirty {
+                            if needs_save {
                                 save = dialog::action(ui, "Save", true).clicked();
                             } else {
                                 discard = dialog::action(ui, "Continue", true).clicked();
                             }
                         }
                         cancel = dialog::action(ui, "Cancel", false).clicked();
-                        if dirty && !busy {
+                        if needs_save && !busy {
                             ui.with_layout(
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
@@ -229,9 +291,7 @@ impl Reader {
                 );
             });
         if cancel || dialog.should_close() {
-            self.files.pending = None;
-            self.files.save_before_leaving = false;
-            self.files.failure = None;
+            self.files.cancel_departure();
         } else if save {
             self.files.save_before_leaving = true;
             self.save(ctx);

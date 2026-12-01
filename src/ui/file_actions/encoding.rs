@@ -16,33 +16,36 @@ impl Reader {
     pub(in crate::ui) fn encoding_menu(&mut self, ui: &mut egui::Ui) {
         let Some(session) = &self.session else { return };
         let format = session.file_format();
-        let path = session.path().to_owned();
+        let path = session.path().map(Path::to_owned);
         // UTF-8 文件头也可构成合法 GB 正文，即便已识别到 BOM 也可明确选择 GB 来消解歧义。
-        let can_reopen = !session.is_dirty()
-            && self.files.task.is_none()
-            && format.is_none_or(|f| !f.has_bom || f.encoding == TextEncoding::Utf8);
-        ui.add_enabled_ui(can_reopen, |ui| {
-            ui.menu_button("Reopen with Encoding", |ui| {
-                for encoding in ENCODINGS {
-                    let compatible = format
-                        .is_none_or(|f| !f.has_bom || f.encoding == encoding || encoding.is_gb());
-                    if ui
-                        .add_enabled_ui(compatible, |ui| {
-                            ui.selectable_label(
-                                format.is_some_and(|f| f.encoding == encoding),
-                                encoding.name(),
-                            )
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        egui::Popup::close_all(ui.ctx());
-                        ui.close();
-                        self.load_file(ui.ctx(), path.clone(), Some(encoding));
+        if let Some(source) = &path {
+            let can_reopen = !session.is_dirty()
+                && self.files.task.is_none()
+                && format.is_none_or(|f| !f.has_bom || f.encoding == TextEncoding::Utf8);
+            ui.add_enabled_ui(can_reopen, |ui| {
+                ui.menu_button("Reopen with Encoding", |ui| {
+                    for encoding in ENCODINGS {
+                        let compatible = format.is_none_or(|f| {
+                            !f.has_bom || f.encoding == encoding || encoding.is_gb()
+                        });
+                        if ui
+                            .add_enabled_ui(compatible, |ui| {
+                                ui.selectable_label(
+                                    format.is_some_and(|f| f.encoding == encoding),
+                                    encoding.name(),
+                                )
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            egui::Popup::close_all(ui.ctx());
+                            ui.close();
+                            self.load_file(ui.ctx(), source.clone(), Some(encoding));
+                        }
                     }
-                }
+                });
             });
-        });
+        }
         if let Some(job) = &self.copy_job {
             if ui.button("Cancel Encoded Copy").clicked() {
                 job.cancel();
@@ -53,14 +56,14 @@ impl Reader {
                 for encoding in ENCODINGS {
                     if encoding.is_gb() {
                         if ui.button(format!("{}…", encoding.name())).clicked() {
-                            self.choose_copy_path(ui, &path, encoding, false);
+                            self.choose_copy_path(ui, path.as_deref(), encoding, false);
                         }
                         continue;
                     }
                     ui.menu_button(encoding.name(), |ui| {
                         for (label, bom) in [("With BOM…", true), ("Without BOM…", false)] {
                             if ui.button(label).clicked() {
-                                self.choose_copy_path(ui, &path, encoding, bom);
+                                self.choose_copy_path(ui, path.as_deref(), encoding, bom);
                             }
                         }
                     });
@@ -72,13 +75,13 @@ impl Reader {
     fn choose_copy_path(
         &mut self,
         ui: &mut egui::Ui,
-        source: &Path,
+        source: Option<&Path>,
         encoding: TextEncoding,
         bom: bool,
     ) {
         ui.close();
         let mut dialog = rfd::FileDialog::new().set_title("Save Encoded Copy to a New File");
-        if let Some(parent) = source.parent() {
+        if let Some(parent) = source.and_then(Path::parent) {
             dialog = dialog.set_directory(parent);
         }
         if let Some(target) = dialog.save_file() {

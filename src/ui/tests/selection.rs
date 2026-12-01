@@ -82,6 +82,88 @@ fn assert_clipboard(output: &egui::FullOutput, expected: &str) {
 }
 
 #[test]
+fn find_shortcut_uses_the_original_selected_text_in_editable_and_read_only_views() {
+    let selected = "\t路线e\u{301}";
+    let text = format!("begin{selected} end");
+    for read_only in [false, true] {
+        let (_file, ctx, mut reader) = open(&text, read_only);
+        // 制表符在格中展开为三个空格，反向拖选后查找必须使用原文中的单个制表符。
+        let start = point_on_column(&ctx, &mut reader, "begin   ", 5.1);
+        let end = point_on_column(&ctx, &mut reader, "begin   ", 13.1);
+        drag_primary(&ctx, &mut reader, end, start);
+        let range = 5..5 + selected.len() as u64;
+        await_range(&ctx, &mut reader, range.clone());
+        find_input(
+            &ctx,
+            &mut reader,
+            vec![key_event(Key::F, Modifiers::COMMAND)],
+        );
+        await_find(&ctx, &mut reader, vast::SearchStatus::Found(range));
+        assert!(
+            painted_text(&ctx, &mut reader)
+                .iter()
+                .any(|(label, _)| label == selected)
+        );
+    }
+}
+
+#[test]
+fn find_shortcut_starts_at_the_selected_multiline_occurrence_in_utf16() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let selected = "路\r\n终";
+    let text = format!("one {selected} old\r\ntwo {selected} end");
+    let bytes: Vec<_> = std::iter::once(0xfeff)
+        .chain(text.encode_utf16())
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    std::fs::write(file.path(), bytes).unwrap();
+    let (ctx, mut reader) = open_path(file.path());
+    let start = point_on_column(&ctx, &mut reader, "two ", 4.0);
+    let end = point_on_column(&ctx, &mut reader, " end", 0.0);
+    drag_primary(&ctx, &mut reader, start, end);
+    let offset = 2 * text[..text.rfind(selected).unwrap()].encode_utf16().count() as u64;
+    let range = offset..offset + 2 * selected.encode_utf16().count() as u64;
+    await_range(&ctx, &mut reader, range.clone());
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::F, Modifiers::COMMAND)],
+    );
+    await_find(&ctx, &mut reader, vast::SearchStatus::Found(range));
+    await_counter(&ctx, &mut reader, "2 / 2");
+    // 预填的文字可直接键入替换，再次聚焦查找框后继续使用新查询。
+    find_input(&ctx, &mut reader, vec![Event::Text("end".into())]);
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::F, Modifiers::COMMAND)],
+    );
+    let end = text.encode_utf16().count() as u64 * 2;
+    await_find(&ctx, &mut reader, vast::SearchStatus::Found(end - 6..end));
+}
+
+#[test]
+fn find_shortcut_with_no_selection_opens_an_empty_editable_query() {
+    let (_file, ctx, mut reader) = open("some editable text", false);
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::F, Modifiers::COMMAND)],
+    );
+    assert!(
+        painted_text(&ctx, &mut reader)
+            .iter()
+            .any(|(label, _)| label == "Find")
+    );
+    assert_eq!(
+        reader.session.as_ref().unwrap().search_status(),
+        vast::SearchStatus::Idle
+    );
+    find_input(&ctx, &mut reader, vec![Event::Text("editable".into())]);
+    await_find(&ctx, &mut reader, vast::SearchStatus::Found(5..13));
+}
+
+#[test]
 fn word_and_line_clicks_select_the_same_document_bytes_in_both_modes() {
     let row = "rust alpha_beta next";
     let content = format!("head\r\n{row}\r\nlast");
@@ -156,7 +238,7 @@ fn edge_drag_paints_partial_rows_and_stops_on_release_in_both_modes() {
     for read_only in [false, true] {
         let (_file, ctx, mut reader) = open(&content, read_only);
         let start = point_on_column(&ctx, &mut reader, first, 3.0);
-        let below = egui::pos2(start.x, WINDOW.y - FALLBACK_STATUS_HEIGHT - 1.0);
+        let below = egui::pos2(start.x, WINDOW.y - STATUS_BAR_HEIGHT - 1.0);
         let above = egui::pos2(start.x, -30.0);
         let y_of_first = |output: &egui::FullOutput| {
             output
@@ -206,7 +288,7 @@ fn held_drag_aligns_the_last_row_with_the_bottom_of_the_viewport() {
         .fonts_mut(|fonts| fonts.row_height(&FontId::monospace(FONT_SIZE)))
         .ceil()
         + ROW_PADDING;
-    let view_height = WINDOW.y - FALLBACK_STATUS_HEIGHT;
+    let view_height = WINDOW.y - STATUS_BAR_HEIGHT;
     let start = egui::pos2(130.0, 100.0);
     let below = egui::pos2(start.x, WINDOW.y + row_height * 4.0);
     scroll_frame(
@@ -236,6 +318,7 @@ fn gutter_clicks_leave_the_view_and_selection_in_place_and_wheel_still_scrolls()
     let contents = format!("{row}\n").repeat(120);
     for read_only in [false, true] {
         let (_file, ctx, mut reader) = open(&contents, read_only);
+        reader.show_line_numbers = true;
         reader.navigate(Navigation::Line(40));
         ready(&ctx, &mut reader);
         let text = point_on_column(&ctx, &mut reader, row, 7.0);
@@ -305,7 +388,7 @@ fn holding_and_reversing_a_vertical_drag_scrolls_and_extends_in_both_modes() {
         ready(&ctx, &mut reader);
         let top = position(&reader).0;
         let start = egui::pos2(210.0, 150.0);
-        let below = egui::pos2(start.x, WINDOW.y - FALLBACK_STATUS_HEIGHT - 1.0);
+        let below = egui::pos2(start.x, WINDOW.y - STATUS_BAR_HEIGHT - 1.0);
         let above = egui::pos2(start.x, -28.0);
         scroll_frame(
             &ctx,
@@ -454,6 +537,7 @@ fn a_new_click_cancels_the_pending_selection_of_a_giant_line() {
     file.write_all(b"header\nlong line").unwrap();
     file.as_file().set_len(100_u64 << 30).unwrap();
     let (ctx, mut reader) = open_path(file.path());
+    reader.show_line_numbers = true;
     let first = point_on_column(&ctx, &mut reader, "header", 1.0);
     let height = ctx
         .fonts_mut(|fonts| fonts.row_height(&FontId::monospace(FONT_SIZE)))
@@ -559,4 +643,71 @@ fn copying_an_unindexed_gb_range_leaves_the_ui_free_and_only_delivers_the_latest
             .any(|c| matches!(c, egui::OutputCommand::CopyText(_)))
     );
     assert!(reader.notice.is_none(), "{:?}", reader.notice);
+}
+
+#[test]
+fn oversized_find_selection_keeps_the_field_empty_and_accepts_manual_input() {
+    let needle = "needle";
+    let text = format!("{}\n{needle}", "x".repeat(vast::MAX_QUERY_BYTES));
+    let (_file, ctx, mut reader) = open(&text, false);
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::A, Modifiers::COMMAND)],
+    );
+    assert_eq!(reader.editor.cursor.selection(), 0..text.len() as u64);
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::F, Modifiers::COMMAND)],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let labels = painted_text(&ctx, &mut reader);
+        assert!(labels.iter().all(|(label, _)| label != &text));
+        if labels
+            .iter()
+            .any(|(label, _)| label.contains("选区超过查找上限"))
+        {
+            assert!(labels.iter().any(|(label, _)| label == "Find"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "超长选区未显示查找上限提示");
+        thread::sleep(Duration::from_millis(1));
+    }
+    find_input(&ctx, &mut reader, vec![Event::Text(needle.into())]);
+    let end = text.len() as u64;
+    await_find(
+        &ctx,
+        &mut reader,
+        vast::SearchStatus::Found(end - needle.len() as u64..end),
+    );
+    assert!(
+        painted_text(&ctx, &mut reader)
+            .iter()
+            .all(|(label, _)| !label.contains("选区超过查找上限"))
+    );
+}
+
+#[test]
+fn typing_in_the_same_frame_as_find_overrides_the_selection() {
+    let (_file, ctx, mut reader) = open("chosen manual", true);
+    let start = point_on_column(&ctx, &mut reader, "chosen manual", 0.2);
+    let end = point_on_column(&ctx, &mut reader, "chosen manual", 6.2);
+    drag_primary(&ctx, &mut reader, start, end);
+    await_range(&ctx, &mut reader, 0..6);
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![
+            key_event(Key::F, Modifiers::COMMAND),
+            Event::Text("manual".into()),
+        ],
+    );
+    await_find(&ctx, &mut reader, vast::SearchStatus::Found(7..13));
+    assert!(
+        painted_text(&ctx, &mut reader)
+            .iter()
+            .any(|(label, _)| label == "manual")
+    );
 }

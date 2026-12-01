@@ -3,27 +3,72 @@ use std::{ops::Range, sync::Arc};
 use eframe::egui::{Color32, FontId, Galley, Painter, Pos2, TextFormat, Visuals, text::LayoutJob};
 use vast::{DocumentOffset, Row, SyntaxKind, SyntaxSpan, WindowOffset, display_columns};
 
+/// 选区和搜索底纹都是蓝色，浅色模式加深注释，暗色模式提亮注释。
+fn marked_comment_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(0xca, 0xce, 0xd4)
+    } else {
+        Color32::from_rgb(0x2d, 0x3a, 0x31)
+    }
+}
+
 /// 词元只决定字体颜色。选区、搜索和输入法仍使用视口原有的格坐标与图层。
 pub(super) struct RowInk<'a> {
     row: &'a Row,
     spans: &'a [SyntaxSpan],
-    plain: Color32,
+    pub(super) plain: Color32,
     dark: bool,
+    marked_bytes: Range<usize>,
+    marked_preview: bool,
 }
 
 impl<'a> RowInk<'a> {
-    pub(super) fn new(row: &'a Row, spans: &'a [SyntaxSpan], visuals: &Visuals) -> Self {
+    pub(super) fn new(
+        row: &'a Row,
+        spans: &'a [SyntaxSpan],
+        visuals: &Visuals,
+        marked_columns: Option<Range<usize>>,
+    ) -> Self {
+        let plain = editor_text_color(visuals);
         let spans = if spans.is_empty() {
             spans
         } else {
             overlapping(spans, row.visible_document_range())
         };
+        let (marked_bytes, marked_preview) = marked_columns
+            .filter(|columns| !columns.is_empty() && !spans.is_empty())
+            .map_or((0..0, false), |columns| marked_glyphs(&row.text, columns));
         Self {
             row,
             spans,
-            plain: visuals.text_color(),
+            plain,
             dark: visuals.dark_mode,
+            marked_bytes,
+            marked_preview,
         }
+    }
+
+    /// 只调整蓝色底纹内的注释，词元两端仍使用编辑区的注释色。
+    fn ink_sections(
+        &self,
+        kind: SyntaxKind,
+        bytes: Range<usize>,
+    ) -> impl Iterator<Item = (Range<usize>, Color32)> {
+        let color = syntax_color(kind, self.dark);
+        let start = self.marked_bytes.start.max(bytes.start);
+        let end = self.marked_bytes.end.min(bytes.end);
+        let (start, end) = if kind == SyntaxKind::Comment && start < end {
+            (start, end)
+        } else {
+            (bytes.end, bytes.end)
+        };
+        [
+            (bytes.start..start, color),
+            (start..end, marked_comment_color(self.dark)),
+            (end..bytes.end, color),
+        ]
+        .into_iter()
+        .filter(|(range, _)| !range.is_empty())
     }
 
     /// 将一个已确定网格位置的片段交给 egui。即使颜色在片段内变化，字形仍共用一次排版。
@@ -44,8 +89,12 @@ impl<'a> RowInk<'a> {
         let Some(first) = spans.first() else {
             return uniform(self.plain);
         };
-        if first.range.start <= source.start && first.range.end >= source.end {
-            return uniform(syntax_color(first.kind, self.dark));
+        if first.range.start <= source.start
+            && first.range.end >= source.end
+            && let Some((range, color)) = self.ink_sections(first.kind, run.clone()).next()
+            && range == run
+        {
+            return uniform(color);
         }
 
         let mut job = LayoutJob {
@@ -72,7 +121,9 @@ impl<'a> RowInk<'a> {
                 .window_offset(DocumentOffset(span.range.end.min(source.end)));
             if let (Some(start), Some(end)) = (start, end) {
                 append(cursor..start.0, self.plain);
-                append(start.0..end.0, syntax_color(span.kind, self.dark));
+                for (bytes, color) in self.ink_sections(span.kind, start.0..end.0) {
+                    append(bytes, color);
+                }
                 cursor = end.0;
             }
         }
@@ -87,7 +138,11 @@ impl<'a> RowInk<'a> {
         };
         let preview_end = self.row.visible_document_range().end;
         if last.range.end >= preview_end {
-            syntax_color(last.kind, self.dark)
+            if last.kind == SyntaxKind::Comment && self.marked_preview {
+                marked_comment_color(self.dark)
+            } else {
+                syntax_color(last.kind, self.dark)
+            }
         } else {
             self.plain
         }
@@ -127,6 +182,33 @@ impl<'a> RowInk<'a> {
     }
 }
 
+/// 复用底纹的显示列，宽字符及其组合符一起着色，片段右侧的预览字形单独绘制。
+fn marked_glyphs(text: &str, columns: Range<usize>) -> (Range<usize>, bool) {
+    let len = text.len();
+    if text.is_ascii() {
+        return (
+            columns.start.min(len)..columns.end.min(len),
+            columns.end > len,
+        );
+    }
+    let mut column = 0;
+    let mut start = if columns.start == 0 { 0 } else { len };
+    for (at, glyph) in text.char_indices() {
+        let width = display_columns(glyph);
+        if width == 0 {
+            continue;
+        }
+        if column >= columns.end {
+            return (start..at, false);
+        }
+        column += width;
+        if start == len && column > columns.start {
+            start = at;
+        }
+    }
+    (start..len, columns.end > column)
+}
+
 /// 高亮结果按文档字节有序，横向远跳时可直接定位屏内词元。
 fn overlapping(spans: &[SyntaxSpan], range: Range<u64>) -> &[SyntaxSpan] {
     let first = spans.partition_point(|span| span.range.end <= range.start);
@@ -134,19 +216,51 @@ fn overlapping(spans: &[SyntaxSpan], range: Range<u64>) -> &[SyntaxSpan] {
     &remaining[..remaining.partition_point(|span| span.range.start < range.end)]
 }
 
-/// 参考 egui 代码示例的 Mocha 深色和 Solarized 浅色，分别调整词元明度以兼顾正文和选区底色。
+/// 正文墨色只跟随主题，切换高亮及等待后台着色时保持一致。
+pub(super) fn editor_text_color(visuals: &Visuals) -> Color32 {
+    if visuals.dark_mode {
+        Color32::from_rgb(0xe8, 0xeb, 0xf0)
+    } else {
+        Color32::from_gray(0x10)
+    }
+}
+
+/// 浅色主题用不同色相区分名称，明度同时适配编辑区和蓝色选区的底色。
 fn syntax_color(kind: SyntaxKind, dark: bool) -> Color32 {
     use SyntaxKind::*;
     let (light_ink, dark_ink) = match kind {
-        Keyword => ([0x58, 0x36, 0x84], [0xe2, 0xc4, 0xff]),
-        String => ([0x37, 0x58, 0x17], [0xc9, 0xdd, 0x9f]),
-        Number => ([0x87, 0x3b, 0x02], [0xff, 0xd2, 0x96]),
-        Comment => ([0x47, 0x53, 0x5e], [0xc9, 0xcb, 0xd0]),
-        Literal => ([0x8b, 0x21, 0x48], [0xff, 0xbd, 0xc5]),
-        Type => ([0x00, 0x54, 0x51], [0x94, 0xe3, 0xd5]),
-        Property => ([0x16, 0x4d, 0x75], [0xad, 0xda, 0xff]),
-        Function => ([0x67, 0x4a, 0x00], [0xea, 0xe8, 0x8b]),
+        Keyword => ([0x5b, 0x00, 0x80], [0xe2, 0xc4, 0xff]),
+        String => ([0x07, 0x3d, 0x00], [0xc9, 0xdd, 0x9f]),
+        Number => ([0x60, 0x22, 0x00], [0xff, 0xd2, 0x96]),
+        Comment => ([0x41, 0x56, 0x48], [0x94, 0xa1, 0xae]),
+        Literal => ([0x73, 0x00, 0x18], [0xff, 0xbd, 0xc5]),
+        Type => ([0x00, 0x3b, 0x49], [0x94, 0xe3, 0xd5]),
+        Property => ([0x68, 0x00, 0x55], [0xad, 0xda, 0xff]),
+        Function => ([0x00, 0x24, 0x9e], [0xea, 0xe8, 0x8b]),
     };
     let [r, g, b] = if dark { dark_ink } else { light_ink };
     Color32::from_rgb(r, g, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marked_columns_include_whole_glyphs_and_the_clipped_right_edge() {
+        let text = "a界e\u{301}z";
+        for (columns, glyphs, preview) in [
+            (0..1, "a", false),
+            (2..3, "界", false),
+            (3..4, "e\u{301}", false),
+            (4..5, "z", false),
+            (4..6, "z", true),
+            (5..6, "", true),
+        ] {
+            let (bytes, marked_preview) = marked_glyphs(text, columns);
+            assert_eq!((&text[bytes], marked_preview), (glyphs, preview));
+        }
+        assert_eq!(marked_glyphs("abc", 2..3), (2..3, false));
+        assert_eq!(marked_glyphs("abc", 2..4), (2..3, true));
+    }
 }
