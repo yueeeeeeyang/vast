@@ -1,21 +1,68 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod ui;
 mod window;
 
+#[cfg(target_os = "macos")]
+mod macos_documents;
+#[cfg(not(target_os = "macos"))]
 use std::path::PathBuf;
 
 use eframe::egui;
 use window::COMPACT_WINDOW;
 
-/// 启动桌面窗口。首个命令行参数可指定初始文件，图形后端初始化失败时返回错误。
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/vast.png");
+
+/// 构建原生视口，内嵌图标使应用从任意工作目录启动时都能使用同一资源。
+fn application_viewport(icon_png: &[u8]) -> Result<egui::ViewportBuilder, image::ImageError> {
+    let icon = eframe::icon_data::from_png_bytes(icon_png)?;
+    Ok(egui::ViewportBuilder::default()
+        .with_min_inner_size(COMPACT_WINDOW)
+        .with_icon(icon))
+}
+
+/// 启动桌面窗口。首个命令行参数可指定初始文件，图标或图形后端初始化失败时返回错误。
 fn main() -> eframe::Result {
-    let initial_file = std::env::args_os().nth(1).map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let documents = macos_documents::Documents::watch()?;
+    #[cfg(target_os = "macos")]
+    let initial_file = || documents.initial_file();
+    #[cfg(not(target_os = "macos"))]
+    let initial_file = || std::env::args_os().nth(1).map(PathBuf::from);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_min_inner_size(COMPACT_WINDOW),
+        viewport: application_viewport(APP_ICON_PNG).map_err(|error| {
+            eframe::Error::AppCreation(format!("无法加载 Vast 应用图标：{error}").into())
+        })?,
         ..Default::default()
     };
     eframe::run_native(
         "Vast",
         options,
-        Box::new(move |creation| Ok(Box::new(ui::Reader::new(&creation.egui_ctx, initial_file)))),
+        Box::new(|creation| {
+            Ok(Box::new(ui::Reader::new(
+                &creation.egui_ctx,
+                initial_file(),
+            )))
+        }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_viewport_uses_the_embedded_icon() {
+        let icon = application_viewport(APP_ICON_PNG).unwrap().icon.unwrap();
+        assert_eq!(icon.width, icon.height);
+        let (pixels, remainder) = icon.rgba.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        assert!(pixels.iter().any(|pixel| pixel[3] > 0));
+        assert_eq!(pixels[0][3], 0);
+    }
+
+    #[test]
+    fn native_viewport_rejects_a_truncated_icon() {
+        assert!(application_viewport(&APP_ICON_PNG[..8]).is_err());
+    }
 }

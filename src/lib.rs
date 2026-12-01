@@ -21,7 +21,8 @@ pub use position::{DocumentOffset, WindowOffset};
 pub use save::SaveTask;
 pub use search::{MAX_QUERY_BYTES, SearchCounts, SearchOptions, SearchStatus};
 pub use session::{
-    CaretPositionTask, IndexProgress, Navigation, SelectionTask, SelectionUnit, Session,
+    CaretPositionTask, IndexProgress, MarkdownSource, Navigation, SelectionTask, SelectionUnit,
+    Session,
 };
 pub use transcode::TranscodeTask;
 pub use viewport::{Row, View};

@@ -1,8 +1,10 @@
 mod caret_position;
 mod editing;
 mod highlighting;
+mod markdown_source;
 mod selection;
 pub use caret_position::CaretPositionTask;
+pub use markdown_source::MarkdownSource;
 pub use selection::{SelectionTask, SelectionUnit};
 
 use std::{
@@ -25,7 +27,7 @@ use crate::{
     position::SourceOffset,
     search::{SearchCounts, SearchOptions, SearchStatus, SearchWorker},
     storage::Source,
-    viewport::{HorizontalLayout, View, load_exact_view, load_view, move_rows},
+    viewport::{HorizontalLayout, View, WrappedLayout, load_exact_view, load_view, move_rows},
 };
 
 const INDEX_WAKE_INTERVAL: Duration = Duration::from_millis(32);
@@ -73,10 +75,11 @@ struct Request {
     column_delta: i64,
     rows: usize,
     columns: usize,
+    word_wrap: bool,
 }
 
 impl Request {
-    fn new(serial: u64, rows: usize, columns: usize) -> Self {
+    fn new(serial: u64, rows: usize, columns: usize, word_wrap: bool) -> Self {
         Self {
             serial,
             target: None,
@@ -85,6 +88,7 @@ impl Request {
             column_delta: 0,
             rows,
             columns,
+            word_wrap,
         }
     }
 
@@ -127,6 +131,13 @@ impl Request {
             && self.column_delta == 0
             && self.column_origin == ColumnOrigin::Current;
         if self.target.is_some() || (waiting.target.is_some() && !refresh) {
+            return;
+        }
+        if self.word_wrap != waiting.word_wrap {
+            // 重排仍指向等待索引的逻辑行或字节，但旧布局的横移和行步数不能换算。
+            if let Some(target) = waiting.target {
+                self.push(target);
+            }
             return;
         }
         self.target = waiting.target;
@@ -215,6 +226,7 @@ pub struct Session {
     saved_revision: Option<u64>,
     dimensions: (usize, usize),
     edit_anchor: u64,
+    word_wrap: bool,
     pub(crate) save_in_progress: Arc<AtomicBool>,
 }
 
@@ -255,7 +267,7 @@ impl Session {
         };
         let shared = Arc::new(Shared {
             mailbox: Mutex::new(Mailbox {
-                request: Some(Request::new(0, 48, 120)),
+                request: Some(Request::new(0, 48, 120, false)),
                 ..Default::default()
             }),
             changed: Condvar::new(),
@@ -302,10 +314,30 @@ impl Session {
             saved_revision: Some(0),
             dimensions: (48, 120),
             edit_anchor: 0,
+            word_wrap: false,
             save_in_progress: Arc::default(),
         };
         session.set_highlight_enabled(true);
         Ok(session)
+    }
+
+    /// 返回当前视口是否按窗口宽度软换行。
+    pub fn word_wrap(&self) -> bool {
+        self.word_wrap
+    }
+
+    /// 切换软换行后以当前可见的首字节重新排版，文档内容和编辑历史不参与变化。
+    pub fn set_word_wrap(&mut self, enabled: bool) {
+        if self.word_wrap != enabled {
+            self.word_wrap = enabled;
+            let target = self
+                .view
+                .as_ref()
+                .filter(|_| !self.loading)
+                .and_then(|view| view.rows.first())
+                .map_or(Navigation::Refresh, |row| Navigation::Byte(row.start));
+            self.navigate(target, self.dimensions.0, self.dimensions.1);
+        }
     }
 
     /// 提交导航目标和视口尺寸，合并未执行的请求。调用线程只更新邮箱。
@@ -339,7 +371,14 @@ impl Session {
         let mut mailbox = self.shared.mailbox.lock().expect("请求邮箱已损坏");
         let request = mailbox
             .request
-            .get_or_insert_with(|| Request::new(self.serial, rows, columns));
+            .get_or_insert_with(|| Request::new(self.serial, rows, columns, self.word_wrap));
+        if request.word_wrap != self.word_wrap {
+            let previous = std::mem::replace(
+                request,
+                Request::new(self.serial, rows, columns, self.word_wrap),
+            );
+            request.merge_waiting(previous);
+        }
         request.serial = self.serial;
         request.rows = rows;
         request.columns = columns;
@@ -594,7 +633,7 @@ fn project_columns(
     }
     layout.project(cache, view, target, request.columns)?;
     Ok(view.horizontal_pending.then(|| {
-        let mut retry = Request::new(request.serial, request.rows, request.columns);
+        let mut retry = Request::new(request.serial, request.rows, request.columns, false);
         retry.column_origin = target.map_or(ColumnOrigin::Anchor, ColumnOrigin::Column);
         retry
     }))
@@ -738,6 +777,7 @@ impl Shared {
         let mut cache = PageCache::new(document.clone());
         let mut anchor = 0;
         let mut horizontal = HorizontalLayout::default();
+        let mut wrapped = WrappedLayout::default();
         let mut column = 0;
         let mut pending_request: Option<Request> = None;
         let mut known_line = None;
@@ -776,6 +816,7 @@ impl Shared {
                 document = replacement;
                 cache = PageCache::new(document.clone());
                 horizontal = HorizontalLayout::default();
+                wrapped = WrappedLayout::default();
                 anchor = 0;
                 known_line = None;
                 opening_line_sample = None;
@@ -795,11 +836,17 @@ impl Shared {
                 }
                 (next, pending) => next.or(pending),
             };
-            if let Some(request) = request {
+            if let Some(mut request) = request {
+                // 大幅滚动按屏内行数预算分批，新导航可在两批之间取代旧目标。
+                let total_delta = request.row_delta;
+                if request.word_wrap {
+                    let batch = crate::viewport::visible_row_count(usize::MAX) as i32;
+                    request.row_delta = total_delta.clamp(-batch, batch);
+                }
                 // 输入越界是可恢复错误，源文件或 I/O 错误则使整份快照失效。
                 let build = (|| -> io::Result<Option<View>> {
                     let Some(mut view) =
-                        self.build_view(&document, &mut cache, anchor, &request)?
+                        self.build_view(&document, &mut cache, &mut wrapped, anchor, &request)?
                     else {
                         return Ok(None);
                     };
@@ -821,10 +868,16 @@ impl Shared {
                     };
                     // 长行的下一行可能超出局部探测范围。已知位置直接补屏，
                     // 前缀尚未扫到时先交付可读部分，继续对同一视口渐进补齐。
-                    if self.fill_indexed_rows(&document, &mut cache, &mut view, &request)? {
+                    if !request.word_wrap
+                        && self.fill_indexed_rows(&document, &mut cache, &mut view, &request)?
+                    {
                         retry_after = Some(scanned);
-                        pending_request =
-                            Some(Request::new(request.serial, request.rows, request.columns));
+                        pending_request = Some(Request::new(
+                            request.serial,
+                            request.rows,
+                            request.columns,
+                            false,
+                        ));
                     }
                     if anchor == 0 {
                         // 首屏通常比文件末尾的残余几行更有代表性，复用它无需额外读盘。
@@ -835,8 +888,14 @@ impl Shared {
                             opening_line_sample.or_else(|| view.line_sample()),
                         )?;
                     }
-                    if let Some(retry) =
-                        project_columns(&mut horizontal, &mut cache, &mut view, &request, column)?
+                    if !request.word_wrap
+                        && let Some(retry) = project_columns(
+                            &mut horizontal,
+                            &mut cache,
+                            &mut view,
+                            &request,
+                            column,
+                        )?
                     {
                         pending_request = Some(retry);
                         retry_after = None;
@@ -844,7 +903,20 @@ impl Shared {
                     column = view.horizontal_offset;
                     Ok(Some(view))
                 })();
+                let mut remaining_scroll = None;
                 let reply = match build {
+                    Ok(Some(view))
+                        if total_delta != request.row_delta
+                            && (view.anchor != anchor || request.target.is_some()) =>
+                    {
+                        anchor = view.anchor;
+                        let mut rest =
+                            Request::new(request.serial, request.rows, request.columns, true);
+                        rest.row_delta = total_delta - request.row_delta;
+                        remaining_scroll = Some(rest);
+                        retry_after = None;
+                        None
+                    }
                     Ok(Some(view)) => {
                         anchor = view.anchor;
                         Some(Ok(view))
@@ -871,7 +943,8 @@ impl Shared {
                         Some((request.serial, reply));
                     (self.notify)();
                 } else {
-                    pending_request = Some(request);
+                    request.row_delta = total_delta;
+                    pending_request = remaining_scroll.or(Some(request));
                 }
             }
             if let Some(snapshot) = index_to_start.take() {
@@ -924,6 +997,7 @@ impl Shared {
         &self,
         document: &Document,
         cache: &mut PageCache,
+        wrapped: &mut WrappedLayout,
         current: u64,
         request: &Request,
     ) -> io::Result<Option<View>> {
@@ -947,16 +1021,30 @@ impl Shared {
                 ));
             }
             Some(Navigation::Byte(offset) | Navigation::CenterByte(offset)) => offset,
+            Some(Navigation::ScrollToByte(offset)) if request.word_wrap => offset,
             Some(Navigation::ScrollToByte(offset)) => {
                 crate::viewport::scroll_anchor(cache, offset)?
             }
             _ => current,
         };
         document.validate()?;
-        if matches!(
+        let centered = matches!(
             request.target,
             Some(Navigation::CenterByte(_) | Navigation::CenterLine(_))
-        ) {
+        );
+        if request.word_wrap {
+            return wrapped
+                .load(
+                    cache,
+                    anchor,
+                    request.row_delta,
+                    request.rows,
+                    request.columns,
+                    centered,
+                )
+                .map(Some);
+        }
+        if centered {
             let target = crate::viewport::aligned(cache, anchor)?;
             let above = crate::viewport::rows_above_target(cache, target, request.rows)?;
             anchor = if above == 0 {
@@ -1008,16 +1096,28 @@ mod tests {
 
     #[test]
     fn relative_scroll_keeps_unfinished_steps_and_an_absolute_jump_supersedes_them() {
-        let mut first = Request::new(1, 12, 60);
+        let mut first = Request::new(1, 12, 60, false);
         first.push(Navigation::Rows(1));
-        let mut next = Request::new(2, 12, 60);
+        let mut next = Request::new(2, 12, 60, false);
         next.push(Navigation::Rows(3));
         next.merge_waiting(first);
         assert_eq!(next.row_delta, 4);
-        let mut jump = Request::new(3, 12, 60);
+        let mut jump = Request::new(3, 12, 60, false);
         jump.push(Navigation::Byte(400));
         jump.merge_waiting(next);
         assert_eq!(jump.target, Some(Navigation::Byte(400)));
         assert_eq!(jump.row_delta, 0);
+    }
+
+    #[test]
+    fn switching_wrap_keeps_pending_line_targets_and_discards_old_scroll_units() {
+        let mut pending = Request::new(1, 12, 60, false);
+        pending.push(Navigation::CenterLine(900));
+        pending.push(Navigation::Rows(5));
+        let mut reflow = Request::new(2, 12, 60, true);
+        reflow.merge_waiting(pending);
+        assert_eq!(reflow.target, Some(Navigation::CenterLine(900)));
+        assert_eq!(reflow.row_delta, 0);
+        assert!(reflow.word_wrap);
     }
 }

@@ -10,13 +10,36 @@ Vast 是用 Rust 和 egui 编写的本地文本编辑器。支持 UTF-8、UTF-16
 cargo run --release --locked
 ```
 
-直接启动会打开一个可立即输入的空白文档，标题为 `未命名*`。首次按 Ctrl+S（macOS 上为 ⌘S）时选择文件名和位置。取消保存会保留草稿。空白草稿未改动时可直接关闭。
+直接启动会打开一个可立即输入的空白文档，标题为 `Untitled*`。首次按 Ctrl+S（macOS 上为 ⌘S）时选择文件名和位置。取消保存会保留草稿。空白草稿未改动时可直接关闭。
 
 也可以在命令行指定文件。
 
 ```sh
 cargo run --release --locked -- "/path/to/large-file.txt"
 ```
+
+## 一键打包 macOS 和 Windows
+
+在装有 Rust、Xcode 命令行工具和 Homebrew 的 Mac 上，在项目目录运行：
+
+```sh
+./package.sh
+```
+
+脚本从当前工作区源码构建，使用 `Cargo.toml` 中的版本和 `Cargo.lock` 锁定的依赖。首次运行需要联网下载缺少的 Rust 编译目标、LLVM、cargo-xwin、Windows SDK、NSIS 和 7-Zip。后续运行会复用工具链缓存。两份安装包都构建成功并通过解包校验后才更新输出目录。
+
+| 安装包 | 安装后右键打开文件 |
+|---|---|
+| `target/installer/Vast.pkg`（Apple Silicon 和 Intel 通用） | 安装后，在 Finder 中选择 **快速操作 → 使用 Vast 打开**，也可以使用 **打开方式 → Vast**。 |
+| `target/installer/Vast-Setup-x64.exe`（Windows x64） | 安装后，在资源管理器中选择 **使用 Vast 打开**。Windows 11 的经典菜单入口位于 **显示更多选项**。 |
+
+两份安装包都需要管理员权限，右键入口对该电脑上的所有用户生效。已经有默认打开程序的文件会保留原关联。支持所有普通文件，包括可高亮的源码、`.log` 和无扩展名的 `README`。多选时每个文件单独开窗。
+
+在 Mac 上，安装到当前系统后，安装器会将 `/Applications/Vast.app` 固定到当前登录用户的 Dock。安装完成即可点击 Vast 图标直接打开编辑窗口，退出后图标仍会保留。覆盖安装会把旧的 `vast-editor`（显示为 `exec`）固定项原位替换为 Vast。升级前请先保存文档并退出旧版。需要移除固定项时，可将 Vast 图标拖出 Dock。
+
+默认构建的 Mac 应用采用临时签名，安装包没有发行者签名。可以用 `VAST_MAC_APP_IDENTITY` 和 `VAST_MAC_INSTALLER_IDENTITY` 分别指定已配置的 Developer ID Application 和 Installer 证书。脚本不包含 Apple 公证和 Windows 签名步骤。
+
+升级时直接运行新版安装包。以前运行过开发版 Finder 快速操作脚本的用户，可将个人目录里的 `~/Library/Services/Open in Vast.workflow` 移到废纸篓，以免与系统入口重名。卸载 macOS 版时移除 `/Applications/Vast.app` 和 `/Library/Services/Open in Vast.workflow`。Windows 版可在“设置 → 应用”中卸载。需要回到旧版时，卸载后运行保留的旧版安装包。
 
 ## 编辑与保存
 
@@ -43,6 +66,8 @@ GBK 适用于常见 Windows 中文文件，支持单、双字节字符和单字�
 | 操作 | 用法 |
 |---|---|
 | 打开 | 按 Ctrl+O（macOS 为 ⌘O）选择文件，或将文件拖入窗口。也可以通过右键菜单打开文件。 |
+| 新建窗口 | 在正文右键菜单选择 **New Window**，打开独立的空白编辑窗口。 |
+| 自动换行 | 在正文右键菜单勾选 **Word Wrap**，长行会按当前窗口或 Markdown 源码分栏的宽度折行显示。新窗口默认不勾选。保存时保留文件原有的换行。 |
 | 纵向浏览 | 使用滚轮、触控板或 Page Up / Page Down。在只读视图中也可用上下方向键滚动，编辑正文时方向键移动光标。 |
 | 横向浏览 | 拖动底部滑块、用触控板横滑，或按住 Shift 滚动滚轮。在只读视图中也可使用左右方向键。 |
 | 粗略定位 | 拖动右侧滑块定位。行索引完成后，滑块按逻辑行号等距定位。索引建立期间可先按字节比例远跳。只读视图中 Home / End 跳到文件开头或结尾。 |
@@ -65,7 +90,20 @@ GBK 适用于常见 Windows 中文文件，支持单、双字节字符和单字�
 
 打开文件后，底部状态栏左侧显示完整路径。窗口较窄时可悬停查看省略的路径。状态栏与正文共用 14 点常规等宽字体，栏高为 24 个逻辑点，文字垂直居中。状态栏沿用英文，右侧依次显示 `Editable` 或 `Read-only`、当前编码及 BOM、换行格式、光标的行和列（如 `Ln 12  Col 4`）。悬停在 `Read-only` 上可查看原因。列数从 1 开始，按正文显示格计数。滚动保留光标位置，拖选时显示活动端。大文件的换行检测复用后台行索引，遇到多种行尾时显示 `Mixed`。远跳时已估算的行号带有 `≈`，待确定的坐标显示为 `—`，随后自动更新。
 
-应用使用系统中文字体。需要指定字体时，将环境变量 `VAST_CJK_FONT` 设为可读的本地中文字体文件路径。
+正文、行号和状态栏的英文与代码默认使用 Fira Code Regular。中文默认使用等距更纱黑体简体中文版（Sarasa Mono SC Regular），Markdown 阅读视图也使用这款中文字体。两款字体均内置于 Vast，安装后可直接离线使用。设置 `VAST_CJK_FONT` 可优先使用指定的本地中文字体，取消该设置即可恢复默认。[Fira Code 许可证](assets/fonts/OFL.txt) · [更纱黑体 v1.0.44](https://github.com/be5invis/Sarasa-Gothic/releases/tag/v1.0.44) · [更纱黑体许可证](assets/fonts/Sarasa-OFL.txt)
+
+## Markdown 阅读与分栏编辑
+
+打开 `.md` 文件后，默认显示源码。正文右键菜单顶部提供两个选项。
+
+- **Reading Mode** 以只读方式排版整篇文档，可滚动阅读标题、段落、引用、嵌套列表、代码块、链接和图片，以及表格、任务列表、删除线和脚注。
+- **Split Editor** 在左侧编辑源码，右侧预览当前内容。修改、撤销和重做都会更新预览，无需先保存。拖动中间的分隔线可调整左右栏的宽度比例，两栏可独立滚动。
+
+阅读区沿用编辑器的矩形悬浮滑块。鼠标移入时只显示可滚动方向的滑块，拖动时移出仍保持可见。
+
+再次点击已勾选的选项即可回到源码。切换模式会保留未保存的修改。源码查找、行号和字节跳转可在源码视图或分栏左侧使用。
+
+预览按 CommonMark 解析，文末定义的引用链接也可在前文使用。相对图片路径以当前文档所在目录为准。内嵌 HTML 以文本、格式、链接和图片等文档内容呈现，脚本与页面样式表会被忽略。预览大文件时，完整解析所需内存随文档大小增长。
 
 ## 语法高亮
 
@@ -98,6 +136,14 @@ cargo fmt --all -- --check
 cargo check --all-targets --locked
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
+```
+
+在 macOS 上可单独验证打包脚本和 Dock 固定项。Finder 集成测试使用已构建的 `target/installer/Vast.pkg`，请先生成安装包。
+
+```sh
+python3 -B tests/test_package_sh.py
+python3 -B macos/test_dock.py
+python3 -B macos/test_launcher.py
 ```
 
 常规测试包含 200 GiB 稀疏文件的大偏移寻址。以下发布构建测试单独测量十亿个换行符的索引和 egui 无头滚动，分别临时写入约 1 GB 和 512 MiB 数据。

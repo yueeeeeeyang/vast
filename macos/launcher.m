@@ -1,0 +1,125 @@
+#import <AppKit/AppKit.h>
+#import <CoreServices/CoreServices.h>
+
+// 每个进程只拥有一个编辑窗口，首份文档在 eframe 创建窗口时交付。
+@interface VastDocumentEvents : NSObject
+@property(nonatomic, copy) NSString *initialPath;
+@property(nonatomic) BOOL windowCreated;
+@end
+
+// 空参数启动独立草稿；已有文件作为单个绝对路径传入，以保留空格和换行。
+static void launchEditorWindow(NSBundle *bundle, NSString *path) {
+    NSArray<NSString *> *arguments = path ? @[[NSURL fileURLWithPath:path].absoluteURL.path] : @[];
+    void (^reportFailure)(NSError *) = ^(NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.messageText = @"无法打开新的 Vast 窗口";
+            alert.informativeText = path ? [NSString stringWithFormat:@"%@\n%@", path, error.localizedDescription]
+                                         : error.localizedDescription;
+            [alert runModal];
+        });
+    };
+    if ([bundle.bundleURL.pathExtension.lowercaseString isEqualToString:@"app"]) {
+        NSWorkspaceOpenConfiguration *configuration = NSWorkspaceOpenConfiguration.configuration;
+        configuration.createsNewApplicationInstance = YES;
+        configuration.arguments = arguments;
+        [NSWorkspace.sharedWorkspace openApplicationAtURL:bundle.bundleURL configuration:configuration
+                                       completionHandler:^(__unused NSRunningApplication *application, NSError *error) {
+            if (error) {
+                reportFailure(error);
+            }
+        }];
+    } else {
+        // cargo run 没有应用包可交给 Launch Services，直接复用当前可执行文件。
+        NSTask *editor = [[NSTask alloc] init];
+        editor.executableURL = bundle.executableURL;
+        editor.arguments = arguments;
+        NSError *error = nil;
+        if (![editor launchAndReturnError:&error]) {
+            reportFailure(error);
+        }
+    }
+}
+
+// 菜单和 Finder 共用同一启动方式，确保新增窗口也使用当前应用包的身份。
+void vast_open_new_window(void) {
+    launchEditorWindow(NSBundle.mainBundle, nil);
+}
+
+@implementation VastDocumentEvents
+
+// Finder 首个文档在主窗口创建时交付，后续文档使用独立窗口。
+- (void)openPath:(NSString *)path {
+    if (!self.windowCreated && !self.initialPath) {
+        self.initialPath = path;
+    } else {
+        launchEditorWindow(NSBundle.mainBundle, path);
+    }
+}
+
+// Finder 冷启动和运行中均使用同一种打开文档事件，先校验整个列表，再分发各窗口。
+- (void)openDocuments:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
+    NSAppleEventDescriptor *files = [event paramDescriptorForKeyword:keyDirectObject];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (NSInteger index = 1; index <= files.numberOfItems; index++) {
+        NSURL *url = [files descriptorAtIndex:index].fileURLValue;
+        if (!url.isFileURL || !url.path.length) {
+            [reply setParamDescriptor:[NSAppleEventDescriptor descriptorWithInt32:errAEWrongDataType]
+                           forKeyword:keyErrorNumber];
+            return;
+        }
+        [paths addObject:url.path];
+    }
+    if (paths.count == 0) {
+        [reply setParamDescriptor:[NSAppleEventDescriptor descriptorWithInt32:errAEParamMissed]
+                       forKeyword:keyErrorNumber];
+        return;
+    }
+    for (NSString *path in paths) {
+        [self openPath:path];
+    }
+}
+
+// winit 自己持有 NSApplicationDelegate；只接管系统的打开文档事件，保留其窗口与退出回调。
+- (void)willFinishLaunching:(NSNotification *)notification {
+    [NSAppleEventManager.sharedAppleEventManager setEventHandler:self andSelector:@selector(openDocuments:reply:)
+                                                    forEventClass:kCoreEventClass andEventID:kAEOpenDocuments];
+    NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
+    for (NSUInteger index = 1; index < arguments.count; index++) {
+        [self openPath:arguments[index]];
+    }
+}
+
+@end
+
+// Rust 主线程在事件循环启动前持有处理器，确保启动期间的 Finder 文件不会丢失。
+void *vast_watch_documents(void) {
+    @autoreleasepool {
+        VastDocumentEvents *events = [[VastDocumentEvents alloc] init];
+        [NSNotificationCenter.defaultCenter addObserver:events selector:@selector(willFinishLaunching:)
+                                                   name:NSApplicationWillFinishLaunchingNotification object:nil];
+        return (__bridge_retained void *)events;
+    }
+}
+
+// 路径仅在同步回调内有效，窗口创建后，新的打开请求一律交给独立进程。
+void vast_initial_document(void *handle, void (*accept)(void *, const char *), void *destination) {
+    @autoreleasepool {
+        VastDocumentEvents *events = (__bridge VastDocumentEvents *)handle;
+        events.windowCreated = YES;
+        if (events.initialPath) {
+            accept(destination, events.initialPath.fileSystemRepresentation);
+            events.initialPath = nil;
+        }
+    }
+}
+
+// 事件循环退出后同时取消启动通知和文档事件注册，由 ARC 释放处理器。
+void vast_stop_documents(void *handle) {
+    @autoreleasepool {
+        VastDocumentEvents *events = (__bridge_transfer VastDocumentEvents *)handle;
+        [NSNotificationCenter.defaultCenter removeObserver:events];
+        [NSAppleEventManager.sharedAppleEventManager removeEventHandlerForEventClass:kCoreEventClass
+                                                                        andEventID:kAEOpenDocuments];
+    }
+}

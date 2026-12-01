@@ -78,6 +78,81 @@ fn go(session: &mut Session, navigation: Navigation) {
 }
 
 #[test]
+fn word_wrap_scrolls_by_display_rows_and_keeps_edits_and_physical_lines() {
+    let consumer = thread::current();
+    let mut session = Session::untitled(move || consumer.unpark()).unwrap();
+    let text = "abcd1234efgh\r\nend";
+    session.replace(0..0, text).unwrap();
+    session.set_word_wrap(true);
+    session.navigate(Navigation::Byte(0), 4, 4);
+    settle(&mut session);
+    let view = session.view().unwrap();
+    assert_eq!(
+        view.rows
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>(),
+        ["abcd", "1234", "efgh", "end"]
+    );
+    assert_eq!(view.logical_line_offset(2), 0);
+    assert_eq!(view.logical_line_offset(3), 1);
+    let revision = session.revision();
+    session.navigate(Navigation::Rows(1), 4, 4);
+    settle(&mut session);
+    assert_eq!(session.view().unwrap().anchor, 4);
+    session.navigate(Navigation::Rows(-1), 4, 4);
+    settle(&mut session);
+    assert_eq!(session.view().unwrap().anchor, 0);
+    session.navigate(Navigation::Refresh, 4, 6);
+    settle(&mut session);
+    assert_eq!(session.view().unwrap().rows[0].text, "abcd12");
+    session.replace(0..4, "xy").unwrap();
+    settle(&mut session);
+    assert_eq!(session.view().unwrap().rows[0].text, "xy1234");
+    session.undo().unwrap();
+    settle(&mut session);
+    assert_eq!(session.view().unwrap().rows[0].text, "abcd12");
+    session.set_word_wrap(false);
+    settle(&mut session);
+    assert_eq!(session.view().unwrap().rows.len(), 2);
+    assert_eq!(session.revision(), revision);
+    assert_eq!(session.read_text(0..text.len() as u64).unwrap(), text);
+    session.undo().unwrap();
+    assert_eq!(session.length(), Some(0));
+}
+
+#[test]
+fn wrapped_navigation_recovers_from_an_invalid_target_and_cancels_a_large_scroll() {
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(b"top\r\n").unwrap();
+    let far = 10_u64 << 30;
+    file.seek(SeekFrom::Start(far)).unwrap();
+    file.write_all(b"\r\nend").unwrap();
+    let mut session = open(file.path());
+    session.set_word_wrap(true);
+    session.navigate(Navigation::Byte(far + 10), 5, 20);
+    settle(&mut session);
+    assert!(session.error().is_some());
+    session.navigate(Navigation::CenterByte(far + 2), 5, 20);
+    settle(&mut session);
+    assert!(session.error().is_none());
+    assert!(
+        session
+            .view()
+            .unwrap()
+            .rows
+            .iter()
+            .any(|row| row.text == "end")
+    );
+    session.navigate(Navigation::Rows(i32::MIN), 5, 20);
+    session.navigate(Navigation::Byte(0), 5, 20);
+    settle(&mut session);
+    let view = session.view().unwrap();
+    assert_eq!(view.anchor, 0);
+    assert_eq!(view.rows[0].text, "top");
+}
+
+#[test]
 fn a_far_read_only_view_reports_invalid_utf8_before_the_index_reaches_it() {
     let mut file = NamedTempFile::new().unwrap();
     file.write_all(b"\xef\xbb\xbf").unwrap();

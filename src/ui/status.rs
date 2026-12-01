@@ -34,11 +34,12 @@ impl CaretStatus {
         }
         if let Some(view) = session.view()
             && let Some((index, row, local)) = view.rows.iter().enumerate().find_map(|(i, row)| {
-                row_cursor(row, byte).map(|(column, _)| (i as u64, row, column as u64))
+                row_cursor(row, byte).map(|(column, _)| (i, row, column as u64))
             })
         {
-            self.line = view.first_line_number.map(|line| line + index);
-            self.estimated_line = view.estimated_first_line_number.map(|line| line + index);
+            let offset = view.logical_line_offset(index);
+            self.line = view.first_line_number.map(|line| line + offset);
+            self.estimated_line = view.estimated_first_line_number.map(|line| line + offset);
             self.column = row.first_display_column().map(|column| column + local + 1);
             if self.line.is_some() && self.column.is_some() {
                 self.task = None;
@@ -110,7 +111,7 @@ impl Reader {
     /// 待读取到文档长度后分配状态栏，显示本帧输入产生的位置和文件状态。
     pub(super) fn document_with_status(&mut self, ui: &mut Ui) {
         if self.session.as_ref().and_then(Session::length).is_none() {
-            self.document(ui);
+            self.document_panes(ui);
             return;
         }
         let bounds = ui.available_rect_before_wrap();
@@ -118,7 +119,7 @@ impl Reader {
         let content = Rect::from_min_max(bounds.min, egui::pos2(bounds.right(), top));
         let mut document = ui.new_child(UiBuilder::new().max_rect(content));
         document.shrink_clip_rect(content);
-        self.document(&mut document);
+        self.document_panes(&mut document);
 
         let Some(session) = self.session.as_ref() else {
             return;
@@ -163,7 +164,9 @@ impl Reader {
             &format.map_or_else(|| "Encoding —".to_owned(), encoding_label),
         )
         .on_hover_text("File encoding");
-        if session.is_editable() {
+        if self.markdown.mode == super::markdown::Mode::Reading {
+            status_label(&mut strip, "Read-only").on_hover_text("Markdown 阅读模式");
+        } else if session.is_editable() {
             status_label(&mut strip, "Editable");
         } else {
             let mode = status_label(&mut strip, "Read-only");

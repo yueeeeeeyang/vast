@@ -1,11 +1,13 @@
 //! 只在文档锚点附近寻找行界和解码，超长行的水平片段也具有独立的字节起点。
 
 mod horizontal;
+mod wrapped;
 use crate::document::PageCache;
 use crate::encoding::{self, OffsetMap, TextEncoding};
 use crate::position::{DocumentOffset, WindowOffset};
 pub(crate) use horizontal::HorizontalLayout;
 use std::{io, ops::Range};
+pub(crate) use wrapped::WrappedLayout;
 
 // 无索引的局部行导航只探测邻近区间，防止无换行输入把一次滚轮事件变成全文扫描。
 const LINE_PROBE: usize = 64 * 1024;
@@ -30,6 +32,8 @@ pub struct Row {
     pub width_columns: u64,
     pub invalid: Vec<Range<u64>>,
     pub leading_clip: usize,
+    // 横向裁切与自动换行均可能令行首不可见，只有后者会增加屏幕上的行。
+    wrap_continuation: Option<bool>,
     // 按行首计算的首个完整字形起点；远跳时若只有局部列原点，不能把它当作绝对列。
     first_display_column: Option<u64>,
     // 垂直行锚点和初始宽度测量独立于随后投影得到的显示片段。
@@ -46,6 +50,16 @@ pub struct Row {
 }
 
 impl Row {
+    /// 此视觉行是否续接同一逻辑行的前一段。
+    pub fn is_wrap_continuation(&self) -> bool {
+        self.wrap_continuation == Some(true)
+    }
+
+    /// 此行右端的字节位置是否属于下一视觉行。
+    pub fn wraps_to_next(&self) -> bool {
+        self.wrap_continuation.is_some() && self.continues_right
+    }
+
     /// 返回已读到的下一行的文档字节起点。末行或尚未读到换行的片段返回空。
     pub fn next_line_start(&self) -> Option<u64> {
         self.end
@@ -136,6 +150,7 @@ impl Row {
 #[derive(Debug, Clone)]
 pub struct View {
     pub anchor: u64,
+    pub word_wrap: bool,
     /// 顶行的一基逻辑行号，横向裁切保留此值。前缀尚未索引时为空。
     pub first_line_number: Option<u64>,
     /// 未确认前缀时的顶行估计值，仅用于带近似标记的显示，不参与定位。
@@ -148,14 +163,26 @@ pub struct View {
 }
 
 impl View {
+    /// 返回给定视觉行与顶行之间经过的物理换行数。
+    pub fn logical_line_offset(&self, row_index: usize) -> u64 {
+        if self.word_wrap {
+            self.rows
+                .iter()
+                .skip(1)
+                .take(row_index)
+                .filter(|row| !row.is_wrap_continuation())
+                .count() as u64
+        } else {
+            row_index as u64
+        }
+    }
+
     /// 从完整行首之间取得字节数和换行数。行内起点和横向裁切偏移不能用于估算行距。
     pub(crate) fn line_sample(&self) -> Option<(u64, u64)> {
-        let rows = match self.rows.split_first()? {
-            (first, rest) if first.source_continues_left => rest,
-            _ => &self.rows,
-        };
-        let bytes = rows.last()?.origin.checked_sub(rows.first()?.origin)?;
-        (bytes > 0).then_some((bytes, (rows.len() - 1) as u64))
+        let mut starts = self.rows.iter().filter(|row| !row.source_continues_left);
+        let first = starts.next()?.origin;
+        let (index, last) = starts.enumerate().last()?;
+        Some((last.origin.checked_sub(first)?, index as u64 + 1))
     }
 }
 
@@ -282,6 +309,7 @@ pub(crate) fn load_exact_view(
     };
     let mut view = View {
         anchor,
+        word_wrap: false,
         first_line_number: (anchor == 0).then_some(1),
         estimated_first_line_number: None,
         rows: Vec::with_capacity(rows),
@@ -320,6 +348,7 @@ pub(crate) fn load_exact_view(
             measured_bytes,
             measured_width,
             leading_clip: 0,
+            wrap_continuation: None,
             first_display_column: (!(row_number == 0 && continues_left)).then_some(0),
             start: position,
             text: decoded.text,

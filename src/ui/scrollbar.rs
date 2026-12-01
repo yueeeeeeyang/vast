@@ -1,3 +1,5 @@
+use super::RAIL_WIDTH;
+use eframe::egui::scroll_area::ScrollAreaOutput;
 use eframe::egui::{self, PointerButton, Rect, Response, Sense, Ui};
 use vast::{Navigation, Session};
 
@@ -8,6 +10,21 @@ const MIN_THUMB_LENGTH: f32 = 16.0;
 enum Axis {
     Horizontal,
     Vertical,
+}
+
+/// 两轴各自延伸到窗格边界，右下角由纵向滑块优先接收按压。
+pub(super) fn tracks(bounds: Rect) -> [Rect; 2] {
+    [
+        bounds.with_min_y((bounds.bottom() - RAIL_WIDTH).max(bounds.top())),
+        bounds.with_min_x((bounds.right() - RAIL_WIDTH).max(bounds.left())),
+    ]
+}
+
+/// 离窗后交互位置可能仍指向旧坐标，只有当前指针所在的窗格显示悬浮滑块。
+pub(super) fn pane_hovered(ui: &Ui, bounds: Rect) -> bool {
+    ui.is_enabled()
+        && ui.input(|input| input.pointer.has_pointer())
+        && ui.rect_contains_pointer(bounds)
 }
 
 #[derive(Clone, Copy)]
@@ -35,12 +52,19 @@ struct Track {
     start: f32,
     thumb_length: f32,
     travel: f32,
-    max_offset: u64,
 }
 
 impl Track {
+    fn horizontal(rect: Rect, visible_fraction: f32) -> Self {
+        Self::new(rect, Axis::Horizontal, rect.width() * visible_fraction)
+    }
+
+    fn vertical(rect: Rect) -> Self {
+        Self::new(rect, Axis::Vertical, MIN_THUMB_LENGTH)
+    }
+
     /// 滑块行程扣除自身长度，使两个端点恰好贴住可用边界。
-    fn new(rect: Rect, axis: Axis, thumb_length: f32, max_offset: u64) -> Self {
+    fn new(rect: Rect, axis: Axis, thumb_length: f32) -> Self {
         let dimension = axis as usize;
         let length = rect.size()[dimension];
         let thumb_length = thumb_length.clamp(MIN_THUMB_LENGTH.min(length), length);
@@ -49,25 +73,27 @@ impl Track {
             start: rect.min[dimension],
             thumb_length,
             travel: length - thumb_length,
-            max_offset,
         }
     }
 
-    fn thumb_start(self, offset: u64) -> f32 {
-        let fraction = offset.min(self.max_offset) as f64 / self.max_offset.max(1) as f64;
+    fn thumb_start(self, offset: u64, maximum: u64) -> f32 {
+        let fraction = offset.min(maximum) as f64 / maximum.max(1) as f64;
+        self.start_at_fraction(fraction)
+    }
+
+    fn start_at_fraction(self, fraction: f64) -> f32 {
         self.start + self.travel * fraction as f32
     }
 
-    /// 两端直接返回整型边界，使超大字节或列偏移也能准确抵达末端。
-    fn offset_at(self, thumb_start: f32) -> u64 {
-        if thumb_start <= self.start {
-            return 0;
+    /// 两种视口分别使用文档字节和布局坐标。共同按滑块可移动的距离换算比例。
+    fn fraction_at(self, thumb_start: f32) -> f64 {
+        if self.travel <= 0.0 || thumb_start <= self.start {
+            return 0.0;
         }
         if thumb_start >= self.start + self.travel {
-            return self.max_offset;
+            return 1.0;
         }
-        let fraction = f64::from(thumb_start - self.start) / f64::from(self.travel);
-        ((self.max_offset as f64 * fraction).round() as u64).min(self.max_offset)
+        f64::from(thumb_start - self.start) / f64::from(self.travel)
     }
 
     /// 以右缘或底缘为基准，绘制和拖动命中共用同一贴边矩形。
@@ -102,6 +128,7 @@ impl Thumb {
 #[derive(Clone, Copy)]
 struct Drag {
     track: Track,
+    maximum: u64,
     grab: f32,
     pointer: f32,
     offset: u64,
@@ -179,9 +206,10 @@ impl ThumbPointer {
 
 impl Drag {
     /// 以按下点相对滑块起点的距离定位，避免开始拖动时跳位。
-    fn begin(track: Track, position: f32, thumb_start: f32, offset: u64) -> Self {
+    fn begin(track: Track, position: f32, thumb_start: f32, offset: u64, maximum: u64) -> Self {
         Self {
             track,
+            maximum,
             grab: position - thumb_start,
             pointer: position,
             offset,
@@ -194,11 +222,110 @@ impl Drag {
             return None;
         }
         self.pointer = position;
-        let target = self.track.offset_at(position - self.grab).min(maximum);
+        let fraction = self.track.fraction_at(position - self.grab);
+        // 整数文档位置可能超出浮点数的精确范围，最右端或最底端直接取整数上界。
+        let target = if fraction == 1.0 {
+            self.maximum
+        } else {
+            (self.maximum as f64 * fraction).round() as u64
+        }
+        .min(maximum);
         let changed = self.offset != target;
         self.offset = target;
         changed.then_some(target)
     }
+}
+
+/// 阅读视图以排版后的像素距离滚动，轨道、命中和绘制与源码视图共用。
+pub(super) fn preview_bars(ui: &mut Ui, mut area: ScrollAreaOutput<()>) {
+    let [horizontal, vertical] = tracks(area.inner_rect);
+    let hovered = pane_hovered(ui, area.inner_rect);
+    let offset = area.state.offset;
+    let vertical = preview_thumb(ui, &mut area, Axis::Vertical, vertical, hovered, None);
+    let horizontal = preview_thumb(
+        ui,
+        &mut area,
+        Axis::Horizontal,
+        horizontal,
+        hovered,
+        vertical.as_ref(),
+    );
+    for thumb in [horizontal, vertical].into_iter().flatten() {
+        thumb.paint(ui);
+    }
+    if area.state.offset != offset {
+        area.state.store(ui.ctx(), area.id);
+        ui.ctx().request_repaint();
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PreviewDrag {
+    grab: Option<f32>,
+    released_end: Option<f32>,
+}
+
+/// 文档分段排版会修正内容尺寸，拖动与松手均按实测行程定位。
+fn preview_thumb(
+    ui: &mut Ui,
+    area: &mut ScrollAreaOutput<()>,
+    axis: Axis,
+    bounds: Rect,
+    hovered: bool,
+    covering: Option<&Thumb>,
+) -> Option<Thumb> {
+    let dim = axis as usize;
+    let id = area.id.with(("阅读滑块", dim));
+    let visible = area.inner_rect.size()[dim];
+    let total = area.content_size[dim];
+    let maximum = total - visible;
+    if maximum <= 0.0 || !bounds.is_positive() {
+        ui.data_mut(|d| d.remove::<PreviewDrag>(id));
+        return None;
+    }
+    let track = match axis {
+        Axis::Vertical => Track::vertical(bounds),
+        Axis::Horizontal => Track::horizontal(bounds, visible / total),
+    };
+    let mut start = track.start_at_fraction(f64::from(area.state.offset[dim] / maximum));
+    let hit_rect = track.thumb_rect(bounds, start);
+    let response = ui.interact(hit_rect, id, Sense::click_and_drag());
+    let previous = ui
+        .data(|d| d.get_temp::<PreviewDrag>(id))
+        .unwrap_or_default();
+    let pointer = ThumbPointer::read(ui, &response, previous.grab.is_some(), covering);
+    let grab = pointer.origin.map(|pos| pos[dim] - start).or(previous.grab);
+    let mut next = PreviewDrag::default();
+    if track.travel > 0.0
+        && (pointer.held || pointer.released)
+        && let (Some(grab), Some(pos)) = (grab, pointer.position)
+    {
+        let fraction = track.fraction_at(pos[dim] - grab);
+        area.state.offset[dim] = maximum * fraction as f32;
+        start = track.start_at_fraction(fraction);
+        next.grab = pointer.held.then_some(grab);
+        next.released_end = (pointer.released && fraction == 1.0).then_some(maximum);
+    } else if let Some(old_end) = previous.released_end
+        && old_end != maximum
+        && area.state.offset[dim] == old_end.min(maximum)
+    {
+        // 快速松手时末页可能尚未排版。只在滚动位置仍在旧端点时跟进，滚轮或锚点跳转可立即接管。
+        area.state.offset[dim] = maximum;
+        start = track.start_at_fraction(1.0);
+        next.released_end = Some(maximum);
+        ui.ctx().request_repaint();
+    }
+    if next.grab.is_some() || next.released_end.is_some() {
+        ui.data_mut(|d| d.insert_temp(id, next));
+    } else {
+        ui.data_mut(|d| d.remove::<PreviewDrag>(id));
+    }
+    Some(Thumb {
+        hit_rect,
+        rect: track.thumb_rect(bounds, start),
+        bounds,
+        visible_state: pointer.visible_state(hovered),
+    })
 }
 
 /// 处理正文底部的滑块拖动，返回请求的新列及应叠加在正文上的滑块。
@@ -218,14 +345,9 @@ pub(super) fn horizontal_bar(
     }
     let visible = visible_columns.max(1) as f64;
     let fraction = visible / (visible + max_offset as f64);
-    let track = Track::new(
-        rect,
-        Axis::Horizontal,
-        rect.width() * fraction as f32,
-        max_offset,
-    );
+    let track = Track::horizontal(rect, fraction as f32);
     let mut change = None;
-    let thumb_rect = track.thumb_rect(rect, track.thumb_start(offset));
+    let thumb_rect = track.thumb_rect(rect, track.thumb_start(offset, max_offset));
     let response = ui.interact(thumb_rect, id, Sense::click_and_drag());
     let mut drag = ui.data(|d| d.get_temp::<Drag>(id));
     let pointer = ThumbPointer::read(ui, &response, drag.is_some(), vertical_thumb);
@@ -235,8 +357,9 @@ pub(super) fn horizontal_bar(
             drag = Some(Drag::begin(
                 track,
                 origin.x,
-                track.thumb_start(offset),
+                track.thumb_start(offset, max_offset),
                 offset,
+                max_offset,
             ));
         }
         if let Some(drag) = &mut drag
@@ -255,10 +378,12 @@ pub(super) fn horizontal_bar(
         ui.data_mut(|d| d.remove::<Drag>(id));
     }
 
-    let (track, offset) = drag.map_or((track, offset), |drag| (drag.track, drag.offset));
+    let (track, offset, max_offset) = drag.map_or((track, offset, max_offset), |drag| {
+        (drag.track, drag.offset, drag.maximum)
+    });
     let thumb = Thumb {
         hit_rect: thumb_rect,
-        rect: track.thumb_rect(rect, track.thumb_start(offset)),
+        rect: track.thumb_rect(rect, track.thumb_start(offset, max_offset)),
         bounds: rect,
         visible_state: pointer.visible_state(editor_hovered),
     };
@@ -284,6 +409,13 @@ impl VerticalPosition {
     /// 并按字节定位；已滚离顶部的视口保留返回上方的滑块。
     pub(super) fn for_viewport(session: &Session, full_rows: u64, fraction: f32) -> Option<Self> {
         let view = session.view()?;
+        if view.word_wrap {
+            // 一个逻辑行也可能占满多屏，使用当前视觉行的字节锚点拖动。
+            return (view.anchor > 0 || view.rows.len() as u64 > full_rows).then_some(Self::Byte {
+                offset: view.anchor,
+                length: session.length()?,
+            });
+        }
         let total = session.line_count();
         let first = view.first_line_number;
         let at_top = first.map_or(view.anchor == 0, |line| line == 1) && fraction == 0.0;
@@ -343,8 +475,8 @@ pub(super) fn vertical_bar(
         return (None, false, None);
     };
     let (offset, maximum, fraction) = position.coordinates();
-    let track = Track::new(rect, Axis::Vertical, MIN_THUMB_LENGTH, maximum);
-    let mut thumb_start = track.thumb_start(offset);
+    let track = Track::vertical(rect);
+    let mut thumb_start = track.thumb_start(offset, maximum);
     if offset < maximum {
         thumb_start += track.travel * (f64::from(fraction) / maximum as f64) as f32;
     }
@@ -364,9 +496,10 @@ pub(super) fn vertical_bar(
                     pointer.origin.unwrap_or(point).y,
                     thumb_start,
                     offset,
+                    maximum,
                 ),
             });
-            if let Some(value) = held.drag.move_to(point.y, held.drag.track.max_offset) {
+            if let Some(value) = held.drag.move_to(point.y, held.drag.maximum) {
                 target = Some(held.position.navigation(value));
             }
         }

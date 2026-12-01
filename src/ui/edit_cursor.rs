@@ -62,7 +62,7 @@ impl Cursor {
         self.place(len, true);
     }
 
-    /// 沿字素或逻辑行移动。连续上下移动保留期望显示列，经过较短行时仍能回到原列。
+    /// 横移按字素，纵移按当前布局中的行。连续纵移保留经过短行前的期望列。
     pub(super) fn move_by(
         &mut self,
         doc: &Session,
@@ -84,6 +84,25 @@ impl Cursor {
                     line.start
                 } else {
                     line.end
+                }
+            }
+            Motion::Up | Motion::Down if doc.word_wrap() => {
+                let down = matches!(motion, Motion::Down);
+                let visible = doc
+                    .view()
+                    .filter(|view| view.word_wrap && !doc.is_loading());
+                let in_view = visible.and_then(|view| self.wrapped_neighbor(&view.rows, down));
+                let neighbor = match in_view {
+                    Some(neighbor) => Some(neighbor),
+                    None => self.wrapped_neighbor(&doc.wrapped_caret_rows(self.head)?, down),
+                };
+                match neighbor {
+                    Some((target, column)) => {
+                        preferred = Some(column);
+                        boundary(doc, target, Step::Floor)?
+                    }
+                    None if down => length(doc)?,
+                    None => 0,
                 }
             }
             Motion::Up | Motion::Down => {
@@ -111,6 +130,30 @@ impl Cursor {
         self.place(target, extend);
         self.preferred_column = preferred;
         Ok(())
+    }
+
+    /// 以当前视觉行的显示列为基准纵移；返回空时需补读相邻行或处理文首文末。
+    fn wrapped_neighbor(&self, rows: &[Row], down: bool) -> Option<(u64, usize)> {
+        let (index, column) = rows.iter().enumerate().find_map(|(index, row)| {
+            row_cursor(row, self.head).map(|(column, _)| (index, column))
+        })?;
+        let neighbor = rows.get(if down {
+            index + 1
+        } else {
+            index.checked_sub(1)?
+        })?;
+        let column = self.preferred_column.unwrap_or(column);
+        let mut target = row_hit(neighbor, column as f32).caret;
+        if neighbor.wraps_to_next() && target == neighbor.visible_document_range().end {
+            // 续行首字节属于下一视觉行；较短的目标行把光标停在其末个字素。
+            target = neighbor
+                .text
+                .grapheme_indices(true)
+                .rev()
+                .find_map(|(at, _)| neighbor.document_offset(WindowOffset(at)))?
+                .0;
+        }
+        Some((target, column))
     }
 
     /// 退格和向前删除优先作用于选区，否则返回一个完整字素；在端点返回空区间。
@@ -175,6 +218,9 @@ pub(super) fn row_hit(row: &Row, column: f32) -> RowHit {
 /// 返回插入点的片段内显示列及其右侧文本；位置被裁掉或处于字符内部时返回空。
 pub(super) fn row_cursor(row: &Row, offset: u64) -> Option<(usize, &str)> {
     let at = row.window_offset(DocumentOffset(offset))?;
+    if row.wraps_to_next() && at.0 == row.text.len() {
+        return None;
+    }
     let (left, right) = row.text.split_at(at.0);
     let column = if left.is_ascii() {
         left.len()

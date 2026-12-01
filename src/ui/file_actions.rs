@@ -11,7 +11,7 @@ use vast::{SaveTask, Session};
 
 use super::{Reader, dialog};
 
-pub(super) const UNTITLED_NAME: &str = "未命名";
+pub(super) const UNTITLED_NAME: &str = "Untitled";
 
 fn filename(path: Option<&Path>) -> Cow<'_, str> {
     path.map_or(Cow::Borrowed(UNTITLED_NAME), |path| {

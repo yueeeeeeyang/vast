@@ -33,6 +33,11 @@ impl Highlighting {
 }
 
 impl Session {
+    /// 按文档格式启用 Markdown 视图，关闭源码着色后仍可阅读预览。
+    pub fn is_markdown(&self) -> bool {
+        self.highlight_language == Some(SyntaxLanguage::Markdown)
+    }
+
     /// 当前文件名或已识别的正文格式是否有关联的语法规则。
     pub fn supports_highlighting(&self) -> bool {
         self.highlight_language.is_some()

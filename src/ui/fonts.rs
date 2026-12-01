@@ -1,92 +1,105 @@
 use std::{
     fs::File,
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 
 const HIRAGINO_SANS_GB: &str = "/System/Library/Fonts/Hiragino Sans GB.ttc";
 const HIRAGINO_GLYPH_SHIFT_EM: f32 = 0.22;
+const SARASA_MONO_SC: &str = "Sarasa Mono SC";
 
-/// 为界面与正文添加同一套中文回退字体。没有可读取的系统字体时返回安装提示。
-pub(super) fn install_chinese_font(ctx: &egui::Context) -> io::Result<()> {
-    let mut paths = Vec::new();
-    #[cfg(target_os = "macos")]
-    paths.extend([
-        PathBuf::from(HIRAGINO_SANS_GB),
-        PathBuf::from("/System/Library/Fonts/STHeiti Light.ttc"),
-    ]);
-    #[cfg(target_os = "windows")]
-    if let Some(root) = std::env::var_os("WINDIR") {
-        let directory = PathBuf::from(root).join("Fonts");
-        paths.extend(["msyh.ttc", "msyh.ttf", "simsun.ttc"].map(|name| directory.join(name)));
-    }
-    #[cfg(target_os = "linux")]
-    paths.extend([
-        PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-        PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
-        PathBuf::from("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc"),
-        PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
-    ]);
-    if let Some(path) = std::env::var_os("VAST_CJK_FONT") {
-        paths = vec![PathBuf::from(path)];
-    }
-    for path in paths {
-        match File::open(&path) {
-            Ok(file) => {
-                const MAX_FONT_BYTES: u64 = 128 * 1024 * 1024;
-                let mut bytes = Vec::new();
-                file.take(MAX_FONT_BYTES + 1).read_to_end(&mut bytes)?;
-                if bytes.len() as u64 > MAX_FONT_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Font file exceeds 128 MiB.",
-                    ));
-                }
-                // egui 默认在字体首次使用时中止无效字体的解析；先用同一解析器返回可显示的错误。
-                ab_glyph::FontRef::try_from_slice(&bytes).map_err(|err| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Could not load font {}: {err}", path.display()),
-                    )
-                })?;
-                ctx.set_fonts(fallback_definitions(&path, bytes));
-                return Ok(());
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(io::Error::new(
-                    err.kind(),
-                    format!("Could not read font {}: {err}", path.display()),
-                ));
-            }
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "No Chinese font found. Set VAST_CJK_FONT to a font file that supports Chinese text.",
-    ))
+/// 使用内置中西文字体，设置了 VAST_CJK_FONT 时优先使用指定字体补齐中文字形。
+pub(super) fn install_fonts(ctx: &egui::Context) -> io::Result<()> {
+    let path = std::env::var_os("VAST_CJK_FONT");
+    install_fonts_with_override(ctx, path.as_deref().map(Path::new))
 }
 
-/// 仅配置追加的中文回退字体，保留正文与界面各自的首选字体度量。
-fn fallback_definitions(path: &Path, bytes: Vec<u8>) -> FontDefinitions {
+/// 正文优先用 Fira Code，菜单和阅读视图保留比例西文字体，两者都使用更纱黑体补齐中文。
+fn editor_font_definitions() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    let name = "Fira Code".to_owned();
+    let font = FontData::from_static(include_bytes!("../../assets/fonts/FiraCode-Regular.ttf"));
+    fonts.font_data.insert(name.clone(), font.into());
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .insert(0, name);
+    register_chinese_fallback(
+        &mut fonts,
+        SARASA_MONO_SC,
+        FontData::from_static(include_bytes!(
+            "../../assets/fonts/SarasaMonoSC-Regular.ttf"
+        )),
+    );
+    fonts
+}
+
+/// 即使指定文件不可用也提交两款内置字体，同时向窗口返回具体错误。
+fn install_fonts_with_override(ctx: &egui::Context, path: Option<&Path>) -> io::Result<()> {
+    let mut fonts = editor_font_definitions();
+    let result = path.map_or(Ok(()), |path| load_chinese_override(&mut fonts, path));
+    ctx.set_fonts(fonts);
+    result
+}
+
+/// 限制自定义字体的读取大小，并在交给 egui 前检查文件能否解析。
+fn load_chinese_override(fonts: &mut FontDefinitions, path: &Path) -> io::Result<()> {
+    const MAX_FONT_BYTES: u64 = 128 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(MAX_FONT_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("无法读取字体 {}：{err}", path.display()),
+            )
+        })?;
+    if bytes.len() as u64 > MAX_FONT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("字体文件 {} 超过 128 MiB。", path.display()),
+        ));
+    }
+    ab_glyph::FontRef::try_from_slice(&bytes).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("无法解析字体 {}：{err}", path.display()),
+        )
+    })?;
+    add_chinese_fallback(fonts, path, bytes);
+    Ok(())
+}
+
+/// 仅给用户指定的冬青黑体应用它所需的基线校正。
+fn add_chinese_fallback(fonts: &mut FontDefinitions, path: &Path, bytes: Vec<u8>) {
     let mut fallback = FontData::from_owned(bytes);
     if path == Path::new(HIRAGINO_SANS_GB) {
         // 冬青黑体的汉字墨迹高于 egui 混排基线，按字号下移后首行笔画可完整绘制。
         fallback.tweak.y_offset_factor = HIRAGINO_GLYPH_SHIFT_EM;
     }
-    let mut fonts = FontDefinitions::default();
-    let name = "Vast CJK".to_owned();
-    fonts.font_data.insert(name.clone(), fallback.into());
-    for family in [FontFamily::Monospace, FontFamily::Proportional] {
-        fonts.families.entry(family).or_default().push(name.clone());
-    }
-    fonts
+    register_chinese_fallback(fonts, "Vast CJK", fallback);
 }
 
+/// 把中文字体放在各字体族首选西文字体之后，以保留正文列宽与界面行高。
+fn register_chinese_fallback(fonts: &mut FontDefinitions, name: &str, font: FontData) {
+    fonts.font_data.insert(name.to_owned(), font.into());
+    for family in [FontFamily::Monospace, FontFamily::Proportional] {
+        fonts
+            .families
+            .get_mut(&family)
+            .expect("默认字体配置包含等宽和比例字体族")
+            .insert(1, name.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
 #[cfg(all(test, target_os = "macos"))]
-mod tests {
+mod hiragino_tests {
     use super::*;
 
     #[test]
@@ -103,14 +116,17 @@ mod tests {
             }
             Err(error) => panic!("读取测试字体 {} 失败，{error}", path.display()),
         };
-        let custom = fallback_definitions(Path::new("custom.ttf"), bytes.clone());
+        let mut custom = editor_font_definitions();
+        add_chinese_fallback(&mut custom, Path::new("custom.ttf"), bytes.clone());
         assert_eq!(
             custom.font_data["Vast CJK"].tweak,
             egui::FontTweak::default()
         );
+        let mut fonts = editor_font_definitions();
+        add_chinese_fallback(&mut fonts, path, bytes);
         for native_scale in [1.0, 2.0] {
             let ctx = egui::Context::default();
-            ctx.set_fonts(fallback_definitions(path, bytes.clone()));
+            ctx.set_fonts(fonts.clone());
             let mut input = egui::RawInput::default();
             input
                 .viewports
@@ -124,11 +140,9 @@ mod tests {
                         egui::FontId::proportional(size),
                     ] {
                         let galley = ctx.fonts_mut(|fonts| {
-                            fonts.layout_no_wrap(
-                                "INFO 读取批次完成片段国".into(),
-                                font,
-                                egui::Color32::BLACK,
-                            )
+                            let sample = "INFO 读取批次完成片段国";
+                            assert!(fonts.has_glyphs(&font, sample));
+                            fonts.layout_no_wrap(sample.into(), font, egui::Color32::BLACK)
                         });
                         assert!(
                             galley.mesh_bounds.top() >= 0.0

@@ -103,6 +103,11 @@ impl EditSnapshot {
         self.text.len_bytes() as u64
     }
 
+    /// 按树块顺序访问已解码的 UTF-8 正文，供全文预览一次拼接并在块间检查取消。
+    pub(crate) fn utf8_chunks(&self) -> impl Iterator<Item = &str> {
+        self.text.chunks()
+    }
+
     /// 源字节位于标量中间时取该标量的起点；树索引可直接定位到对应 UTF-8 块。
     pub fn utf8_offset(&self, document_byte: u64) -> io::Result<u64> {
         Ok(self.text.char_to_byte(self.char_index(document_byte)?) as u64)

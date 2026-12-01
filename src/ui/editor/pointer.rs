@@ -91,6 +91,7 @@ impl TextArea {
         if vertical > 0.0 {
             let rows_left = view
                 .first_line_number
+                .filter(|_| !view.word_wrap)
                 .zip(session.line_count())
                 .map(|(top, total)| total.saturating_sub(top - 1))
                 .or_else(|| {

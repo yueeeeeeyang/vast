@@ -12,7 +12,7 @@ use memchr::memchr2_iter;
 use std::{io, ops::Range};
 use unicode_width::UnicodeWidthChar;
 
-const TAB_COLUMNS: usize = 4;
+pub(crate) const TAB_COLUMNS: usize = 4;
 
 /// 正文使用的编码；BOM 是否存在由文件格式另行保存。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

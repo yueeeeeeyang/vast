@@ -2,11 +2,12 @@
 use super::{Mailbox, Navigation, Request, Session};
 use crate::{
     FileFormat,
-    document::Document,
+    document::{Document, PageCache},
     edit::{EDIT_LIMIT_BYTES, EditHistory, EditSnapshot},
     highlight::SyntaxLanguage,
     position::DocumentOffset,
     storage::Source,
+    viewport::{Row, WrappedLayout},
 };
 use std::{
     io,
@@ -31,9 +32,19 @@ pub(super) fn selected_text(
     document: &Document,
     range: Range<u64>,
     strict: bool,
-    mut keep_going: impl FnMut() -> bool,
+    keep_going: impl FnMut() -> bool,
 ) -> io::Result<String> {
     validate_range(&range, document.len())?;
+    decode_range(document, range, strict, keep_going)
+}
+
+/// 从同一快照按完整标量分块解码。调用者验证所需范围，全文预览可以跨过编辑和选区上限。
+pub(super) fn decode_range(
+    document: &Document,
+    range: Range<u64>,
+    strict: bool,
+    mut keep_going: impl FnMut() -> bool,
+) -> io::Result<String> {
     let encoding = document.encoding();
     if !range.is_empty() && !range.start.is_multiple_of(encoding.unit_bytes() as u64) {
         return Err(io::Error::new(
@@ -53,13 +64,15 @@ pub(super) fn selected_text(
         }
     }
     let mut at = range.start;
-    let length = (range.end - at) as usize;
+    let length = usize::try_from(range.end - at)
+        .map_err(|_| io::Error::other("文档文本超出本机可寻址的内存范围"))?;
     // 最长标量占四字节。跨块时利用后继字节把切点退回完整标量的起点。
     let mut bytes = vec![0; length.min(COPY_BLOCK + 3)];
-    let mut result = String::with_capacity(length);
+    let mut result = String::new();
+    result.try_reserve(length.min(COPY_BLOCK))?;
     while at < range.end {
         if !keep_going() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "Copy cancelled"));
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消文本读取"));
         }
         let length = bytes.len().min((range.end - at) as usize);
         let block = &mut bytes[..length];
@@ -74,6 +87,7 @@ pub(super) fn selected_text(
         } else {
             encoding.decode_lossy(&block[..end])
         };
+        result.try_reserve(decoded.len())?;
         result.push_str(&decoded);
         at += end as u64;
     }
@@ -147,6 +161,15 @@ impl Session {
     /// 复制固定版本的树根，后台保存可独立于后续导航和编辑。
     pub fn edit_snapshot(&self) -> io::Result<EditSnapshot> {
         Ok(self.current_text()?.clone())
+    }
+
+    /// 从当前编辑快照按窗口宽度定位光标及相邻视觉行，供光标越过已绘制区域时使用。
+    pub fn wrapped_caret_rows(&self, byte: u64) -> io::Result<Vec<Row>> {
+        let document = Arc::new(Document::Edited(self.edit_snapshot()?));
+        let mut cache = PageCache::new(document);
+        let view =
+            WrappedLayout::default().load(&mut cache, byte, -1, 3, self.dimensions.1, false)?;
+        Ok(view.rows)
     }
 
     /// 保存前对照最近一次替换后的磁盘身份，首次保存对照打开时的文件。
@@ -267,7 +290,7 @@ impl Session {
         self.error = None;
         self.serial += 1;
         let (rows, columns) = self.dimensions;
-        let mut request = Request::new(self.serial, rows, columns);
+        let mut request = Request::new(self.serial, rows, columns, self.word_wrap);
         request.push(Navigation::ScrollToByte(self.edit_anchor));
         mailbox.reply = None;
         mailbox.resolved_line = None;

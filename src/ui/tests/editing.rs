@@ -582,7 +582,7 @@ fn title_tracks_the_saved_revision_across_edits_undo_redo_and_file_changes() {
         assert!(!reader.session.as_ref().unwrap().is_dirty());
     }
     reader.open(&ctx, dir.path().join("不存在.txt"));
-    expect_title(&ctx, &mut reader, vec![], "未命名*");
+    expect_title(&ctx, &mut reader, vec![], "Untitled*");
 }
 
 #[test]
@@ -591,7 +591,7 @@ fn first_save_binds_the_selected_name_and_preserves_newer_edits_and_history() {
     let target = directory.path().join("路线.md");
     let ctx = egui::Context::default();
     let mut reader = Reader::new(&ctx, None);
-    expect_title(&ctx, &mut reader, vec![], "未命名*");
+    expect_title(&ctx, &mut reader, vec![], "Untitled*");
     ready(&ctx, &mut reader);
     find_input(&ctx, &mut reader, vec![Event::Text("# 起点".into())]);
     reader.save_with_dialog(&ctx, || Some(target.clone()));

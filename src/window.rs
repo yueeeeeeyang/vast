@@ -4,6 +4,34 @@ pub(crate) const COMPACT_WINDOW: Vec2 = Vec2::new(540.0, 280.0);
 const MAX_INITIAL_SIZE: Vec2 = Vec2::new(1200.0, 800.0);
 const SCREEN_FRACTION: f32 = 2.0 / 3.0;
 
+/// 从当前安装位置启动空白窗口。启动错误交给原窗口，macOS 的异步错误由 AppKit 显示。
+pub(crate) fn open_new_window() -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn vast_open_new_window();
+        }
+        // 菜单在主线程调用；AppKit 会通过 Launch Services 启动同一应用包的新实例。
+        unsafe { vast_open_new_window() };
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        launch_blank_editor(&std::env::current_exe()?)
+    }
+}
+
+/// 仅传递可执行文件路径，避免把原窗口文件或启动参数带进新草稿。
+#[cfg(not(target_os = "macos"))]
+fn launch_blank_editor(executable: &std::path::Path) -> std::io::Result<()> {
+    // Linux 需要回收退出的子进程，异步回收允许任一窗口先关闭。
+    #[cfg(target_os = "linux")]
+    use async_process::Command;
+    #[cfg(not(target_os = "linux"))]
+    use std::process::Command;
+    Command::new(executable).spawn().map(drop)
+}
+
 #[derive(Default)]
 pub(crate) enum StartupWindow {
     #[default]
@@ -65,6 +93,17 @@ impl StartupWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn missing_editor_reports_the_window_launch_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("不存在的 Vast");
+        assert_eq!(
+            launch_blank_editor(&missing).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
 
     fn sizes(
         ctx: &egui::Context,
