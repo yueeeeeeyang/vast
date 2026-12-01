@@ -12,6 +12,12 @@ if [ "$#" -ne 0 ] || [ "$(uname -s)" != Darwin ]; then
     exit 1
 fi
 
+# 避免系统工具和 Python 用不同编码写入同一份含中文路径的构建日志。
+if [ "$(locale charmap)" != UTF-8 ]; then
+    export LC_ALL=en_US.UTF-8
+fi
+export PYTHONIOENCODING=utf-8
+
 cd -P "$(dirname "$0")"
 for tool in rustup cargo xcrun python3; do
     if ! command -v "$tool" >/dev/null 2>&1; then
@@ -72,10 +78,11 @@ python3 -B macos/package.py --output-dir "$staging"
 python3 -B macos/test_finder_action.py --package "$staging/Vast.pkg"
 
 echo '正在构建 Windows x64 安装包…'
-# 静态链接 MSVC 运行库，使新安装的 Windows 无需另装 VC++ 运行库。
-PATH="$windows_llvm_bin:$PATH" cargo xwin build --release --locked --bin vast \
+# 发布包静态链接运行库；仅在最终链接关闭 PDB 生成，避免寻找微软未随运行库分发的调试符号。
+PATH="$windows_llvm_bin:$PATH" cargo xwin rustc --release --locked --bin vast \
     --target x86_64-pc-windows-msvc --target-dir "$PWD/target" \
-    --config 'target.x86_64-pc-windows-msvc.rustflags=["-C","target-feature=+crt-static"]'
+    --config 'target.x86_64-pc-windows-msvc.rustflags=["-C","target-feature=+crt-static"]' \
+    -- -C link-arg=/DEBUG:NONE
 python3 -B windows/build_installer.py --output-dir "$staging"
 python3 -B windows/verify_installer.py --package "$staging/Vast-Setup-x64.exe"
 

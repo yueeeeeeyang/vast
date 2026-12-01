@@ -20,7 +20,6 @@ use navigation::{parse_jump, scroll_steps};
 
 const FONT_SIZE: f32 = 14.0;
 const STATUS_BAR_HEIGHT: f32 = 24.0;
-const CONTENT_PADDING: i8 = 2;
 const ROW_PADDING: f32 = 4.0;
 const GUTTER_LEFT_PADDING: f32 = 3.0;
 const GUTTER_BACKGROUND_TINT: f32 = 0.06;
@@ -32,12 +31,6 @@ const JUMP_FIELD_ID: &str = "跳转目标";
 /// 相邻窗格共用边缘时，边界上的按压归右侧。已开始的拖动可以越过边缘。
 fn pane_accepts_press(ui: &egui::Ui, pos: Pos2) -> bool {
     pos.x < ui.clip_rect().right() && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
-}
-
-/// 极窄或矮于两倍内边距的窗格最多缩到零，避免产生反向的正文裁剪范围。
-fn padded_content_rect(pane: Rect) -> Rect {
-    let padding = Vec2::splat(f32::from(CONTENT_PADDING)).min(pane.size() * 0.5);
-    pane.shrink2(padding)
 }
 
 /// 正文与状态栏共用字形和字号，使中英文在两处的视觉大小一致。
@@ -97,9 +90,33 @@ enum JumpMark {
 }
 
 impl Reader {
+    /// 原生窗口首次创建时统一设置编辑区和标题栏主题，之后由窗口菜单接管。
+    pub fn new_window(
+        ctx: &egui::Context,
+        initial_file: Option<PathBuf>,
+        startup: crate::window::StartupWindow,
+    ) -> Self {
+        Self::apply_theme(ctx, egui::ThemePreference::Dark);
+        let mut reader = Self::new(ctx, initial_file);
+        reader.startup_window = startup;
+        reader
+    }
+
+    /// 同步编辑区与原生窗口外观，选择 System 时将标题栏交由系统管理。
+    fn apply_theme(ctx: &egui::Context, preference: egui::ThemePreference) {
+        let native = match preference {
+            egui::ThemePreference::Light => egui::SystemTheme::Light,
+            egui::ThemePreference::Dark => egui::SystemTheme::Dark,
+            egui::ThemePreference::System => egui::SystemTheme::SystemDefault,
+        };
+        ctx.set_theme(preference);
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(native));
+    }
+
     /// 初始化字体与编辑区，直接启动时创建未命名文档，带路径时打开指定文件。
-    pub fn new(ctx: &egui::Context, initial_file: Option<PathBuf>) -> Self {
+    fn new(ctx: &egui::Context, initial_file: Option<PathBuf>) -> Self {
         let mut reader = Self {
+            show_line_numbers: true,
             font_notice: fonts::install_fonts(ctx).err().map(|err| err.to_string()),
             ..Self::default()
         };
@@ -238,6 +255,15 @@ impl Reader {
 
     /// 正文右键菜单只在用户请求时出现，打开后沿用与快捷键相同的入口。
     fn document_menu(&mut self, ui: &mut egui::Ui) {
+        // 小窗口也要能滚动到菜单底部，预留弹层自身的上下边距。
+        let height = ui.ctx().content_rect().height()
+            - egui::Frame::popup(ui.style()).total_margin().sum().y;
+        egui::ScrollArea::vertical()
+            .max_height(height.max(0.0))
+            .show(ui, |ui| self.document_menu_items(ui));
+    }
+
+    fn document_menu_items(&mut self, ui: &mut egui::Ui) {
         if self.is_json_file() {
             self.json_menu(ui);
             ui.separator();
@@ -254,7 +280,7 @@ impl Reader {
         }
         if ui.button("New Window").clicked() {
             ui.close();
-            if let Err(error) = crate::window::open_new_window() {
+            if let Err(error) = crate::window::open_new_window(ui.ctx()) {
                 self.notice = Some(format!("无法打开新窗口：{error}"));
             }
         }
@@ -319,6 +345,17 @@ impl Reader {
             }
         });
         self.encoding_menu(ui);
+        ui.menu_button("Theme", |ui| {
+            use egui::ThemePreference::{Dark, Light, System};
+            let current = ui.ctx().options(|options| options.theme_preference);
+            for (label, preference) in [("Light", Light), ("Dark", Dark), ("System", System)] {
+                if ui.radio(current == preference, label).clicked() {
+                    Self::apply_theme(ui.ctx(), preference);
+                    egui::Popup::close_all(ui.ctx());
+                    ui.close();
+                }
+            }
+        });
         ui.separator();
         ui.weak(concat!("Vast v", env!("CARGO_PKG_VERSION")));
     }
@@ -608,10 +645,8 @@ impl Reader {
             ui.painter().rect_filled(rect, 0, fill);
             (rect, number_right, cells)
         });
-        let pane_rect =
+        let text_rect =
             bounds.with_min_x(gutter_layout.map_or(bounds.left(), |(rect, _, _)| rect.right()));
-        // 滑块和鼠标手势沿用窗格边界；排版、光标和选区共用内缩后的正文坐标。
-        let text_rect = padded_content_rect(pane_rect);
         let row_capacity = (text_rect.height() / row_height).max(1.0);
         let rows = row_capacity.ceil() as usize + 1;
         let columns = (text_rect.width() / cell).floor().max(1.0) as usize;
@@ -623,8 +658,8 @@ impl Reader {
         let Some(session) = &self.session else {
             return;
         };
-        let pane = ui.interact(pane_rect, ui.id().with("正文"), Sense::click_and_drag());
-        let [horizontal_track, vertical_track] = scrollbar::tracks(pane_rect);
+        let pane = ui.interact(text_rect, ui.id().with("正文"), Sense::click_and_drag());
+        let [horizontal_track, vertical_track] = scrollbar::tracks(text_rect);
         let position = scrollbar::VerticalPosition::for_viewport(
             session,
             row_capacity,
@@ -740,11 +775,12 @@ impl Reader {
             let rows = &view.rows[..visible_rows.min(view.rows.len())];
             if let Some((gutter_rect, gutter_right, gutter_cells)) = gutter_layout {
                 let gutter_left = gutter_rect.left() + GUTTER_LEFT_PADDING;
-                let gutter_rows = gutter_rect
-                    .with_min_y(text_rect.top())
-                    .with_max_y(text_rect.bottom());
-                let gutter_painter = ui.painter_at(gutter_rows);
-                let weak = ui.visuals().weak_text_color();
+                let gutter_painter = ui.painter_at(gutter_rect);
+                let visuals = ui.visuals();
+                let mut number_color = visuals.weak_text_color();
+                if visuals.dark_mode {
+                    number_color = number_color.lerp_to_gamma(visuals.text_color(), 0.5);
+                }
                 let (first_number, prefix, number_hint) =
                     match (view.first_line_number, view.estimated_first_line_number) {
                         (Some(exact), _) => (exact, "", None),
@@ -777,7 +813,7 @@ impl Reader {
                             Align2::RIGHT_CENTER,
                             number,
                             number_font.clone(),
-                            weak,
+                            number_color,
                         );
                         if !prefix.is_empty() {
                             gutter_painter.text(
@@ -785,7 +821,7 @@ impl Reader {
                                 Align2::RIGHT_CENTER,
                                 prefix,
                                 number_font.clone(),
-                                weak,
+                                number_color,
                             );
                         }
                     }
@@ -794,7 +830,7 @@ impl Reader {
                         Pos2::new(gutter_rect.right(), y + row_height),
                     );
                     let gutter = ui.interact(
-                        line_rect.intersect(gutter_rows),
+                        line_rect.intersect(gutter_rect),
                         ui.id().with(("行号", index)),
                         Sense::hover(),
                     );
@@ -1252,9 +1288,6 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    const EXPECTED_CONTENT_PADDING: f32 = 2.0;
-    const CONTENT_INSETS: f32 = 2.0 * EXPECTED_CONTENT_PADDING;
-
     fn frame(ctx: &egui::Context, reader: &mut Reader, mut input: egui::RawInput) {
         input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 600.0)));
         let output = ctx.run(input, |ctx| reader.show(ctx));
@@ -1262,16 +1295,25 @@ mod tests {
     }
 
     #[test]
-    fn content_padding_collapses_each_narrow_dimension_at_its_center() {
-        for (size, inner) in [
-            (Vec2::ZERO, Vec2::ZERO),
-            (egui::vec2(1.0, 8.0), egui::vec2(0.0, 4.0)),
-            (egui::vec2(8.0, 1.0), egui::vec2(4.0, 0.0)),
-        ] {
-            let pane = Rect::from_min_size(egui::pos2(12.0, 20.0), size);
-            let content = padded_content_rect(pane);
-            assert_eq!(content.size(), inner);
-            assert_eq!(content.center(), pane.center());
+    fn tiny_source_panes_keep_the_entire_available_clip() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "x").unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::new(&ctx, Some(file.path().into()));
+        reader.show_line_numbers = false;
+        ready(&ctx, &mut reader);
+        for size in [Vec2::ZERO, egui::vec2(1.0, 8.0), egui::vec2(8.0, 1.0)] {
+            let window = size + egui::vec2(0.0, STATUS_BAR_HEIGHT);
+            let output = scroll_frame(&ctx, &mut reader, window, vec![]);
+            let clip = output.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Text(text) if text.galley.text() == "x" => Some(item.clip_rect),
+                _ => None,
+            });
+            if size == Vec2::ZERO {
+                assert!(clip.is_none_or(|clip| !clip.is_positive()));
+            } else {
+                assert_eq!(clip, Some(Rect::from_min_size(Pos2::ZERO, size)));
+            }
         }
     }
 
@@ -1910,7 +1952,7 @@ mod tests {
         await_counter(&ctx, &mut reader, "1 / 1");
         let output = scroll_frame(&ctx, &mut reader, egui::vec2(900.0, 600.0), vec![]);
         assert!(output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Rect(rect)
-            if rect.fill == ctx.style().visuals.selection.bg_fill && rect.rect.width() == 2.0 && rect.rect.top() == EXPECTED_CONTENT_PADDING)));
+            if rect.fill == ctx.style().visuals.selection.bg_fill && rect.rect.width() == 2.0 && rect.rect.top() == ctx.content_rect().top())));
         find_input(
             &ctx,
             &mut reader,
@@ -2009,7 +2051,7 @@ mod tests {
                 .find_map(|item| {
                     if let egui::Shape::Rect(rect) = &item.shape
                         && rect.fill == ctx.style().visuals.selection.bg_fill
-                        && rect.rect.top() == bounds.top() + EXPECTED_CONTENT_PADDING
+                        && rect.rect.top() == bounds.top()
                     {
                         return Some(rect.rect);
                     }
@@ -2059,10 +2101,7 @@ mod tests {
                 .size()
                 .y
         });
-        assert_eq!(
-            first.y - first_height / 2.0,
-            ctx.content_rect().top() + EXPECTED_CONTENT_PADDING
-        );
+        assert_eq!(first.y - first_height / 2.0, ctx.content_rect().top());
         frame(
             &ctx,
             &mut reader,
@@ -2433,10 +2472,7 @@ mod tests {
                 _ => None,
             });
             let pane = Rect::from_min_max(Pos2::ZERO, egui::pos2(size.x, top));
-            assert_eq!(
-                text_clip.expect("应绘制正文"),
-                pane.shrink(EXPECTED_CONTENT_PADDING)
-            );
+            assert_eq!(text_clip.expect("应绘制正文"), pane);
             let [Some(horizontal), Some(vertical)] = painted_thumb_areas(&output) else {
                 panic!("鼠标在正文时应显示两个滑块");
             };
@@ -2954,10 +2990,7 @@ mod tests {
             .ceil()
             + ROW_PADDING;
         for (width, rows) in [(900.0, 3), (300.0, 3), (300.0, 7)] {
-            let size = egui::vec2(
-                width,
-                row_height * rows as f32 + STATUS_BAR_HEIGHT + CONTENT_INSETS,
-            );
+            let size = egui::vec2(width, row_height * rows as f32 + STATUS_BAR_HEIGHT);
             check_scrollbar_layout(&ctx, &mut reader, size, [width == 300.0, true]);
             // 额外一行仅供预读，翻页使用状态栏上方实际能绘制的行数。
             assert_eq!(reader.dimensions.0, rows + 1);
@@ -2997,10 +3030,7 @@ mod tests {
                 .ceil()
                 + ROW_PADDING;
             for visible in [12, 14] {
-                let size = egui::vec2(
-                    600.0,
-                    visible as f32 * row_height + STATUS_BAR_HEIGHT + CONTENT_INSETS,
-                );
+                let size = egui::vec2(600.0, visible as f32 * row_height + STATUS_BAR_HEIGHT);
                 check_scrollbar_layout(&ctx, &mut reader, size, [false, true]);
                 for line in [1, total] {
                     reader.navigate(Navigation::Line(line as u64));
@@ -3047,13 +3077,24 @@ mod tests {
         check_scrollbar_layout(&ctx, &mut reader, egui::vec2(300.0, 230.0), [false; 2]);
         write!(file, "{}\nb\nc", "x".repeat(LINE_WIDTH)).unwrap();
         reader.open(&ctx, file.path().into());
+        ready(&ctx, &mut reader);
+        let gutter_width = scroll_frame(&ctx, &mut reader, egui::vec2(900.0, 600.0), vec![])
+            .shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                egui::Shape::Text(text) if text.galley.text() == "1" => {
+                    Some(item.clip_rect.width())
+                }
+                _ => None,
+            })
+            .expect("应显示行号栏");
         let font = FontId::monospace(FONT_SIZE);
         let (cell, glyph_height) =
             ctx.fonts_mut(|fonts| (fonts.glyph_width(&font, '0'), fonts.row_height(&font)));
         // 多留半格，避免窗口宽度取整改变完整列数。
-        let width = ((LINE_WIDTH as f32 + 0.5) * cell).round() + CONTENT_INSETS;
+        let width = (gutter_width + (LINE_WIDTH as f32 + 0.5) * cell).round();
         let narrow_width = (width - cell).round();
-        let height = 3.0 * (glyph_height.ceil() + ROW_PADDING) + STATUS_BAR_HEIGHT + CONTENT_INSETS;
+        let height = 3.0 * (glyph_height.ceil() + ROW_PADDING) + STATUS_BAR_HEIGHT;
         for (window_width, window_height, expected) in [
             (width, height, [false, false]),
             (narrow_width, height, [true, false]),
@@ -3099,7 +3140,7 @@ mod tests {
             .fonts_mut(|fonts| fonts.row_height(&FontId::monospace(FONT_SIZE)))
             .ceil()
             + ROW_PADDING;
-        let size = egui::vec2(570.0, height * 3.0 + STATUS_BAR_HEIGHT + CONTENT_INSETS);
+        let size = egui::vec2(570.0, height * 3.0 + STATUS_BAR_HEIGHT);
         check_scrollbar_layout(&ctx, &mut reader, size, [false, true]);
         let view = reader.session.as_ref().unwrap().view().unwrap();
         assert_eq!(view.rows[3].width_columns, 800);
@@ -3264,10 +3305,17 @@ mod tests {
                 let text = Rect::from_min_size(shape.pos, shape.galley.size());
                 if label == "1" {
                     assert!(band.rect.contains_rect(text));
+                    let visuals = &ctx.style().visuals;
+                    let ink = band.fill.blend(shape.galley.job.sections[0].format.color);
+                    let weak = band.fill.blend(visuals.weak_text_color());
+                    if visuals.dark_mode {
+                        assert!(weak.intensity() < ink.intensity());
+                        assert!(ink.intensity() < visuals.text_color().intensity());
+                    } else {
+                        assert_eq!(ink, weak);
+                    }
                 } else {
-                    assert!(
-                        (text.left() - band.rect.right() - EXPECTED_CONTENT_PADDING).abs() <= 0.5
-                    );
+                    assert!((text.left() - band.rect.right()).abs() <= 0.5);
                 }
             }
         }
@@ -3293,7 +3341,7 @@ mod tests {
             let right = center_x(&number) + half_number;
             let text_left = center_x("x") - cell / 2.0;
             assert!((left - ctx.content_rect().left() - 3.0).abs() < 0.5);
-            assert!((text_left - right - cell / 2.0 - EXPECTED_CONTENT_PADDING).abs() < 0.5);
+            assert!((text_left - right - cell / 2.0).abs() < 0.5);
         }
     }
 
@@ -3378,10 +3426,7 @@ mod tests {
             let labels = painted_text(&ctx, &mut reader);
             let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(FONT_SIZE), '0'));
             let first_text = labels.iter().find(|(text, _)| text == "x").unwrap().1;
-            let expected_left = ctx.content_rect().left()
-                + GUTTER_LEFT_PADDING
-                + 3.5 * cell
-                + EXPECTED_CONTENT_PADDING;
+            let expected_left = ctx.content_rect().left() + GUTTER_LEFT_PADDING + 3.5 * cell;
             assert!(
                 (first_text.x - cell / 2.0 - expected_left).abs() < 0.5,
                 "行 {line}"
@@ -3416,7 +3461,7 @@ mod tests {
             for item in output
                 .shapes
                 .into_iter()
-                .filter(|item| item.clip_rect.y_range().contains(EXPECTED_CONTENT_PADDING))
+                .filter(|item| item.clip_rect.y_range().contains(ctx.content_rect().top()))
             {
                 match item.shape {
                     egui::Shape::Text(run) => {
@@ -3444,10 +3489,7 @@ mod tests {
                 file.path(),
                 xs[0],
             );
-            assert_eq!(
-                clip.right(),
-                ctx.content_rect().right() - EXPECTED_CONTENT_PADDING
-            );
+            assert_eq!(clip.right(), ctx.content_rect().right());
             // 最后的半列也要绘入裁切区，误差由字形的像素对齐产生。
             assert!((xs.last().unwrap() + cell) >= clip.right() - 1.0);
             if offset == 0 {

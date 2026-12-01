@@ -11,7 +11,7 @@ fn paint(ctx: &egui::Context, reader: &mut Reader, input: egui::RawInput) -> boo
     let output = scroll_frame(ctx, reader, WINDOW, input.events);
     let plain = super::super::grid::editor_text_color(&ctx.style().visuals);
     let colored = output.shapes.iter().any(|item| {
-        item.clip_rect.right() == WINDOW.x - EXPECTED_CONTENT_PADDING
+        item.clip_rect.right() == WINDOW.x
             && item.clip_rect.bottom() < WINDOW.y
             && item.clip_rect.height() > WINDOW.y / 2.0
             && matches!(&item.shape, egui::Shape::Text(shape)

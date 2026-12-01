@@ -13,10 +13,8 @@ use std::sync::Arc;
 use url::Url;
 use vast::{MARKDOWN_PAGE_BYTES, MarkdownSource, Session, markdown_page_count};
 
-use crate::ui::{CONTENT_PADDING, padded_content_rect};
-
-const SIDE_MARGIN: i8 = 12 + CONTENT_PADDING;
-const VERTICAL_MARGIN: i8 = 8 + CONTENT_PADDING;
+const SIDE_MARGIN: i8 = 12;
+const VERTICAL_MARGIN: i8 = 8;
 
 /// 滚动位置跨页时保留整数页号，仅在附近三页使用 egui 的像素坐标。
 #[derive(Default)]
@@ -155,8 +153,7 @@ impl MarkdownRenderer {
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // 滚动中的字形也要留出固定边距，滑块仍沿外层窗格绘制。
-                ui.shrink_clip_rect(padded_content_rect(bounds));
+                ui.shrink_clip_rect(bounds);
                 egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(SIDE_MARGIN, VERTICAL_MARGIN))
                     .show(ui, |ui| {

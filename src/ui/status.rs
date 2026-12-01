@@ -1,7 +1,7 @@
 //! 状态栏沿用正文的显示格。可见光标取自当前布局，只有离屏或长行片段才需要后台查询。
 
 use super::{Reader, STATUS_BAR_HEIGHT, edit_cursor::row_cursor, editor_font};
-use eframe::egui::{self, Align, Label, Layout, Rect, RichText, Ui, UiBuilder};
+use eframe::egui::{self, Align, Color32, Label, Layout, Rect, RichText, Ui, UiBuilder};
 use vast::{CaretPositionTask, FileFormat, LineEnding, Session};
 
 #[derive(Default)]
@@ -127,14 +127,17 @@ impl Reader {
             self.status.update(session, self.caret_byte());
         }
         let bar = Rect::from_min_max(egui::pos2(bounds.left(), top), bounds.max);
-        let visuals = ui.visuals();
-        let ink = visuals.text_color();
-        ui.painter()
-            .rect_filled(bar, 0, visuals.panel_fill.lerp_to_gamma(ink, 0.025));
+        let background = if ui.visuals().dark_mode {
+            Color32::from_rgb(0x24, 0x56, 0x37)
+        } else {
+            Color32::from_rgb(0x17, 0x5a, 0x68)
+        };
+        let ink = Color32::from_rgb(0xf0, 0xfa, 0xfb);
+        ui.painter().rect_filled(bar, 0, background);
         ui.painter().hline(
             bar.x_range(),
             top,
-            (1.0, visuals.panel_fill.lerp_to_gamma(ink, 0.15)),
+            (1.0, background.lerp_to_gamma(ink, 0.22)),
         );
         let mut strip = ui.new_child(
             UiBuilder::new()
@@ -143,6 +146,13 @@ impl Reader {
         );
         strip.shrink_clip_rect(bar);
         strip.spacing_mut().item_spacing.x = 14.0;
+        // 通过栏内控件的前景色绘制，省略路径的悬浮提示可继续使用弹层自己的文字颜色。
+        let visuals = strip.visuals_mut();
+        visuals.disabled_alpha = 0.75;
+        visuals.widgets.noninteractive.fg_stroke.color = ink;
+        visuals.widgets.inactive.fg_stroke.color = ink;
+        visuals.widgets.hovered.fg_stroke.color = Color32::WHITE;
+        visuals.widgets.active.fg_stroke.color = Color32::WHITE;
         let position = if format.is_some() {
             self.status.label()
         } else {

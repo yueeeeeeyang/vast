@@ -27,14 +27,6 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc != 4) return 1;
         NSString *identifier = @(argv[1]), *path = @(argv[2]), *action = @(argv[3]);
-        if ([action isEqualToString:@"new-window"]) {
-            NSBundle *bundle = [NSBundle bundleWithPath:path];
-            if (![bundle.bundleIdentifier isEqualToString:identifier]) return 4;
-            launchEditorWindow(bundle, nil);
-            // 给 Launch Services 的异步请求留出事件循环，测试端看到新窗口后会停止探针。
-            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:25]];
-            return 5;
-        }
         NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
             kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
         if (!windows) return 2;
@@ -47,13 +39,32 @@ int main(int argc, const char *argv[]) {
                 continue;
             }
             NSUInteger count = 0;
+            NSDictionary *bounds = nil;
             for (NSDictionary *window in windows) {
                 if ([window[(NSString *)kCGWindowOwnerPID] intValue] == app.processIdentifier &&
-                    [window[(NSString *)kCGWindowLayer] intValue] == 0) count++;
+                    [window[(NSString *)kCGWindowLayer] intValue] == 0) {
+                    count++;
+                    bounds = window[(NSString *)kCGWindowBounds];
+                }
+            }
+            if ([action isEqualToString:@"new-window"]) {
+                CGRect rect;
+                if (count != 1 || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &rect)) return 4;
+                // Quartz 从主屏左上角计量，AppKit 用主屏左下角作原点。
+                rect.origin.y = NSMaxY(NSScreen.screens.firstObject.frame) - NSMaxY(rect);
+                for (NSScreen *screen in NSScreen.screens) {
+                    if (NSPointInRect(NSMakePoint(NSMidX(rect), NSMidY(rect)), screen.frame)) {
+                        launchBlankWindow([NSBundle bundleWithURL:app.bundleURL], rect, screen);
+                        // 保持异步启动请求的事件循环，直至测试端确认新窗口已出现。
+                        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:25]];
+                        return 5;
+                    }
+                }
+                return 4;
             }
             [records addObject:@{@"pid": @(app.processIdentifier),
                 @"regular": @(app.activationPolicy == NSApplicationActivationPolicyRegular),
-                @"executable": app.executableURL.path ?: @"", @"windows": @(count),
+                @"executable": app.executableURL.path ?: @"", @"windows": @(count), @"bounds": bounds ?: @{},
                 @"hidden": @(app.hidden), @"ready": @(app.finishedLaunching)}];
         }
         NSData *result = [NSJSONSerialization dataWithJSONObject:records options:0 error:nil];
@@ -188,6 +199,17 @@ class LauncherTests(unittest.TestCase):
         self.assertTrue(original < both)
         self.assert_documents([document], both)
         self.assert_documents([document], original)
+
+        def staggered():
+            bounds = [app["bounds"] for app in self.inspect() if app["windows"] == 1]
+            if len(bounds) != 2:
+                return False
+            parent, child = bounds
+            # 等新窗口达到最终尺寸，避免把启动期间短暂的居中位置当成错开。
+            return ((parent["Width"], parent["Height"]) == (child["Width"], child["Height"])
+                    and max(abs(parent["X"] - child["X"]), abs(parent["Y"] - child["Y"])) >= 16)
+
+        self.wait_for(staggered, "新窗口完成布局后仍与原窗口重合")
 
     def test_reopen_restores_the_existing_hidden_window(self):
         self.open("-j")

@@ -109,7 +109,7 @@ fn preview_overlays_only_the_scrollable_axes_and_hides_them_outside() {
 }
 
 #[test]
-fn preview_content_is_inset_while_both_scrollbars_touch_the_pane() {
+fn preview_uses_the_full_pane_and_keeps_its_reading_margin() {
     for mode in [markdown::Mode::Reading, markdown::Mode::Split] {
         let (_file, ctx, mut reader) = preview(&table(20, 75), mode);
         let output = scroll_frame(
@@ -139,8 +139,8 @@ fn preview_content_is_inset_while_both_scrollbars_touch_the_pane() {
                 _ => None,
             })
             .expect("预览应绘制标题");
-        assert_eq!(clip, pane.shrink(EXPECTED_CONTENT_PADDING));
-        assert_eq!(heading.x, left + 12.0 + EXPECTED_CONTENT_PADDING);
+        assert_eq!(clip, pane);
+        assert_eq!(heading.x, left + 12.0);
         let [Some(horizontal), Some(vertical)] = painted_thumb_areas(&output) else {
             panic!("长宽溢出的表格应同时显示两个滑块")
         };

@@ -288,7 +288,7 @@ fn held_drag_aligns_the_last_row_with_the_bottom_of_the_viewport() {
         .fonts_mut(|fonts| fonts.row_height(&FontId::monospace(FONT_SIZE)))
         .ceil()
         + ROW_PADDING;
-    let view_height = WINDOW.y - STATUS_BAR_HEIGHT - CONTENT_INSETS;
+    let view_height = WINDOW.y - STATUS_BAR_HEIGHT;
     let start = egui::pos2(130.0, 100.0);
     let below = egui::pos2(start.x, WINDOW.y + row_height * 4.0);
     scroll_frame(

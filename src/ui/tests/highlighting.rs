@@ -32,7 +32,7 @@ fn luminance(color: egui::Color32) -> f32 {
 }
 
 /// 按实际文字和底色计算对比度。
-fn assert_contrast(ink: egui::Color32, paper: egui::Color32, minimum: f32) {
+pub(super) fn assert_contrast(ink: egui::Color32, paper: egui::Color32, minimum: f32) {
     let foreground = luminance(ink);
     let background = luminance(paper);
     let ratio = (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05);

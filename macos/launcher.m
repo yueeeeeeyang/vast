@@ -8,7 +8,7 @@
 @end
 
 // 空参数启动独立草稿；已有文件作为单个绝对路径传入，以保留空格和换行。
-static void launchEditorWindow(NSBundle *bundle, NSString *path) {
+static void launchEditorWindow(NSBundle *bundle, NSString *path, NSString *placement) {
     NSArray<NSString *> *arguments = path ? @[[NSURL fileURLWithPath:path].absoluteURL.path] : @[];
     void (^reportFailure)(NSError *) = ^(NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -23,6 +23,7 @@ static void launchEditorWindow(NSBundle *bundle, NSString *path) {
         NSWorkspaceOpenConfiguration *configuration = NSWorkspaceOpenConfiguration.configuration;
         configuration.createsNewApplicationInstance = YES;
         configuration.arguments = arguments;
+        if (placement) configuration.environment = @{@"VAST_NEW_WINDOW": placement};
         [NSWorkspace.sharedWorkspace openApplicationAtURL:bundle.bundleURL configuration:configuration
                                        completionHandler:^(__unused NSRunningApplication *application, NSError *error) {
             if (error) {
@@ -34,6 +35,9 @@ static void launchEditorWindow(NSBundle *bundle, NSString *path) {
         NSTask *editor = [[NSTask alloc] init];
         editor.executableURL = bundle.executableURL;
         editor.arguments = arguments;
+        NSMutableDictionary *environment = NSProcessInfo.processInfo.environment.mutableCopy;
+        environment[@"VAST_NEW_WINDOW"] = placement;
+        editor.environment = environment;
         NSError *error = nil;
         if (![editor launchAndReturnError:&error]) {
             reportFailure(error);
@@ -41,9 +45,24 @@ static void launchEditorWindow(NSBundle *bundle, NSString *path) {
     }
 }
 
+// 以主屏左上为全局原点传递原窗口和可用桌面，保留副屏的负坐标并避开菜单栏与 Dock。
+static void launchBlankWindow(NSBundle *bundle, NSRect sourceFrame, NSScreen *screen) {
+    NSString *placement = nil;
+    if (screen) {
+        CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
+        NSRect work = screen.visibleFrame;
+        placement = [NSString stringWithFormat:@"%.0f,%.0f,%.0f,%.0f,1,%.0f,%.0f,%.0f,%.0f",
+                     NSMinX(sourceFrame), top - NSMaxY(sourceFrame),
+                     NSWidth(screen.frame), NSHeight(screen.frame),
+                     NSMinX(work), top - NSMaxY(work), NSMaxX(work), top - NSMinY(work)];
+    }
+    launchEditorWindow(bundle, nil, placement);
+}
+
 // 菜单和 Finder 共用同一启动方式，确保新增窗口也使用当前应用包的身份。
 void vast_open_new_window(void) {
-    launchEditorWindow(NSBundle.mainBundle, nil);
+    NSWindow *source = NSApp.keyWindow ?: NSApp.mainWindow;
+    launchBlankWindow(NSBundle.mainBundle, source.frame, source.screen);
 }
 
 @implementation VastDocumentEvents
@@ -53,7 +72,7 @@ void vast_open_new_window(void) {
     if (!self.windowCreated && !self.initialPath) {
         self.initialPath = path;
     } else {
-        launchEditorWindow(NSBundle.mainBundle, path);
+        launchEditorWindow(NSBundle.mainBundle, path, nil);
     }
 }
 

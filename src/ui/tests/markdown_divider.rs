@@ -97,9 +97,9 @@ fn dragging_the_divider_resizes_both_panes_and_preserves_source_selection() {
             })
             .expect("两栏应继续绘制文字");
         if source_side {
-            assert_eq!(clip.right(), adjusted - EXPECTED_CONTENT_PADDING);
+            assert_eq!(clip.right(), adjusted);
         } else {
-            assert_eq!(clip.left(), adjusted + EXPECTED_CONTENT_PADDING);
+            assert_eq!(clip.left(), adjusted);
         }
     }
     assert_eq!(reader.editor.cursor.selection(), selection);

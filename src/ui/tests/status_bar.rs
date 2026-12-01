@@ -27,6 +27,22 @@ fn fields(ctx: &egui::Context, reader: &mut Reader) -> Vec<String> {
         .collect()
 }
 
+/// 取最终字形顶点，计入 egui 填入的默认字色和禁用控件的透明度。
+fn drawn_ink(ctx: &egui::Context, text: egui::epaint::ClippedShape) -> egui::Color32 {
+    let primitive = ctx
+        .tessellate(vec![text], ctx.pixels_per_point())
+        .pop()
+        .unwrap();
+    let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive else {
+        panic!("状态文字应绘制为字形网格");
+    };
+    mesh.vertices
+        .iter()
+        .find(|v| v.uv != egui::epaint::WHITE_UV)
+        .unwrap()
+        .color
+}
+
 fn click_status_encoding(ctx: &egui::Context, reader: &mut Reader, encoding: &str) {
     let (_, bounds, _) = drawn_fields(ctx, reader, egui::vec2(900.0, 600.0))
         .into_iter()
@@ -488,6 +504,7 @@ fn long_path_is_elided_without_covering_status_fields_on_a_narrow_window() {
     let path = dir.path().join(format!("{}.txt", "document".repeat(25)));
     std::fs::write(&path, b"\xef\xbb\xbfstatus body\r\n\xff\n").unwrap();
     let ctx = egui::Context::default();
+    ctx.set_theme(egui::Theme::Light);
     let mut reader = Reader::new(&ctx, Some(path.clone()));
     ready(&ctx, &mut reader);
     let items = drawn_fields(&ctx, &mut reader, egui::vec2(540.0, 280.0));
@@ -505,6 +522,7 @@ fn long_path_is_elided_without_covering_status_fields_on_a_narrow_window() {
     );
     assert!(items.last().unwrap().1.right() <= 540.0);
     ctx.style_mut(|style| {
+        style.animation_time = 0.0;
         style.interaction.tooltip_delay = 0.0;
         style.interaction.show_tooltips_only_when_still = false;
     });
@@ -516,9 +534,64 @@ fn long_path_is_elided_without_covering_status_fields_on_a_narrow_window() {
         vec![egui::Event::PointerMoved(items[0].1.center())],
     );
     let hovered = scroll_frame(&ctx, &mut reader, size, vec![]);
-    assert!(hovered.shapes.iter().any(|item| matches!(&item.shape,
+    let tooltip = hovered.shapes.into_iter().find(|item| matches!(&item.shape,
         egui::Shape::Text(text) if !text.galley.elided && text.galley.job.text == path.to_string_lossy()
-    )), "路径省略时应可悬停查看完整字符");
+    )).expect("路径省略时应可悬停查看完整字符");
+    let paper = ctx.style().visuals.window_fill;
+    highlighting::assert_contrast(paper.blend(drawn_ink(&ctx, tooltip)), paper, 4.5);
+}
+
+#[test]
+fn status_colors_stand_apart_from_the_editor_and_keep_all_fields_readable() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let size = egui::vec2(900.0, 600.0);
+    let bar = Rect::from_min_max(egui::pos2(0.0, size.y - STATUS_BAR_HEIGHT), size.to_pos2());
+    let ctx = egui::Context::default();
+    for path in [None, Some(file.path().to_owned())] {
+        let encoding_disabled = path.is_none();
+        let mut reader = Reader::new(&ctx, path);
+        ready(&ctx, &mut reader);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            let output = scroll_frame(&ctx, &mut reader, size, vec![]);
+            let fill = output
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    egui::Shape::Rect(shape) if shape.rect == bar => Some(shape.fill),
+                    _ => None,
+                })
+                .expect("应绘制覆盖整个状态栏的底色");
+            let [r, g, b, _] = fill.to_array();
+            assert!(
+                r.max(g).max(b) - r.min(g).min(b) >= 24,
+                "状态栏应有可辨认的色调"
+            );
+            match theme {
+                egui::Theme::Dark => assert!(g > r.max(b), "暗色状态栏应为绿色：{fill:?}"),
+                egui::Theme::Light => assert!(b >= g && g > r, "浅色状态栏应为蓝青色：{fill:?}"),
+            }
+            highlighting::assert_contrast(fill, ctx.style().visuals.panel_fill, 1.5);
+            let mut fields = 0;
+            for item in output.shapes {
+                let egui::Shape::Text(text) = &item.shape else {
+                    continue;
+                };
+                if !bar.contains(text.visual_bounding_rect().center()) {
+                    continue;
+                }
+                let disabled = encoding_disabled && text.galley.text() == "UTF-8";
+                let ink = drawn_ink(&ctx, item);
+                highlighting::assert_contrast(
+                    fill.blend(ink),
+                    fill,
+                    if disabled { 4.5 } else { 7.0 },
+                );
+                fields += 1;
+            }
+            assert_eq!(fields, 5, "应检查路径、模式、编码、行尾和光标位置");
+        }
+    }
 }
 
 #[test]

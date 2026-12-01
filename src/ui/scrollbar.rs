@@ -38,9 +38,9 @@ impl ThumbState {
     /// 两轴共用中性灰，悬停和拖动时逐级提高与当前主题背景的对比。
     fn color(self, visuals: &egui::Visuals) -> egui::Color32 {
         let (light, dark) = match self {
-            Self::Idle => (176, 148),
-            Self::Hovered => (156, 164),
-            Self::Held => (136, 180),
+            Self::Idle => (176, 104),
+            Self::Hovered => (156, 120),
+            Self::Held => (136, 136),
         };
         egui::Color32::from_gray(if visuals.dark_mode { dark } else { light })
     }
@@ -968,12 +968,11 @@ mod tests {
                     "滑块应使用中性灰"
                 );
             }
-            let expected_idle = if theme == egui::Theme::Light {
-                176
-            } else {
-                148
+            let expected_grays = match theme {
+                egui::Theme::Light => [176, 156, 136],
+                egui::Theme::Dark => [104, 120, 136],
             };
-            assert_eq!(idle.r(), expected_idle);
+            assert_eq!([idle.r(), hovered.r(), held.r()], expected_grays);
             assert!(contrast(idle) < contrast(hovered));
             assert!(contrast(hovered) < contrast(held));
             assert!(contrast(idle) < contrast(style.visuals.widgets.inactive.fg_stroke.color));

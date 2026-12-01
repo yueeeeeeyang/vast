@@ -1,11 +1,14 @@
-use eframe::egui::{self, Vec2, ViewportCommand};
+use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand};
+use std::io;
 
 pub(crate) const COMPACT_WINDOW: Vec2 = Vec2::new(540.0, 280.0);
 const MAX_INITIAL_SIZE: Vec2 = Vec2::new(1200.0, 800.0);
 const SCREEN_FRACTION: f32 = 2.0 / 3.0;
+const CASCADE_OFFSET: f32 = 28.0;
+const NEW_WINDOW_ENV: &str = "VAST_NEW_WINDOW";
 
 /// 从当前安装位置启动空白窗口。启动错误交给原窗口，macOS 的异步错误由 AppKit 显示。
-pub(crate) fn open_new_window() -> std::io::Result<()> {
+pub(crate) fn open_new_window(_ctx: &egui::Context) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         unsafe extern "C" {
@@ -17,30 +20,182 @@ pub(crate) fn open_new_window() -> std::io::Result<()> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        launch_blank_editor(&std::env::current_exe()?)
+        #[cfg(windows)]
+        let geometry = parent_geometry(_ctx)?;
+        // X11 可比较全局位置，Wayland 则交给合成器决定。
+        #[cfg(not(windows))]
+        let geometry = _ctx.input(|i| i.viewport().outer_rect).map(|outer| {
+            let origin = outer.min * _ctx.pixels_per_point();
+            format!("{},{}", origin.x, origin.y)
+        });
+        launch_blank_editor(&std::env::current_exe()?, geometry.as_deref())
     }
 }
 
-/// 仅传递可执行文件路径，避免把原窗口文件或启动参数带进新草稿。
+/// 使用原窗口占比最大的屏幕，取其完整边界与排除任务栏的工作区，均为桌面像素。
+#[cfg(windows)]
+fn parent_geometry(ctx: &egui::Context) -> io::Result<Option<String>> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    };
+    let Some(outer) = ctx.input(|i| i.viewport().outer_rect) else {
+        return Ok(None);
+    };
+    let pixels = ctx.pixels_per_point();
+    let origin = outer.min * pixels;
+    let end = outer.max * pixels;
+    let rect = RECT {
+        left: origin.x.round() as i32,
+        top: origin.y.round() as i32,
+        right: end.x.round() as i32,
+        bottom: end.y.round() as i32,
+    };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // 系统只在此调用内读写栈上的矩形和监视器信息。
+    if unsafe {
+        GetMonitorInfoW(
+            MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST),
+            &raw mut info,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let screen = info.rcMonitor;
+    let work = info.rcWork;
+    Ok(Some(format!(
+        "{},{},{},{},{},{},{},{},{}",
+        rect.left,
+        rect.top,
+        screen.right - screen.left,
+        screen.bottom - screen.top,
+        pixels / ctx.zoom_factor(),
+        work.left,
+        work.top,
+        work.right,
+        work.bottom
+    )))
+}
+
+/// 仅给子进程传递这次布局，让原窗口或命令行附带的文件参数留在原进程。
 #[cfg(not(target_os = "macos"))]
-fn launch_blank_editor(executable: &std::path::Path) -> std::io::Result<()> {
+fn launch_blank_editor(executable: &std::path::Path, geometry: Option<&str>) -> io::Result<()> {
     // Linux 需要回收退出的子进程，异步回收允许任一窗口先关闭。
     #[cfg(target_os = "linux")]
     use async_process::Command;
     #[cfg(not(target_os = "linux"))]
     use std::process::Command;
-    Command::new(executable).spawn().map(drop)
+    let mut child = Command::new(executable);
+    if let Some(geometry) = geometry {
+        child.env(NEW_WINDOW_ENV, geometry);
+    } else {
+        child.env_remove(NEW_WINDOW_ENV);
+    }
+    child.spawn().map(drop)
+}
+
+/// macOS 使用原生逻辑点，其余平台使用原生像素；scale 表示每个逻辑点的桌面坐标单位数。
+pub(crate) struct ParentWindow {
+    origin: Pos2,
+    monitor: Vec2,
+    scale: f32,
+    work_area: Rect,
+}
+
+impl ParentWindow {
+    fn parse(geometry: &str) -> Option<Self> {
+        let fields = geometry
+            .split(',')
+            .map(str::parse::<f32>)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        if !fields.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let &[x, y, width, height, scale, left, top, right, bottom] = fields.as_slice() else {
+            return None;
+        };
+        let work_area = Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom));
+        let monitor = egui::vec2(width, height) / scale;
+        if scale <= 0.0
+            || !monitor.is_finite()
+            || monitor.x <= 0.0
+            || monitor.y <= 0.0
+            || !work_area.is_positive()
+        {
+            return None;
+        }
+        Some(Self {
+            origin: egui::pos2(x, y),
+            monitor,
+            scale,
+            work_area,
+        })
+    }
+
+    /// 靠近工作区右边或下边时回到该轴起点，极小工作区优先让窗口可见。
+    fn next_position(&self, outer_size: Vec2) -> Pos2 {
+        let forward = self.origin + Vec2::splat(CASCADE_OFFSET * self.scale);
+        let area = self.work_area;
+        let last = (area.max - outer_size * self.scale).max(area.min);
+        let axis = |current: f32, next: f32, min: f32, max: f32| {
+            if next <= max {
+                next.max(min)
+            } else if current <= min {
+                max
+            } else {
+                min
+            }
+        };
+        egui::pos2(
+            axis(self.origin.x, forward.x, area.min.x, last.x),
+            axis(self.origin.y, forward.y, area.min.y, last.y),
+        )
+    }
 }
 
 #[derive(Default)]
 pub(crate) enum StartupWindow {
     #[default]
     Initial,
+    Cascaded(ParentWindow),
+    SystemPosition(Pos2),
     AwaitingMonitor(Vec2),
     Finished,
 }
 
 impl StartupWindow {
+    /// 新窗口携带父窗口的位置；直接启动或打开文件时仍使用常规初始布局。
+    pub(crate) fn from_environment() -> io::Result<Self> {
+        match std::env::var(NEW_WINDOW_ENV) {
+            Ok(value) => {
+                let parent = value.split_once(',').and_then(|(x, y)| {
+                    let origin = egui::pos2(x.parse().ok()?, y.parse().ok()?);
+                    origin.is_finite().then_some(Self::SystemPosition(origin))
+                });
+                parent
+                    .or_else(|| ParentWindow::parse(&value).map(Self::Cascaded))
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "新窗口的桌面坐标无效")
+                    })
+            }
+            Err(std::env::VarError::NotPresent) => Ok(Self::Initial),
+            Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+        }
+    }
+
+    /// 先在原窗口所在屏幕创建视口，首次布局再根据真实边框尺寸确定最终位置。
+    pub(crate) fn initial_position(&self) -> Option<Pos2> {
+        match self {
+            Self::Cascaded(parent) => Some(parent.origin / parent.scale),
+            _ => None,
+        }
+    }
+
     /// 首次取得所属显示器时只设置一次大小。合成器延迟提供尺寸时，优先保留用户或系统已调整的窗口。
     pub(crate) fn initialize(&mut self, ctx: &egui::Context) {
         if matches!(self, Self::Finished) {
@@ -60,6 +215,10 @@ impl StartupWindow {
             *self = Self::Finished;
             return;
         }
+        let monitor = match self {
+            Self::Cascaded(parent) => Some(parent.monitor / zoom),
+            _ => monitor,
+        };
         let Some(monitor) = monitor.filter(|size| size.is_finite() && size.x > 0.0 && size.y > 0.0)
         else {
             if matches!(self, Self::Initial) {
@@ -71,19 +230,53 @@ impl StartupWindow {
         let preferred = (monitor * zoom * SCREEN_FRACTION)
             .round()
             .clamp(Vec2::splat(1.0), MAX_INITIAL_SIZE);
+        let (preferred, cascade_position) = if let Self::Cascaded(parent) = self {
+            let decoration = ctx
+                .input(|i| i.viewport().outer_rect.zip(i.viewport().inner_rect))
+                .map_or(Vec2::ZERO, |(outer, inner)| {
+                    (outer.size() - inner.size()).max(Vec2::ZERO) * zoom
+                });
+            let available = parent.work_area.size() / parent.scale - decoration;
+            let inner = preferred.min(available.max(Vec2::splat(1.0)));
+            let units_per_point = if cfg!(target_os = "macos") {
+                zoom
+            } else {
+                ctx.pixels_per_point()
+            };
+            (
+                inner,
+                Some(parent.next_position(inner + decoration) / units_per_point),
+            )
+        } else if let Self::SystemPosition(origin) = self {
+            // X11 未提供工作区原点，保留管理器分配的位置，仅在确实重合时从默认位置错开一次。
+            let pixels = ctx.pixels_per_point();
+            let position = ctx.input(|i| i.viewport().outer_rect).and_then(|rect| {
+                ((*origin - rect.min * pixels).abs().max_elem() <= 1.0)
+                    .then(|| rect.min + Vec2::splat(CASCADE_OFFSET / zoom))
+            });
+            (preferred, position)
+        } else {
+            (preferred, None)
+        };
         let minimum = COMPACT_WINDOW.min(preferred);
         let inner_size = preferred / zoom;
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(minimum / zoom));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(inner_size));
         // macOS 将初始窗口居中，却在调整大小时保留左上角。沿用原中心也适用于负坐标的副屏。
         #[cfg(target_os = "macos")]
-        if let Some(position) = ctx.input(|input| {
-            let viewport = input.viewport();
-            let outer = viewport.outer_rect?;
-            let inner = viewport.inner_rect?;
-            (outer.is_finite() && inner.is_positive() && outer.contains_rect(inner))
-                .then(|| outer.min + (inner.size() - inner_size) * 0.5)
-        }) {
+        let cascade_position = cascade_position.or_else(|| {
+            if matches!(self, Self::SystemPosition(_)) {
+                return None;
+            }
+            ctx.input(|input| {
+                let viewport = input.viewport();
+                let outer = viewport.outer_rect?;
+                let inner = viewport.inner_rect?;
+                (outer.is_finite() && inner.is_positive() && outer.contains_rect(inner))
+                    .then(|| outer.min + (inner.size() - inner_size) * 0.5)
+            })
+        });
+        if let Some(position) = cascade_position {
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(position));
         }
         *self = Self::Finished;
@@ -100,7 +293,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let missing = directory.path().join("不存在的 Vast");
         assert_eq!(
-            launch_blank_editor(&missing).unwrap_err().kind(),
+            launch_blank_editor(&missing, None).unwrap_err().kind(),
             std::io::ErrorKind::NotFound
         );
     }
@@ -132,6 +325,104 @@ mod tests {
             }
         }
         (inner, minimum)
+    }
+
+    #[test]
+    fn new_windows_cascade_on_the_source_monitor_in_native_points() {
+        for (description, expected) in [
+            (
+                "-1400,120,1800,1200,1,-1800,24,0,1160",
+                egui::pos2(-1372.0, 148.0),
+            ),
+            (
+                "-1100,360,1800,1200,1,-1800,24,0,1160",
+                egui::pos2(-1800.0, 24.0),
+            ),
+            (
+                "-2800,240,3600,2400,2,-3600,48,0,2320",
+                egui::pos2(-2744.0, 296.0),
+            ),
+            ("0,0,100,100,1,0,0,100,100", egui::pos2(0.0, 0.0)),
+        ] {
+            let parent = ParentWindow::parse(description).unwrap();
+            assert_eq!(
+                parent.next_position(egui::vec2(1200.0, 832.0)),
+                expected,
+                "{description}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_frame_uses_the_source_screen_and_does_not_recenter_a_cascaded_window() {
+        let ctx = egui::Context::default();
+        let mut startup = StartupWindow::Cascaded(
+            ParentWindow::parse("-1400,120,1800,1200,1,-1800,24,0,1160").unwrap(),
+        );
+        let mut raw = egui::RawInput::default();
+        let window = raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        window.monitor_size = Some(egui::vec2(650.0, 450.0));
+        window.outer_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 632.0)));
+        window.inner_rect = Some(Rect::from_min_size(
+            egui::pos2(0.0, 32.0),
+            egui::vec2(800.0, 600.0),
+        ));
+        assert_eq!(startup.initial_position(), Some(egui::pos2(-1400.0, 120.0)));
+        let output = ctx.run(raw.clone(), |ctx| startup.initialize(ctx));
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(commands.contains(&ViewportCommand::InnerSize(egui::vec2(1200.0, 800.0))));
+        assert!(commands.contains(&ViewportCommand::OuterPosition(egui::pos2(-1372.0, 148.0))));
+        assert!(
+            ctx.run(raw, |ctx| startup.initialize(ctx)).viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .all(|c| !matches!(c, ViewportCommand::OuterPosition(_)))
+        );
+    }
+
+    #[test]
+    fn compositor_placement_is_adjusted_only_when_it_overlaps_the_parent() {
+        for (parent, expected) in [
+            (egui::pos2(110.0, 100.0), None),
+            (egui::pos2(100.0, 100.0), Some(egui::pos2(128.0, 128.0))),
+        ] {
+            let ctx = egui::Context::default();
+            let mut startup = StartupWindow::SystemPosition(parent);
+            let mut raw = egui::RawInput::default();
+            let window = raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            window.monitor_size = Some(egui::vec2(1600.0, 1000.0));
+            window.outer_rect = Some(Rect::from_min_size(
+                egui::pos2(100.0, 100.0),
+                egui::vec2(800.0, 632.0),
+            ));
+            let output = ctx.run(raw, |ctx| startup.initialize(ctx));
+            let position = output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .find_map(|c| {
+                    if let ViewportCommand::OuterPosition(pos) = c {
+                        Some(*pos)
+                    } else {
+                        None
+                    }
+                });
+            assert_eq!(position, expected);
+        }
+    }
+
+    #[test]
+    fn invalid_new_window_geometry_is_rejected() {
+        for geometry in [
+            "",
+            "0,0,800",
+            "NaN,0,800,600,1",
+            "0,0,800,600,0",
+            "0,0,-1,600,1",
+            "0,0,800,600,1,0,0,0,600",
+            "0,0,800,600,1,123",
+        ] {
+            assert!(ParentWindow::parse(geometry).is_none(), "{geometry}");
+        }
     }
 
     #[test]

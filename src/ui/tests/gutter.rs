@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn first_row_hit_uses_the_same_padded_origin_as_the_glyphs() {
+fn first_row_hit_and_glyphs_start_at_the_pane_edge() {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), "abcd\nefgh").unwrap();
     for show_line_numbers in [false, true] {
@@ -21,7 +21,7 @@ fn first_row_hit_uses_the_same_padded_origin_as_the_glyphs() {
             })
             .unwrap();
         assert_eq!(origin, clip.min);
-        assert_eq!(origin.y, EXPECTED_CONTENT_PADDING);
+        assert_eq!(origin.y, ctx.content_rect().top());
         let (cell, row_height) = ctx.fonts_mut(|fonts| {
             let font = editor_font();
             (
@@ -29,7 +29,7 @@ fn first_row_hit_uses_the_same_padded_origin_as_the_glyphs() {
                 fonts.row_height(&font).ceil() + ROW_PADDING,
             )
         });
-        // 点击首行底部、第二个字符中点左侧。任一轴忽略留白都会落入不同的插入位置。
+        // 点击首行底部、第二个字符中点左侧，检查命中与字形边界一致。
         let target = origin + egui::vec2(1.5 * cell - 0.5, row_height - 0.5);
         click(&ctx, &mut reader, target, egui::PointerButton::Primary);
         assert_eq!(reader.editor.cursor.selection(), 1..1);
@@ -37,11 +37,11 @@ fn first_row_hit_uses_the_same_padded_origin_as_the_glyphs() {
 }
 
 #[test]
-fn line_numbers_default_to_hidden_and_follow_the_window_menu_across_files() {
+fn line_numbers_default_to_visible_and_follow_the_window_menu_across_files() {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), "first\nsecond").unwrap();
     let ctx = egui::Context::default();
-    let mut reader = Reader::new(&ctx, None);
+    let mut reader = Reader::new_window(&ctx, None, Default::default());
     ready(&ctx, &mut reader);
     let toggle = |reader: &mut Reader| {
         click(
@@ -64,10 +64,10 @@ fn line_numbers_default_to_hidden_and_follow_the_window_menu_across_files() {
             .filter(|text| text == "1" || text == "2")
             .collect::<Vec<_>>()
     };
-    assert!(!reader.show_line_numbers);
-    assert!(line_numbers(&mut reader).is_empty());
-    toggle(&mut reader);
+    assert!(reader.show_line_numbers);
     assert_eq!(line_numbers(&mut reader), ["1"]);
+    toggle(&mut reader);
+    assert!(line_numbers(&mut reader).is_empty());
 
     reader.open(&ctx, file.path().into());
     ready(&ctx, &mut reader);
@@ -83,18 +83,19 @@ fn line_numbers_default_to_hidden_and_follow_the_window_menu_across_files() {
             })
             .expect("缺少首行正文")
     };
+    assert!(line_numbers(&mut reader).is_empty());
+    assert_eq!(body_left(&mut reader), ctx.content_rect().left());
+    toggle(&mut reader);
     assert_eq!(line_numbers(&mut reader), ["1", "2"]);
     let with_gutter = body_left(&mut reader);
     assert!(with_gutter > ctx.content_rect().left());
     toggle(&mut reader);
     assert!(line_numbers(&mut reader).is_empty());
-    assert_eq!(
-        body_left(&mut reader),
-        ctx.content_rect().left() + EXPECTED_CONTENT_PADDING
-    );
-    toggle(&mut reader);
-    assert_eq!(line_numbers(&mut reader), ["1", "2"]);
-    assert_eq!(body_left(&mut reader), with_gutter);
+    assert_eq!(body_left(&mut reader), ctx.content_rect().left());
+    let mut next = Reader::new_window(&ctx, Some(file.path().into()), Default::default());
+    ready(&ctx, &mut next);
+    assert_eq!(line_numbers(&mut next), ["1", "2"]);
+    assert_eq!(body_left(&mut next), with_gutter);
 }
 
 #[test]
@@ -138,7 +139,7 @@ fn horizontally_scrolled_text_can_be_selected_at_the_gutter_edge() {
     assert_eq!(gutter_labels, ["1", "2"]);
     // 第二行的首个可见字符来自文件，可区分正文中的箭头与阅读器附加的标记。
     let (body_glyph, body_clip) = glyph("‹");
-    assert_eq!(body_clip.left(), gutter.right() + EXPECTED_CONTENT_PADDING);
+    assert_eq!(body_clip.left(), gutter.right());
     assert!(body_glyph.intersect(body_clip).is_positive());
 
     let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(FONT_SIZE), '0'));
@@ -167,13 +168,13 @@ fn bottom_line_number_and_text_share_the_height_under_the_horizontal_thumb() {
     let font_height = ctx.fonts_mut(|fonts| fonts.row_height(&FontId::monospace(FONT_SIZE)));
     let row_height = font_height.ceil() + ROW_PADDING;
 
-    // 分别显示完整和部分末行字形；行间留白与底部内边距本身不属于文字。
+    // 分别显示完整和部分末行字形；行间留白本身不属于文字。
     for (last_row_height, inset, number, body) in [
         (font_height.ceil(), 0.0, "7", "row 7"),
         (RAIL_WIDTH, 0.0, "7", "row 7"),
         (RAIL_WIDTH, row_height - ROW_PADDING, "8", "row 8"),
     ] {
-        let status_top = row_height * 6.0 + last_row_height + CONTENT_INSETS;
+        let status_top = row_height * 6.0 + last_row_height;
         let overlay_top = status_top - RAIL_WIDTH;
         let size = egui::vec2(600.0, status_top + STATUS_BAR_HEIGHT);
         check_scrollbar_layout(&ctx, &mut reader, size, [true, true]);
@@ -208,17 +209,11 @@ fn bottom_line_number_and_text_share_the_height_under_the_horizontal_thumb() {
         };
         let (_, glyph, visible) = glyph_bounds(number).expect("滑块旁应绘制底部行号");
         assert!(visible.bottom() > overlay_top);
-        assert_eq!(
-            visible.bottom(),
-            glyph.bottom().min(status_top - EXPECTED_CONTENT_PADDING)
-        );
+        assert_eq!(visible.bottom(), glyph.bottom().min(status_top));
 
         let (body_index, glyph, visible) = glyph_bounds(body).expect("滑块下方应有正文");
         assert!(visible.bottom() > overlay_top);
-        assert_eq!(
-            visible.bottom(),
-            glyph.bottom().min(status_top - EXPECTED_CONTENT_PADDING)
-        );
+        assert_eq!(visible.bottom(), glyph.bottom().min(status_top));
         let horizontal = painted_thumb_areas(&frame)[0].unwrap();
         let thumb = thumb_in_area(&frame, horizontal);
         assert!(

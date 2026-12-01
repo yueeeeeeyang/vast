@@ -29,19 +29,26 @@ fn main() -> eframe::Result {
     let initial_file = || documents.initial_file();
     #[cfg(not(target_os = "macos"))]
     let initial_file = || std::env::args_os().nth(1).map(PathBuf::from);
+    let startup = window::StartupWindow::from_environment()
+        .map_err(|e| eframe::Error::AppCreation(e.into()))?;
+    let mut viewport = application_viewport(APP_ICON_PNG).map_err(|error| {
+        eframe::Error::AppCreation(format!("无法加载 Vast 应用图标：{error}").into())
+    })?;
+    if let Some(position) = startup.initial_position() {
+        viewport = viewport.with_position(position);
+    }
     let options = eframe::NativeOptions {
-        viewport: application_viewport(APP_ICON_PNG).map_err(|error| {
-            eframe::Error::AppCreation(format!("无法加载 Vast 应用图标：{error}").into())
-        })?,
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
         "Vast",
         options,
         Box::new(|creation| {
-            Ok(Box::new(ui::Reader::new(
+            Ok(Box::new(ui::Reader::new_window(
                 &creation.egui_ctx,
                 initial_file(),
+                startup,
             )))
         }),
     )
