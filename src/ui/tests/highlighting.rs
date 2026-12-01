@@ -42,15 +42,29 @@ fn assert_contrast(ink: egui::Color32, paper: egui::Color32, minimum: f32) {
     );
 }
 
-/// 注释在蓝色底纹内使用专用墨色，另以真实选区和搜索命中断言其对比度。
+/// 浅色词元和暗色注释在底纹内可换色，其对比度取自真实选区和搜索结果。
 fn assert_readable(visuals: &egui::Visuals, inks: &[egui::Color32], comment: egui::Color32) {
     let minimum = if visuals.dark_mode { 4.5 } else { 7.0 };
     for &ink in inks {
         assert_contrast(ink, visuals.panel_fill, minimum);
-        if ink != comment {
+        if visuals.dark_mode && ink != comment {
             assert_contrast(ink, visuals.selection.bg_fill, minimum);
         }
     }
+}
+
+/// OKLab 的坐标间距同时考虑明度与色度，能够检出色相不同但看上去都近黑的颜色。
+fn oklab(ink: egui::Color32) -> [f32; 3] {
+    let rgb = egui::Rgba::from(ink);
+    let (r, g, b) = (rgb.r(), rgb.g(), rgb.b());
+    let l = (0.41222146 * r + 0.53633255 * g + 0.051445995 * b).cbrt();
+    let m = (0.2119035 * r + 0.6806995 * g + 0.10739696 * b).cbrt();
+    let s = (0.08830246 * r + 0.28171885 * g + 0.6299787 * b).cbrt();
+    [
+        0.21045426 * l + 0.7936178 * m - 0.004072047 * s,
+        1.9779985 * l - 2.4285922 * m + 0.4505937 * s,
+        0.025904037 * l + 0.78277177 * m - 0.80867577 * s,
+    ]
 }
 
 /// 深化颜色后仍要能按色相辨认声明、调用和字段，避免四种墨色一起趋近灰色。
@@ -360,6 +374,101 @@ fn rust_and_json_tokens_are_distinct_and_readable_in_both_themes() {
         assert_readable(&ctx.style().visuals, &inks, color(code, "//"));
         inks.sort_by_key(|ink| ink.to_array());
         assert!(inks.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+}
+
+#[test]
+fn light_syntax_inks_stand_apart_and_remain_readable_under_marks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Tile.java");
+    let line = r#"class Tile { int size = brush.paint("sky", 42, true, this.value); } // note"#;
+    std::fs::write(&path, line).unwrap();
+    let ctx = egui::Context::default();
+    ctx.set_theme(egui::Theme::Light);
+    let mut reader = Reader::new(&ctx, Some(path));
+    ready(&ctx, &mut reader);
+
+    let tokens = [
+        "size", "class", "Tile", "paint", "sky", "42", "true", "value", "//",
+    ];
+    let inks = |frame: &egui::FullOutput| {
+        let code = run(frame, line);
+        tokens.map(|token| color(code, token))
+    };
+    let original = highlighted(&ctx, &mut reader, line);
+    let normal = inks(&original);
+    let perceptual = normal.map(oklab);
+    for (index, &[l, a, b]) in perceptual.iter().enumerate() {
+        assert_contrast(normal[index], ctx.style().visuals.panel_fill, 7.0);
+        for (other, &[ol, oa, ob]) in perceptual[..index].iter().enumerate() {
+            let distance = (l - ol).hypot(a - oa).hypot(b - ob);
+            let minimum = if other == 0 { 0.20 } else { 0.10 };
+            assert!(
+                distance >= minimum,
+                "{} 与 {} 的浅色色差仅为 {distance:.3}",
+                tokens[index],
+                tokens[other]
+            );
+        }
+    }
+
+    let paper = ctx.style().visuals.selection.bg_fill;
+    let code_start = run(&original, line).pos + egui::vec2(2.0, 4.0);
+    click(&ctx, &mut reader, code_start, egui::PointerButton::Primary);
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::A, Modifiers::COMMAND)],
+    );
+    let selected = scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
+    assert!(selected.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Rect(rect) if rect.fill == paper && rect.rect.contains(code_start)
+    )));
+    let marked = inks(&selected);
+    for (index, &ink) in marked.iter().enumerate() {
+        assert_contrast(ink, paper, 7.0);
+        assert!(
+            !marked[..index].contains(&ink),
+            "{} 在选区内丢失了语法色",
+            tokens[index]
+        );
+    }
+
+    // 命中横跨多种词元，并切开两端的词元，能检出选区墨色泄漏到未命中字形的问题。
+    let needle = r#"ky", 42, true, this.va"#;
+    let start = line.find(needle).unwrap() as u64;
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::Home, Modifiers::NONE)],
+    );
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::F, Modifiers::COMMAND)],
+    );
+    find_input(&ctx, &mut reader, vec![egui::Event::Text(needle.into())]);
+    await_find(
+        &ctx,
+        &mut reader,
+        vast::SearchStatus::Found(start..start + needle.len() as u64),
+    );
+    let hit = scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
+    let hit_code = run(&hit, line);
+    let selected_code = run(&selected, line);
+    for fragment in ["ky", "42", "true", "this", "va"] {
+        assert_eq!(
+            color(hit_code, fragment),
+            color(selected_code, fragment),
+            "{fragment}"
+        );
+    }
+    for fragment in ["class", "sky", "lue", "//"] {
+        assert_eq!(
+            color(hit_code, fragment),
+            color(run(&original, line), fragment),
+            "{fragment}"
+        );
     }
 }
 

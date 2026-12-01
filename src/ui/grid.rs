@@ -3,15 +3,6 @@ use std::{ops::Range, sync::Arc};
 use eframe::egui::{Color32, FontId, Galley, Painter, Pos2, TextFormat, Visuals, text::LayoutJob};
 use vast::{DocumentOffset, Row, SyntaxKind, SyntaxSpan, WindowOffset, display_columns};
 
-/// 选区和搜索底纹都是蓝色，浅色模式加深注释，暗色模式提亮注释。
-fn marked_comment_color(dark: bool) -> Color32 {
-    if dark {
-        Color32::from_rgb(0xca, 0xce, 0xd4)
-    } else {
-        Color32::from_rgb(0x2d, 0x3a, 0x31)
-    }
-}
-
 /// 词元只决定字体颜色。选区、搜索和输入法仍使用视口原有的格坐标与图层。
 pub(super) struct RowInk<'a> {
     row: &'a Row,
@@ -48,23 +39,23 @@ impl<'a> RowInk<'a> {
         }
     }
 
-    /// 只调整蓝色底纹内的注释，词元两端仍使用编辑区的注释色。
+    /// 仅在底纹与词元相交时切分，保留两端原色和单色片段的整段排版。
     fn ink_sections(
         &self,
         kind: SyntaxKind,
         bytes: Range<usize>,
     ) -> impl Iterator<Item = (Range<usize>, Color32)> {
-        let color = syntax_color(kind, self.dark);
+        let (color, marked_color) = syntax_inks(kind, self.dark);
         let start = self.marked_bytes.start.max(bytes.start);
         let end = self.marked_bytes.end.min(bytes.end);
-        let (start, end) = if kind == SyntaxKind::Comment && start < end {
+        let (start, end) = if start < end && color != marked_color {
             (start, end)
         } else {
             (bytes.end, bytes.end)
         };
         [
             (bytes.start..start, color),
-            (start..end, marked_comment_color(self.dark)),
+            (start..end, marked_color),
             (end..bytes.end, color),
         ]
         .into_iter()
@@ -138,11 +129,8 @@ impl<'a> RowInk<'a> {
         };
         let preview_end = self.row.visible_document_range().end;
         if last.range.end >= preview_end {
-            if last.kind == SyntaxKind::Comment && self.marked_preview {
-                marked_comment_color(self.dark)
-            } else {
-                syntax_color(last.kind, self.dark)
-            }
+            let (normal, marked) = syntax_inks(last.kind, self.dark);
+            if self.marked_preview { marked } else { normal }
         } else {
             self.plain
         }
@@ -225,21 +213,38 @@ pub(super) fn editor_text_color(visuals: &Visuals) -> Color32 {
     }
 }
 
-/// 浅色主题用不同色相区分名称，明度同时适配编辑区和蓝色选区的底色。
-fn syntax_color(kind: SyntaxKind, dark: bool) -> Color32 {
+/// 普通底色与选区各用一组墨色，使浅色正文可以拉开色相和明度，同时保证蓝底上的可读性。
+fn syntax_inks(kind: SyntaxKind, dark: bool) -> (Color32, Color32) {
     use SyntaxKind::*;
-    let (light_ink, dark_ink) = match kind {
-        Keyword => ([0x5b, 0x00, 0x80], [0xe2, 0xc4, 0xff]),
-        String => ([0x07, 0x3d, 0x00], [0xc9, 0xdd, 0x9f]),
-        Number => ([0x60, 0x22, 0x00], [0xff, 0xd2, 0x96]),
-        Comment => ([0x41, 0x56, 0x48], [0x94, 0xa1, 0xae]),
-        Literal => ([0x73, 0x00, 0x18], [0xff, 0xbd, 0xc5]),
-        Type => ([0x00, 0x3b, 0x49], [0x94, 0xe3, 0xd5]),
-        Property => ([0x68, 0x00, 0x55], [0xad, 0xda, 0xff]),
-        Function => ([0x00, 0x24, 0x9e], [0xea, 0xe8, 0x8b]),
-    };
-    let [r, g, b] = if dark { dark_ink } else { light_ink };
-    Color32::from_rgb(r, g, b)
+    let rgb = Color32::from_rgb;
+    if dark {
+        let normal = match kind {
+            Keyword => rgb(0xe2, 0xc4, 0xff),
+            String => rgb(0xc9, 0xdd, 0x9f),
+            Number => rgb(0xff, 0xd2, 0x96),
+            Comment => rgb(0x94, 0xa1, 0xae),
+            Literal => rgb(0xff, 0xbd, 0xc5),
+            Type => rgb(0x94, 0xe3, 0xd5),
+            Property => rgb(0xad, 0xda, 0xff),
+            Function => rgb(0xea, 0xe8, 0x8b),
+        };
+        let marked = if kind == Comment {
+            rgb(0xca, 0xce, 0xd4)
+        } else {
+            normal
+        };
+        return (normal, marked);
+    }
+    match kind {
+        Keyword => (rgb(0x80, 0x00, 0xc4), rgb(0x58, 0x00, 0x87)),
+        String => (rgb(0x00, 0x61, 0x00), rgb(0x00, 0x42, 0x00)),
+        Number => (rgb(0x75, 0x4c, 0x00), rgb(0x4d, 0x32, 0x00)),
+        Comment => (rgb(0x65, 0x4c, 0x65), rgb(0x44, 0x33, 0x44)),
+        Literal => (rgb(0xad, 0x00, 0x11), rgb(0x77, 0x00, 0x0c)),
+        Type => (rgb(0x00, 0x51, 0x71), rgb(0x00, 0x3c, 0x54)),
+        Property => (rgb(0xa1, 0x00, 0x7b), rgb(0x6d, 0x00, 0x54)),
+        Function => (rgb(0x00, 0x37, 0xd6), rgb(0x00, 0x28, 0x9c)),
+    }
 }
 
 #[cfg(test)]
