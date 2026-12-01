@@ -75,6 +75,12 @@ impl SaveTask {
     ) -> io::Result<Self> {
         let path = std::path::absolute(path)?;
         let document = session.selection_document()?;
+        if matches!(document.as_ref(), Document::Source { source, .. } if source.is_preview()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "请从原文档保存，预览仅用于显示",
+            ));
+        }
         let language = SyntaxLanguage::detect(&path, &document, None)?;
         let target = if session.path() == Some(path.as_path()) {
             // 选择当前路径也必须对照打开时的身份，不能把磁盘上的新版本当作覆盖基线。

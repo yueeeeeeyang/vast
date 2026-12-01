@@ -1,7 +1,7 @@
 use super::RAIL_WIDTH;
 use eframe::egui::scroll_area::ScrollAreaOutput;
 use eframe::egui::{self, PointerButton, Rect, Response, Sense, Ui};
-use vast::{Navigation, Session};
+use vast::{Navigation, Session, VisualRowCount};
 
 const THUMB_WIDTH: f32 = 7.0;
 const MIN_THUMB_LENGTH: f32 = 16.0;
@@ -59,8 +59,12 @@ impl Track {
         Self::new(rect, Axis::Horizontal, rect.width() * visible_fraction)
     }
 
-    fn vertical(rect: Rect) -> Self {
-        Self::new(rect, Axis::Vertical, MIN_THUMB_LENGTH)
+    fn vertical(rect: Rect, visible_fraction: f64) -> Self {
+        Self::new(
+            rect,
+            Axis::Vertical,
+            rect.height() * visible_fraction as f32,
+        )
     }
 
     /// 滑块行程扣除自身长度，使两个端点恰好贴住可用边界。
@@ -190,7 +194,7 @@ impl ThumbPointer {
         let hits_thumb = |pos| {
             response.interact_rect.contains(pos)
                 && !covering_thumb.is_some_and(|thumb| thumb.hit_rect.contains(pos))
-                && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+                && super::pane_accepts_press(ui, pos)
         };
         let owns_press = origin.map_or(captured, hits_thumb);
         let active = ui.is_enabled() && active && owns_press;
@@ -236,12 +240,12 @@ impl Drag {
     }
 }
 
-/// 小文档按实测像素定位，多页文档的纵条显示全篇比例，返回用户拖到的全篇位置。
+/// 返回纵条请求的全篇位置与横向滑块的命中范围，供分栏拖动避让。
 pub(super) fn preview_bars(
     ui: &mut Ui,
     area: &mut ScrollAreaOutput<()>,
-    document_fraction: Option<f64>,
-) -> Option<f64> {
+    document_window: Option<std::ops::Range<f64>>,
+) -> (Option<f64>, Option<Rect>) {
     let [horizontal, vertical] = tracks(area.inner_rect);
     let hovered = pane_hovered(ui, area.inner_rect);
     let offset = area.state.offset;
@@ -252,7 +256,7 @@ pub(super) fn preview_bars(
         vertical,
         hovered,
         None,
-        document_fraction,
+        document_window,
     );
     let (horizontal, _) = preview_thumb(
         ui,
@@ -263,6 +267,7 @@ pub(super) fn preview_bars(
         vertical.as_ref(),
         None,
     );
+    let horizontal_hit = horizontal.as_ref().map(|thumb| thumb.hit_rect);
     for thumb in [horizontal, vertical].into_iter().flatten() {
         thumb.paint(ui);
     }
@@ -270,16 +275,24 @@ pub(super) fn preview_bars(
         area.state.store(ui.ctx(), area.id);
         ui.ctx().request_repaint();
     }
-    requested
+    (requested, horizontal_hit)
 }
 
 #[derive(Clone, Copy, Default)]
 struct PreviewDrag {
-    grab: Option<f32>,
+    grab: Option<PreviewGrab>,
     released_end: Option<f32>,
 }
 
-/// 文档分段排版会修正内容尺寸，拖动与松手均按实测行程定位。
+#[derive(Clone, Copy)]
+struct PreviewGrab {
+    track: Track,
+    offset_in_thumb: f32,
+    pointer: f32,
+    document_travel: f64,
+}
+
+/// 分段排版可能改变滑块尺寸，一次拖动沿用按下时的行程和抓取点。
 fn preview_thumb(
     ui: &mut Ui,
     area: &mut ScrollAreaOutput<()>,
@@ -287,46 +300,73 @@ fn preview_thumb(
     bounds: Rect,
     hovered: bool,
     covering: Option<&Thumb>,
-    document_fraction: Option<f64>,
+    document_window: Option<std::ops::Range<f64>>,
 ) -> (Option<Thumb>, Option<f64>) {
     let dim = axis as usize;
     let id = area.id.with(("阅读滑块", dim));
     let visible = area.inner_rect.size()[dim];
     let total = area.content_size[dim];
     let maximum = total - visible;
-    if (maximum <= 0.0 && document_fraction.is_none()) || !bounds.is_positive() {
+    let visible_fraction = match &document_window {
+        Some(range) => range.end - range.start,
+        None if maximum > 0.0 => f64::from(visible / total),
+        None => 1.0,
+    };
+    if !bounds.is_positive() || visible_fraction >= 1.0 {
         ui.data_mut(|d| d.remove::<PreviewDrag>(id));
         return (None, None);
     }
-    let track = match axis {
-        Axis::Vertical => Track::vertical(bounds),
-        Axis::Horizontal => Track::horizontal(bounds, visible / total),
-    };
-    let fraction = document_fraction.unwrap_or_else(|| f64::from(area.state.offset[dim] / maximum));
-    let mut start = track.start_at_fraction(fraction);
-    let hit_rect = track.thumb_rect(bounds, start);
-    let response = ui.interact(hit_rect, id, Sense::click_and_drag());
     let previous = ui
         .data(|d| d.get_temp::<PreviewDrag>(id))
         .unwrap_or_default();
+    let track = previous.grab.map_or_else(
+        || match axis {
+            Axis::Vertical => Track::vertical(bounds, visible_fraction),
+            Axis::Horizontal => Track::horizontal(bounds, visible_fraction as f32),
+        },
+        |grab| grab.track,
+    );
+    let document_travel = 1.0 - visible_fraction;
+    let fraction = document_window.as_ref().map_or_else(
+        || f64::from(area.state.offset[dim] / maximum),
+        |range| (range.start / document_travel).clamp(0.0, 1.0),
+    );
+    let mut start = track.start_at_fraction(fraction);
+    let hit_rect = track.thumb_rect(bounds, start);
+    let response = ui.interact(hit_rect, id, Sense::click_and_drag());
     let pointer = ThumbPointer::read(ui, &response, previous.grab.is_some(), covering);
-    let grab = pointer.origin.map(|pos| pos[dim] - start).or(previous.grab);
+    let grab = pointer
+        .origin
+        .map(|pos| PreviewGrab {
+            track,
+            offset_in_thumb: pos[dim] - start,
+            pointer: pos[dim],
+            document_travel,
+        })
+        .or(previous.grab);
     let mut next = PreviewDrag::default();
     let mut requested = None;
     if track.travel > 0.0
         && (pointer.held || pointer.released)
-        && let (Some(grab), Some(pos)) = (grab, pointer.position)
+        && let (Some(mut grab), Some(pos)) = (grab, pointer.position)
     {
-        let fraction = track.fraction_at(pos[dim] - grab);
-        if document_fraction.is_some() {
-            requested = Some(fraction);
+        let fraction = track.fraction_at(pos[dim] - grab.offset_in_thumb);
+        if document_window.is_some() {
+            if pos[dim] != grab.pointer {
+                requested = Some(if fraction == 1.0 {
+                    1.0
+                } else {
+                    fraction * grab.document_travel
+                });
+            }
         } else {
             area.state.offset[dim] = maximum * fraction as f32;
         }
+        grab.pointer = pos[dim];
         start = track.start_at_fraction(fraction);
         next.grab = pointer.held.then_some(grab);
         next.released_end =
-            (document_fraction.is_none() && pointer.released && fraction == 1.0).then_some(maximum);
+            (document_window.is_none() && pointer.released && fraction == 1.0).then_some(maximum);
     } else if let Some(old_end) = previous.released_end
         && old_end != maximum
         && area.state.offset[dim] == old_end.min(maximum)
@@ -415,66 +455,108 @@ pub(super) fn horizontal_bar(
     (change, Some(thumb))
 }
 
-/// 已索引的快照按逻辑行显示进度；索引未就绪时仍可按字节立即定位。
 #[derive(Clone, Copy)]
-pub(super) enum VerticalPosition {
-    Line {
-        number: u64,
-        total: u64,
-        fraction: f32,
-    },
-    Byte {
-        offset: u64,
-        length: u64,
-    },
+enum VerticalUnit {
+    Line,
+    Byte,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct VerticalPosition {
+    unit: VerticalUnit,
+    offset: u64,
+    maximum: u64,
+    row_fraction: f32,
+    visible_fraction: f64,
 }
 
 impl VerticalPosition {
-    /// 根据正文能完整容纳的行数判断纵向行程。索引未完成时用已读到的行判断溢出，
-    /// 并按字节定位；已滚离顶部的视口保留返回上方的滑块。
-    pub(super) fn for_viewport(session: &Session, full_rows: u64, fraction: f32) -> Option<Self> {
-        let view = session.view()?;
-        if view.word_wrap {
-            // 一个逻辑行也可能占满多屏，使用当前视觉行的字节锚点拖动。
-            return (view.anchor > 0 || view.rows.len() as u64 > full_rows).then_some(Self::Byte {
-                offset: view.anchor,
-                length: session.length()?,
-            });
-        }
-        let total = session.line_count();
-        let first = view.first_line_number;
-        let at_top = first.map_or(view.anchor == 0, |line| line == 1) && fraction == 0.0;
-        if at_top && total.unwrap_or(view.rows.len() as u64) <= full_rows {
-            return None;
-        }
-        match total.zip(first) {
-            Some((total, number)) => Some(Self::Line {
-                number,
-                total,
-                fraction,
-            }),
-            None => Some(Self::Byte {
-                offset: view.anchor,
-                length: session.length()?,
-            }),
+    fn lines(number: u64, total: u64, row_fraction: f32, visible_fraction: f64) -> Self {
+        Self {
+            unit: VerticalUnit::Line,
+            offset: number - 1,
+            maximum: total - 1,
+            row_fraction,
+            visible_fraction,
         }
     }
 
-    fn coordinates(self) -> (u64, u64, f32) {
-        match self {
-            Self::Line {
-                number,
-                total,
-                fraction,
-            } => (number - 1, total - 1, fraction),
-            Self::Byte { offset, length } => (offset, length, 0.0),
+    fn bytes(offset: u64, length: u64, visible_fraction: f64) -> Self {
+        Self {
+            unit: VerticalUnit::Byte,
+            offset,
+            maximum: length,
+            row_fraction: 0.0,
+            visible_fraction,
         }
+    }
+
+    /// 高度取决于一屏占全文视觉行数的比例，拖动仍可在索引完成前按字节定位。
+    pub(super) fn for_viewport(
+        session: &Session,
+        capacity: f32,
+        row_fraction: f32,
+    ) -> Option<Self> {
+        let view = session.view()?;
+        let length = session.length()?;
+        let capacity = f64::from(capacity);
+        let target = session.vertical_scroll_target();
+        let logical_rows = session.line_count();
+        let count = if view.word_wrap {
+            view.visual_row_count(length)
+        } else {
+            logical_rows
+                .map(VisualRowCount::Exact)
+                .or_else(|| view.visual_row_count(length))
+        };
+        let total = match count {
+            Some(VisualRowCount::Exact(total)) => {
+                if total as f64 <= capacity {
+                    return None;
+                }
+                // 大文件自首屏起始终按整篇字节定位，索引补全只修正滑块长度。
+                if !view.word_wrap && length <= vast::EDIT_LIMIT_BYTES && logical_rows.is_some() {
+                    let first = match target {
+                        Some(Navigation::ScrollToByte(_)) => None,
+                        Some(Navigation::ScrollToLine(line)) => Some(line.clamp(1, total)),
+                        _ => view.first_line_number,
+                    };
+                    if let Some(number) = first {
+                        return Some(Self::lines(
+                            number,
+                            total,
+                            row_fraction,
+                            capacity / total as f64,
+                        ));
+                    }
+                }
+                total as f64
+            }
+            estimate => {
+                let minimum = (view.rows.len() as u64).max(logical_rows.unwrap_or(0)) as f64;
+                let estimated = if let Some(VisualRowCount::Estimated(count)) = estimate {
+                    count.max(minimum)
+                } else {
+                    minimum
+                };
+                if estimated <= capacity && view.anchor == 0 {
+                    return None;
+                }
+                // 估值不足一屏时仍为已证实的溢出保留行程。
+                estimated.max(capacity.floor() + 1.0)
+            }
+        };
+        let offset = match target {
+            Some(Navigation::ScrollToByte(byte)) => byte.min(length),
+            _ => view.vertical_byte_offset(length),
+        };
+        Some(Self::bytes(offset, length, capacity / total))
     }
 
     fn navigation(self, offset: u64) -> Navigation {
-        match self {
-            Self::Line { .. } => Navigation::ScrollToLine(offset + 1),
-            Self::Byte { .. } => Navigation::ScrollToByte(offset),
+        match self.unit {
+            VerticalUnit::Line => Navigation::ScrollToLine(offset + 1),
+            VerticalUnit::Byte => Navigation::ScrollToByte(offset),
         }
     }
 }
@@ -494,13 +576,12 @@ pub(super) fn vertical_bar(
     editor_hovered: bool,
 ) -> (Option<Navigation>, bool, Option<Thumb>) {
     let id = ui.id().with("文档位置");
-    let Some(position) = position.filter(|pos| rect.is_positive() && pos.coordinates().1 > 0)
-    else {
+    let Some(position) = position.filter(|pos| rect.is_positive() && pos.maximum > 0) else {
         ui.data_mut(|d| d.remove::<VerticalDrag>(id));
         return (None, false, None);
     };
-    let (offset, maximum, fraction) = position.coordinates();
-    let track = Track::vertical(rect);
+    let (offset, maximum, fraction) = (position.offset, position.maximum, position.row_fraction);
+    let track = Track::vertical(rect, position.visible_fraction);
     let mut thumb_start = track.thumb_start(offset, maximum);
     if offset < maximum {
         thumb_start += track.travel * (f64::from(fraction) / maximum as f64) as f32;
@@ -827,10 +908,7 @@ mod tests {
                     show_vertical(
                         ui,
                         vertical,
-                        Some(VerticalPosition::Byte {
-                            offset: 5000,
-                            length: 10000,
-                        }),
+                        Some(VerticalPosition::bytes(5000, 10000, 0.5)),
                         show_thumb,
                     );
                 });
@@ -842,7 +920,7 @@ mod tests {
                     egui::pos2(30.0, 77.0),
                     egui::pos2(210.0, 84.0),
                 ),
-                (vertical, egui::pos2(257.0, 112.0), egui::pos2(264.0, 128.0)),
+                (vertical, egui::pos2(257.0, 70.0), egui::pos2(264.0, 170.0)),
             ] {
                 let mut shapes = output
                     .shapes
@@ -927,15 +1005,8 @@ mod tests {
             pressed,
             modifiers: Modifiers::NONE,
         };
-        let bytes = VerticalPosition::Byte {
-            offset: 0,
-            length: 1000,
-        };
-        let lines = VerticalPosition::Line {
-            number: 1,
-            total: 11,
-            fraction: 0.0,
-        };
+        let bytes = VerticalPosition::bytes(0, 1000, 0.2);
+        let lines = VerticalPosition::lines(1, 11, 0.0, 0.5);
         let frame = |position, events| {
             let mut change = (None, false);
             let _ = ctx.run(
@@ -954,7 +1025,7 @@ mod tests {
             change
         };
         frame(bytes, vec![]);
-        // 在滑块中心右下方按住。移动 92 点正好走过一半行程，抓取点须留在原位。
+        // 按住后行索引就绪，仍需按原有的 160 点字节行程完成这次拖动。
         assert_eq!(
             frame(
                 bytes,
@@ -963,10 +1034,10 @@ mod tests {
             (None, true)
         );
         assert_eq!(
-            frame(lines, vec![Event::PointerMoved(point(124.0))]),
+            frame(lines, vec![Event::PointerMoved(point(112.0))]),
             (Some(Navigation::ScrollToByte(500)), true)
         );
-        assert_eq!(frame(lines, vec![button(124.0, false)]), (None, false));
+        assert_eq!(frame(lines, vec![button(112.0, false)]), (None, false));
         assert_eq!(
             frame(
                 lines,
@@ -975,22 +1046,15 @@ mod tests {
             (None, true)
         );
         assert_eq!(
-            frame(lines, vec![Event::PointerMoved(point(124.0))]),
+            frame(lines, vec![Event::PointerMoved(point(82.0))]),
             (Some(Navigation::ScrollToLine(6)), true)
         );
     }
 
     #[test]
     fn losing_the_vertical_range_hides_the_thumb_and_cancels_capture() {
-        let scrollable = Some(VerticalPosition::Byte {
-            offset: 0,
-            length: 1000,
-        });
-        let single_line = Some(VerticalPosition::Line {
-            number: 1,
-            total: 1,
-            fraction: 0.0,
-        });
+        let scrollable = Some(VerticalPosition::bytes(0, 1000, 0.1));
+        let single_line = Some(VerticalPosition::lines(1, 1, 0.0, 1.0));
         let rail = Rect::from_min_max(egui::pos2(70.0, 20.0), egui::pos2(84.0, 220.0));
         let start = egui::pos2(83.0, 28.0);
         for fitting in [None, single_line] {
@@ -1062,7 +1126,11 @@ mod tests {
                         target = show_vertical(
                             ui,
                             rect,
-                            Some(VerticalPosition::Byte { offset, length }),
+                            Some(VerticalPosition::bytes(
+                                offset,
+                                length,
+                                100.0 / length as f64,
+                            )),
                             true,
                         )
                         .0;

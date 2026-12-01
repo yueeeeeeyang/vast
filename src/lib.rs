@@ -4,6 +4,7 @@ mod edit;
 mod encoding;
 mod format;
 mod highlight;
+mod json_format;
 mod line_index;
 mod position;
 mod save;
@@ -21,9 +22,9 @@ pub use position::{DocumentOffset, WindowOffset};
 pub use save::SaveTask;
 pub use search::{MAX_QUERY_BYTES, SearchCounts, SearchOptions, SearchStatus};
 pub use session::{
-    CaretPositionTask, IndexProgress, MARKDOWN_PAGE_BYTES, MarkdownPageSearch, MarkdownSource,
-    Navigation, SelectionTask, SelectionUnit, Session, markdown_footnote_anchor,
+    CaretPositionTask, IndexProgress, JsonFormatTask, MARKDOWN_PAGE_BYTES, MarkdownPageSearch,
+    MarkdownSource, Navigation, SelectionTask, SelectionUnit, Session, markdown_footnote_anchor,
     markdown_footnote_link, markdown_page_count, markdown_visible_html,
 };
 pub use transcode::TranscodeTask;
-pub use viewport::{Row, View};
+pub use viewport::{Row, View, VisualRowCount};

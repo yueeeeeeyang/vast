@@ -2,7 +2,7 @@
 mod render;
 
 use super::Reader;
-use eframe::egui::{self, Rect, Sense, Ui, UiBuilder};
+use eframe::egui::{self, Rect, Sense, Ui, UiBuilder, emath::GuiRounding};
 
 const MIN_PANE_WIDTH: f32 = 120.0;
 
@@ -35,14 +35,9 @@ impl MarkdownView {
         }
     }
 
-    /// 以两栏可用宽度保存比例，缩放窗口时仍保留阅读空间。分隔线单独命中，避免与源码滑块争抢拖动。
+    /// 两栏共用一条边界。拖动热区从边界向预览侧展开，源码滑块可以占满左栏。
     fn divider_rect(&mut self, ui: &Ui, bounds: Rect, id: egui::Id) -> Rect {
-        let radius = ui
-            .style()
-            .interaction
-            .resize_grab_radius_side
-            .min(bounds.width() / 2.0);
-        let available = bounds.width() - 2.0 * radius;
+        let available = bounds.width();
         let minimum = MIN_PANE_WIDTH.min(available / 2.0);
         let limit = |width: f32| width.clamp(minimum, available - minimum);
         let mut source_width = limit(available * self.source_fraction.unwrap_or(0.5));
@@ -56,16 +51,18 @@ impl MarkdownView {
             if handle.drag_started()
                 && let Some(origin) = ui.input(|i| i.pointer.press_origin())
             {
-                self.divider_grab_offset = origin.x - handle.rect.center().x;
+                self.divider_grab_offset = origin.x - handle.rect.left();
             }
             // 按下和移动可能在同一帧到达，先让两栏在原边界处理按下事件，避免误选正文。
             if !ui.input(|i| i.pointer.primary_pressed()) {
-                source_width = limit(pointer.x - self.divider_grab_offset - bounds.left() - radius);
+                source_width = limit(pointer.x - self.divider_grab_offset - bounds.left());
                 self.source_fraction = Some(source_width / available);
             }
         }
-        let left = bounds.left() + source_width;
-        Rect::from_x_y_ranges(left..=left + 2.0 * radius, bounds.y_range())
+        // 比例换回坐标后对齐物理像素，保证下一帧仍能按住刚刚绘制的那条线。
+        let x = (bounds.left() + source_width).round_to_pixels(ui.pixels_per_point());
+        let end = (x + 2.0 * ui.style().interaction.resize_grab_radius_side).min(bounds.right());
+        Rect::from_x_y_ranges(x..=end, bounds.y_range())
     }
 
     /// 两种布局共享同一读取窗口，离开预览时随视图释放。
@@ -149,13 +146,17 @@ impl Reader {
             Mode::Reading => self.markdown_preview(ui, bounds),
             Mode::Split => {
                 let id = ui.id().with("Markdown 分隔线");
-                let divider = self.markdown.divider_rect(ui, bounds, id);
-                let left = bounds.with_max_x(divider.left());
-                let right = bounds.with_min_x(divider.right());
+                let mut grip = self.markdown.divider_rect(ui, bounds, id);
+                let x = grip.left();
+                let left = bounds.with_max_x(x);
+                let right = bounds.with_min_x(x);
                 let mut source =
                     ui.new_child(UiBuilder::new().id_salt("Markdown 源码").max_rect(left));
                 source.shrink_clip_rect(left);
-                if ui.rect_contains_pointer(right) && ui.input(|i| i.pointer.primary_pressed()) {
+                if ui.rect_contains_pointer(right)
+                    && !ui.rect_contains_pointer(grip)
+                    && ui.input(|i| i.pointer.primary_pressed())
+                {
                     ui.memory_mut(|m| m.surrender_focus(source.id().with("正文")));
                 }
                 self.document(&mut source);
@@ -163,16 +164,21 @@ impl Reader {
                     return;
                 }
                 self.markdown_preview(ui, right);
+                // 横向滑块滑到预览左下角时，由滑块独占交叠的按压位置。
+                if let Some(thumb) = self.markdown.renderer.horizontal_thumb
+                    && grip.intersects(thumb)
+                {
+                    grip.max.y = thumb.top().next_down();
+                }
                 let handle = ui
-                    .interact(divider, id, Sense::drag())
+                    .interact(grip, id, Sense::drag())
                     .on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
                 let stroke = if handle.dragged() || handle.hovered() {
                     ui.style().interact(&handle).fg_stroke
                 } else {
                     ui.visuals().widgets.noninteractive.bg_stroke
                 };
-                ui.painter()
-                    .vline(divider.center().x, bounds.y_range(), stroke);
+                ui.painter().vline(x, bounds.y_range(), stroke);
             }
         }
     }

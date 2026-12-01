@@ -12,11 +12,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{DocumentOffset, Session, TextEncoding, document::Document};
+use crate::{
+    Session, TextEncoding,
+    document::{Document, SCALAR_LOOKAHEAD},
+};
 
 const CHUNK_BYTES: usize = 256 * 1024;
-// 当前支持的编码每个标量至多四字节，三个后继字节足以确定本块的结束边界。
-const SCALAR_LOOKAHEAD: usize = 3;
 const VALIDATION_INTERVAL: Duration = Duration::from_millis(250);
 
 /// 后台另存为指定编码。任务持有固定版本，即使随后继续编辑，副本内容也可确定。
@@ -172,14 +173,7 @@ fn write_copy(
             document.validate()?;
             validated = Instant::now();
         }
-        let remaining = document.len() - position;
-        let length = remaining.min(source.len() as u64) as usize;
-        document.read_exact(DocumentOffset(position), &mut source[..length])?;
-        let end = if remaining <= CHUNK_BYTES as u64 {
-            length
-        } else {
-            source_encoding.unit_start(&source[..length], CHUNK_BYTES)
-        };
+        let end = document.read_scalar_block(position..document.len(), CHUNK_BYTES, &mut source)?;
         let bytes = &mut source[..end];
         // 原编码复制及两种 UTF-16 端序互转均可直接操作码元，避免在大文件中反复构造中间字符串。
         if source_encoding == encoding || swap_endian {

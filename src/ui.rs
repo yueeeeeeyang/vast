@@ -5,6 +5,7 @@ mod file_actions;
 mod find;
 mod fonts;
 mod grid;
+mod json;
 mod markdown;
 mod navigation;
 mod scrollbar;
@@ -27,6 +28,11 @@ const EXTRA_GUTTER_DIGIT_WIDTH: f32 = 0.75;
 const RAIL_WIDTH: f32 = 15.0;
 const JUMP_FIELD_ID: &str = "跳转目标";
 
+/// 相邻窗格共用边缘时，边界上的按压归右侧。已开始的拖动可以越过边缘。
+fn pane_accepts_press(ui: &egui::Ui, pos: Pos2) -> bool {
+    pos.x < ui.clip_rect().right() && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+}
+
 /// 正文与状态栏共用字形和字号，使中英文在两处的视觉大小一致。
 fn editor_font() -> FontId {
     FontId::monospace(FONT_SIZE)
@@ -47,6 +53,7 @@ pub struct Reader {
     session: Option<Session>,
     focus_editor_on_load: bool,
     editor: editor::Editor,
+    json: json::JsonView,
     markdown: markdown::MarkdownView,
     files: file_actions::FileActions,
     copy_job: Option<vast::TranscodeTask>,
@@ -131,14 +138,22 @@ impl Reader {
     }
 
     fn use_session(&mut self, ctx: &egui::Context, mut session: Session, focus_editor: bool) {
-        self.close_find(ctx);
+        self.reset_viewport(ctx);
         session.set_word_wrap(self.word_wrap);
         self.session = Some(session);
         self.focus_editor_on_load = focus_editor;
         self.editor = editor::Editor::default();
+        self.json = json::JsonView::default();
         self.markdown = markdown::MarkdownView::default();
-        self.status = status::CaretStatus::default();
         self.files = file_actions::FileActions::default();
+    }
+
+    /// 视图切换后，选区读取、查找、定位和滚动余量都应对应新视图的字节坐标。
+    fn reset_viewport(&mut self, ctx: &egui::Context) {
+        self.close_find(ctx);
+        self.editor.suspend_input();
+        self.editor.cancel_clipboard_read();
+        self.status = status::CaretStatus::default();
         self.dimensions = (0, 0);
         self.widest_visible_line = 0;
         self.wheel_remainder = Vec2::ZERO;
@@ -216,25 +231,28 @@ impl Reader {
 
     /// 正文右键菜单只在用户请求时出现，打开后沿用与快捷键相同的入口。
     fn document_menu(&mut self, ui: &mut egui::Ui) {
-        if self.session.as_ref().is_some_and(Session::is_markdown) {
+        if self.is_json_file() {
+            self.json_menu(ui);
+            ui.separator();
+        } else if self.session.as_ref().is_some_and(Session::is_markdown) {
             self.markdown_menu(ui);
             ui.separator();
         }
         let source_visible = self.markdown.mode != markdown::Mode::Reading;
         let can_navigate =
             source_visible && self.session.as_ref().and_then(Session::length).is_some();
+        if ui.button("Open File…").clicked() {
+            ui.close();
+            self.choose_file(ui.ctx());
+        }
         if ui.button("New Window").clicked() {
             ui.close();
             if let Err(error) = crate::window::open_new_window() {
                 self.notice = Some(format!("无法打开新窗口：{error}"));
             }
         }
-        if ui.button("Open File…").clicked() {
-            ui.close();
-            self.choose_file(ui.ctx());
-        }
         let can_save =
-            self.session.as_ref().is_some_and(Session::is_editable) && self.document_needs_save();
+            self.source_session().is_some_and(Session::is_editable) && self.document_needs_save();
         if ui
             .add_enabled(can_save, egui::Button::new("Save"))
             .clicked()
@@ -447,6 +465,7 @@ impl Reader {
     /// 提示浮于正文之上。快速滚动不闪烁加载提示，较慢的定位可以看到索引进度。
     fn notifications(&mut self, ctx: &egui::Context) {
         const WAIT_DELAY: f64 = 0.25;
+        const EDGE_INSET: f32 = 12.0;
         let highlight_error = self.session.as_ref().and_then(Session::highlight_error);
         let session_error = self.session.as_ref().and_then(Session::error);
         let message = session_error.or(highlight_error.as_deref());
@@ -484,13 +503,18 @@ impl Reader {
             0.0
         };
         let dismiss = egui::Area::new(egui::Id::new("临时提示"))
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -12.0 - bottom))
-            .movable(false)
+            .anchor(
+                Align2::RIGHT_BOTTOM,
+                Vec2::new(-EDGE_INSET, -EDGE_INSET - bottom),
+            )
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style())
+                let popup = egui::Frame::popup(ui.style());
+                let width =
+                    ctx.content_rect().width() - 2.0 * EDGE_INSET - popup.total_margin().sum().x;
+                popup
                     .show(ui, |ui| {
-                        ui.set_max_width((ctx.content_rect().width() - 40.0).clamp(120.0, 480.0));
+                        ui.set_max_width(width.clamp(1.0, 480.0));
                         for message in [self.notice.as_deref(), error].into_iter().flatten() {
                             ui.colored_label(ui.visuals().error_fg_color, message);
                         }
@@ -590,7 +614,7 @@ impl Reader {
         let [horizontal_track, vertical_track] = scrollbar::tracks(text_rect);
         let position = scrollbar::VerticalPosition::for_viewport(
             session,
-            row_capacity as u64,
+            row_capacity,
             self.displayed_inset / row_height,
         );
         let (vertical_target, vertical_held, vertical_thumb) =
@@ -1014,11 +1038,12 @@ impl Reader {
             self.dragging_vertical = false;
             self.poll_viewport(false);
         }
-        if let Some(error) = self
-            .session
-            .as_ref()
-            .filter(|session| session.path().is_some() && session.length().is_none())
-            .and_then(Session::error)
+        if self.json.source.is_none()
+            && let Some(error) = self
+                .session
+                .as_ref()
+                .filter(|session| session.path().is_some() && session.length().is_none())
+                .and_then(Session::error)
         {
             self.notice = Some(error.to_owned());
             self.session = None;
@@ -1072,6 +1097,8 @@ impl Reader {
             self.notice = Some(error.to_string());
             ctx.request_repaint();
         }
+        // 本帧的输入与保存先使用屏幕上显示的文档，再切换到刚就绪的 JSON 预览。
+        self.poll_json(ctx);
         self.update_title(ctx);
     }
 }
@@ -1191,11 +1218,13 @@ mod tests {
     mod gutter;
     mod highlighting;
     mod java_benchmark;
+    mod json_display;
     mod markdown_divider;
     mod markdown_modes;
     mod markdown_scrollbar;
     mod markdown_syntax;
     mod selection;
+    mod source_scrollbar;
     mod status_bar;
     mod utf16_benchmark;
     mod window_menu;
@@ -2109,6 +2138,9 @@ mod tests {
         let close = loop {
             let labels = painted_text(&ctx, &mut reader);
             if let Some((_, center)) = labels.iter().find(|(label, _)| label == "Dismiss") {
+                let bounds = ctx.memory(|m| m.area_rect("临时提示")).unwrap();
+                assert!((ctx.content_rect().right() - bounds.right() - 12.0).abs() < 1.0);
+                assert!(bounds.bottom() < ctx.content_rect().bottom() - STATUS_BAR_HEIGHT);
                 assert!(
                     labels
                         .iter()
@@ -2149,6 +2181,31 @@ mod tests {
             reader.session.as_ref().unwrap().view().unwrap().rows[0].text,
             "再次打开成功"
         );
+    }
+
+    #[test]
+    fn long_notification_wraps_above_the_status_bar_in_a_narrow_window() {
+        let ctx = egui::Context::default();
+        let mut reader = Reader::new(&ctx, None);
+        ready(&ctx, &mut reader);
+        let message = "这是一条用于核对窗口换行的复制提示。".repeat(3);
+        reader.copy_status = Some(message.clone());
+        let size = egui::vec2(300.0, 280.0);
+        scroll_frame(&ctx, &mut reader, size, vec![]);
+        let output = scroll_frame(&ctx, &mut reader, size, vec![]);
+        let popup = ctx.memory(|m| m.area_rect("临时提示")).unwrap();
+        assert!(ctx.content_rect().contains_rect(popup));
+        assert!((size.x - popup.right() - 12.0).abs() < 1.0);
+        assert!((size.y - STATUS_BAR_HEIGHT - popup.bottom() - 12.0).abs() < 1.0);
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|item| matches!(&item.shape, egui::Shape::Text(run)
+            if run.galley.text() == message && run.galley.rows.len() > 1))
+        );
+        assert!(output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Text(run)
+            if run.galley.text() == "Dismiss" && popup.contains_rect(run.galley.rect.translate(run.pos.to_vec2())))));
     }
 
     #[test]
@@ -2713,9 +2770,7 @@ mod tests {
             file.write_all(&breaks).unwrap();
         }
         let records = b"draggable row\n".repeat(4096);
-        for y in [100.0, 180.0, 300.0, 500.0] {
-            // 滑块的末端落在正文底边，按下时抓取点距滑块顶部 8 点。
-            let fraction = (y - 8.0) / (600.0 - f64::from(STATUS_BAR_HEIGHT) - 16.0);
+        for fraction in [0.15, 0.30, 0.50, 0.85] {
             let target = (LENGTH as f64 * fraction) as u64;
             file.seek(SeekFrom::Start(target - records.len() as u64 / 2))
                 .unwrap();
@@ -2757,12 +2812,15 @@ mod tests {
             size,
             vec![egui::Event::PointerMoved((size * 0.5).to_pos2())],
         );
-        let start = thumb_in_area(&output, painted_thumb_areas(&output)[1].unwrap()).center();
+        let track = painted_thumb_areas(&output)[1].unwrap();
+        let thumb = thumb_in_area(&output, track);
+        let start = thumb.center();
+        let travel = track.height() - thumb.height();
         pause.store(true, Ordering::Release);
         let worker = || notified.recv_timeout(Duration::from_secs(5)).unwrap();
-        let point = |y| egui::pos2(start.x, y);
-        let button = |y, pressed| egui::Event::PointerButton {
-            pos: point(y),
+        let point = |fraction| egui::pos2(start.x, start.y + travel * fraction);
+        let button = |fraction, pressed| egui::Event::PointerButton {
+            pos: point(fraction),
             button: egui::PointerButton::Primary,
             pressed,
             modifiers: Modifiers::NONE,
@@ -2779,20 +2837,20 @@ mod tests {
             &ctx,
             &mut reader,
             size,
-            vec![egui::Event::PointerMoved(start), button(start.y, true)],
+            vec![egui::Event::PointerMoved(start), button(0.0, true)],
         );
         scroll_frame(
             &ctx,
             &mut reader,
             size,
-            vec![egui::Event::PointerMoved(point(100.0))],
+            vec![egui::Event::PointerMoved(point(0.15))],
         );
         let first = worker();
         let output = scroll_frame(
             &ctx,
             &mut reader,
             size,
-            vec![egui::Event::PointerMoved(point(300.0))],
+            vec![egui::Event::PointerMoved(point(0.50))],
         );
         let preview = position(&reader);
         assert!((100..200).contains(&preview));
@@ -2819,7 +2877,7 @@ mod tests {
             &ctx,
             &mut reader,
             size,
-            vec![egui::Event::PointerMoved(point(180.0))],
+            vec![egui::Event::PointerMoved(point(0.30))],
         );
         assert_eq!(position(&reader), preview, "反向拖动应淘汰过冲结果");
 
@@ -2829,19 +2887,14 @@ mod tests {
             &ctx,
             &mut reader,
             size,
-            vec![
-                egui::Event::PointerMoved(point(500.0)),
-                button(500.0, false),
-            ],
+            vec![egui::Event::PointerMoved(point(0.85)), button(0.85, false)],
         );
         assert_eq!(position(&reader), preview, "松手后应只等待最终目标");
         assert!(reader.session.as_ref().unwrap().is_loading());
         pause.store(false, Ordering::Release);
         third.unpark();
         ready(&ctx, &mut reader);
-        let expected =
-            (1000.0 * (500.0 - 8.0) / (size.y - STATUS_BAR_HEIGHT - 16.0)).round() as u64;
-        assert!(position(&reader).abs_diff(expected) <= 2);
+        assert!(position(&reader).abs_diff(850) <= 2);
     }
 
     #[test]
@@ -2886,6 +2939,58 @@ mod tests {
     }
 
     #[test]
+    fn vertical_thumb_height_tracks_the_visible_share_of_document_lines() {
+        let ctx = egui::Context::default();
+        for total in [15, 60] {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            file.write_all(vec!["x"; total].join("\n").as_bytes())
+                .unwrap();
+            let mut reader = Reader::new(&ctx, Some(file.path().into()));
+            ready(&ctx, &mut reader);
+            let row_height = ctx
+                .fonts_mut(|fonts| fonts.row_height(&editor_font()))
+                .ceil()
+                + ROW_PADDING;
+            for visible in [12, 14] {
+                let size = egui::vec2(600.0, visible as f32 * row_height + STATUS_BAR_HEIGHT);
+                check_scrollbar_layout(&ctx, &mut reader, size, [false, true]);
+                for line in [1, total] {
+                    reader.navigate(Navigation::Line(line as u64));
+                    check_scrollbar_layout(&ctx, &mut reader, size, [false, true]);
+                    let output = scroll_frame(&ctx, &mut reader, size, vec![]);
+                    let track = painted_thumb_areas(&output)[1].unwrap();
+                    let thumb = thumb_in_area(&output, track);
+                    let expected = track.height() * visible as f32 / total as f32;
+                    assert!(
+                        (thumb.height() - expected).abs() < 0.01,
+                        "窗口可见 {visible}/{total} 行，当前位于第 {line} 行，期望滑块高度 {expected}，实际 {}",
+                        thumb.height()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unwrapped_long_log_line_only_needs_the_horizontal_thumb() {
+        let mut file = tempfile::Builder::new().suffix(".log").tempfile().unwrap();
+        // 复现只读日志：第二行含无效 UTF-8 且远宽于窗口。
+        file.write_all(b"x\n\xff").unwrap();
+        file.write_all(&vec![b'x'; 64 * 1024]).unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::new(&ctx, Some(file.path().into()));
+        let size = egui::vec2(900.0, 600.0);
+        check_scrollbar_layout(&ctx, &mut reader, size, [true, false]);
+        frame(&ctx, &mut reader, wheel_input(-4.0));
+        check_scrollbar_layout(&ctx, &mut reader, size, [true, false]);
+        reader.navigate(Navigation::Line(2));
+        check_scrollbar_layout(&ctx, &mut reader, size, [true, false]);
+        let session = reader.session.as_ref().unwrap();
+        assert!(!session.is_editable());
+        assert_eq!(session.view().unwrap().first_line_number, Some(2));
+    }
+
+    #[test]
     fn hovered_thumbs_follow_overflow_on_each_axis_after_resizing() {
         const LINE_WIDTH: usize = 60;
         let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -2917,7 +3022,17 @@ mod tests {
         }
         let size = egui::vec2(width, height);
         reader.navigate(Navigation::Line(3));
-        check_scrollbar_layout(&ctx, &mut reader, size, [false, true]);
+        check_scrollbar_layout(&ctx, &mut reader, size, [false, false]);
+        assert_eq!(
+            reader
+                .session
+                .as_ref()
+                .unwrap()
+                .view()
+                .unwrap()
+                .first_line_number,
+            Some(3)
+        );
         reader.navigate(Navigation::Line(1));
         check_scrollbar_layout(&ctx, &mut reader, size, [false, false]);
     }

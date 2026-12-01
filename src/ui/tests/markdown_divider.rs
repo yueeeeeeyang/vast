@@ -15,7 +15,7 @@ fn split_reader() -> (tempfile::NamedTempFile, egui::Context, Reader) {
     (file, ctx, reader)
 }
 
-fn divider_x(frame: &egui::FullOutput) -> f32 {
+pub(super) fn divider_x(frame: &egui::FullOutput) -> f32 {
     frame
         .shapes
         .iter()
@@ -47,6 +47,19 @@ fn drag_divider(ctx: &egui::Context, reader: &mut Reader, start_x: f32, end_x: f
     scroll_frame(ctx, reader, WINDOW, vec![button(start, true)]);
     let moved = scroll_frame(ctx, reader, WINDOW, vec![Event::PointerMoved(end)]);
     let released = scroll_frame(ctx, reader, WINDOW, vec![button(end, false)]);
+    for frame in [&hover, &moved, &released] {
+        let boundary = divider_x(frame);
+        let hit_width = ctx.style().interaction.resize_grab_radius_side * 2.0;
+        assert!(
+            !frame.shapes.iter().any(|item| matches!(&item.shape,
+                egui::Shape::Rect(shape)
+                    if shape.fill.a() > 0 && shape.rect.height() > WINDOW.y * 0.8
+                    && shape.rect.width() > 1.0 && shape.rect.width() <= hit_width + 1.0
+                    && shape.rect.x_range().expand(1.0).contains(boundary)
+            )),
+            "分隔线的悬停和拖动区域应保持透明"
+        );
+    }
     assert_eq!(divider_x(&moved), divider_x(&released));
     divider_x(&released)
 }
@@ -69,7 +82,8 @@ fn dragging_the_divider_resizes_both_panes_and_preserves_source_selection() {
     );
     let selection = reader.editor.cursor.selection();
     assert_eq!(selection, 0..SOURCE.len() as u64);
-    let adjusted = drag_divider(&ctx, &mut reader, original, 625.0);
+    let grab = ctx.style().interaction.resize_grab_radius_side * 0.5;
+    let adjusted = drag_divider(&ctx, &mut reader, original + grab, 625.0 + grab);
     assert_eq!(adjusted, 625.0);
     let settled = scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerGone]);
     assert_eq!(divider_x(&settled), adjusted);
@@ -83,7 +97,7 @@ fn dragging_the_divider_resizes_both_panes_and_preserves_source_selection() {
             })
             .expect("两栏应继续绘制文字");
         if source_side {
-            assert!((adjusted - clip.right()).abs() < 10.0);
+            assert_eq!(clip.right(), adjusted);
         } else {
             assert!(clip.left() >= adjusted && clip.left() <= adjusted + 20.0);
         }

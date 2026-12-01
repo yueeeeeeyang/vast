@@ -14,7 +14,9 @@ const ENCODINGS: [TextEncoding; 5] = [
 
 impl Reader {
     pub(in crate::ui) fn encoding_menu(&mut self, ui: &mut egui::Ui) {
-        let Some(session) = &self.session else { return };
+        let Some(session) = self.source_session() else {
+            return;
+        };
         let format = session.file_format();
         let path = session.path().map(Path::to_owned);
         // UTF-8 文件头也可构成合法 GB 正文，即便已识别到 BOM 也可明确选择 GB 来消解歧义。
@@ -96,7 +98,9 @@ impl Reader {
         encoding: TextEncoding,
         bom: bool,
     ) {
-        let Some(session) = &self.session else { return };
+        let Some(session) = self.source_session() else {
+            return;
+        };
         let repaint = ctx.clone();
         match TranscodeTask::start(session, path, encoding, bom, move || {
             repaint.request_repaint()

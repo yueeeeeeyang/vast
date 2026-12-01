@@ -1,6 +1,6 @@
 mod gb_boundaries;
 pub(crate) use gb_boundaries::{GbBoundaries, STRIDE as GB_STRIDE};
-use std::{collections::VecDeque, io, sync::Arc};
+use std::{collections::VecDeque, io, ops::Range, sync::Arc};
 
 use crate::{
     edit::EditSnapshot,
@@ -14,6 +14,8 @@ use std::path::Path;
 
 const PAGE_BYTES: usize = 64 * 1024;
 const CACHE_PAGES: usize = 32;
+// 所有支持的编码每个标量最多四字节，三个后继字节足以确定切点。
+pub(crate) const SCALAR_LOOKAHEAD: usize = 3;
 
 /// 磁盘视口与编辑快照共享同一逻辑字节读取接口；两种快照的正文都不含文件头。
 pub(crate) enum Document {
@@ -187,6 +189,23 @@ impl Document {
         let mut bytes = vec![0; count];
         self.read_exact(DocumentOffset(start), &mut bytes)?;
         Ok(bytes)
+    }
+
+    /// 从已知标量边界按字节预算取块，最后一块保留残缺输入，交给解码器报告精确位置。
+    pub(crate) fn read_scalar_block(
+        &self,
+        range: Range<u64>,
+        budget: usize,
+        scratch: &mut [u8],
+    ) -> io::Result<usize> {
+        let length = (range.end - range.start).min((budget + SCALAR_LOOKAHEAD) as u64) as usize;
+        let bytes = &mut scratch[..length];
+        self.read_exact(DocumentOffset(range.start), bytes)?;
+        Ok(if length > budget {
+            self.encoding().unit_start(bytes, budget)
+        } else {
+            length
+        })
     }
 
     /// 从正文偏移填满调用方的缓冲，使后台扫描可复用内存。越界和短读均返回错误。

@@ -1,7 +1,8 @@
 //! 自动换行只投影视口附近的原始字节。调整宽度重新分行，不改正文和物理行索引。
 
 use super::{
-    CHAR_CONTEXT, LINE_PROBE, MAX_COLUMNS, MAX_ROWS, Row, View, aligned, visible_row_count,
+    CHAR_CONTEXT, LINE_PROBE, MAX_COLUMNS, MAX_ROWS, Row, View, VisualRowCount, aligned,
+    visible_row_count,
 };
 use crate::{
     document::PageCache,
@@ -19,6 +20,7 @@ const GRAPHEME_CONTEXT_BYTES: u64 = 256;
 pub(crate) struct WrappedLayout {
     columns: usize,
     blocks: VecDeque<Block>,
+    total_rows: Option<VisualRowCount>,
 }
 
 #[derive(Clone, Copy)]
@@ -289,6 +291,39 @@ impl Block {
 }
 
 impl WrappedLayout {
+    /// 复用当前列宽下已排版的整块，避免在滚到末行时因屏幕样本变短而缩小滑块。
+    fn visual_row_count(&mut self, length: u64) -> Option<VisualRowCount> {
+        if let Some(count @ VisualRowCount::Exact(_)) = self.total_rows {
+            return Some(count);
+        }
+        let rows: u64 = self
+            .blocks
+            .iter()
+            .map(|block| block.segments.len() as u64)
+            .sum();
+        // 块编号从零开始且缓存中互不重复；包含末块且数量吻合就覆盖了全文。
+        if self
+            .blocks
+            .iter()
+            .any(|block| block.last && block.number + 1 == self.blocks.len() as u64)
+        {
+            self.total_rows = Some(VisualRowCount::Exact(rows));
+        } else if self.total_rows.is_none() {
+            // 以首批已排版块估算整篇，同一宽度下跨过疏密不同的段落也沿用这把比例尺。
+            let bytes: u64 = self
+                .blocks
+                .iter()
+                .map(|block| block.bytes.len() as u64)
+                .sum();
+            if bytes > 0 {
+                self.total_rows = Some(VisualRowCount::Estimated(
+                    length as f64 * (rows as f64 / bytes as f64),
+                ));
+            }
+        }
+        self.total_rows
+    }
+
     fn block(&mut self, cache: &mut PageCache, number: u64) -> io::Result<&Block> {
         if let Some(index) = self.blocks.iter().position(|block| block.number == number) {
             return Ok(&self.blocks[index]);
@@ -379,6 +414,7 @@ impl WrappedLayout {
         if self.columns != columns {
             self.blocks.clear();
             self.columns = columns;
+            self.total_rows = None;
         }
         let rows = visible_row_count(rows);
         let mut top = self.locate(cache, target)?;
@@ -405,6 +441,10 @@ impl WrappedLayout {
                 row: 0,
             };
         }
+        // 跨越缓存块数上限的首屏也可能容纳全文。换宽前可复用此次准确计数。
+        if anchor == 0 && visible.last().is_some_and(|row| row.end == Some(length)) {
+            self.total_rows = Some(VisualRowCount::Exact(visible.len() as u64));
+        }
         Ok(View {
             anchor,
             word_wrap: true,
@@ -414,6 +454,7 @@ impl WrappedLayout {
             horizontal_offset: 0,
             horizontal_max: 0,
             horizontal_pending: false,
+            sampled_row_count: self.visual_row_count(length),
         })
     }
 }
@@ -433,6 +474,71 @@ mod tests {
         file.write_all(bytes).unwrap();
         let document = Document::open_with_encoding(file.path(), Some(encoding)).unwrap();
         (file, PageCache::new(Arc::new(document)))
+    }
+
+    #[test]
+    fn wrapped_extent_counts_visual_rows_at_any_anchor_and_changes_with_width() {
+        let (_file, mut cache) = cache_for(b"012345678901\n", TextEncoding::Utf8);
+        let length = cache.len();
+        let mut layout = WrappedLayout::default();
+        for (columns, total) in [(3, 5), (6, 3), (12, 2)] {
+            for anchor in [0, length - 1, length] {
+                let view = layout
+                    .load(&mut cache, anchor, 0, 1, columns, false)
+                    .unwrap();
+                assert_eq!(
+                    view.visual_row_count(length),
+                    Some(VisualRowCount::Exact(total))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn byte_scroll_only_reaches_the_end_on_the_final_wrapped_segment() {
+        let (_file, mut cache) = cache_for(b"abcdefghijkl", TextEncoding::Utf8);
+        let length = cache.len();
+        let mut layout = WrappedLayout::default();
+        for (target, expected) in [(0, 0), (5, 4), (length, length)] {
+            let view = layout.load(&mut cache, target, 0, 10, 4, false).unwrap();
+            assert_eq!(view.vertical_byte_offset(length), expected);
+        }
+    }
+
+    #[test]
+    fn large_wrapped_document_uses_block_density_even_at_the_last_row() {
+        let stride = block_stride(TextEncoding::Utf8, 32);
+        let mut bytes = vec![b'a'; stride as usize * 8];
+        // 末块每字节都是独立的一行，滚到此处不能把新的局部密度当作全文密度。
+        bytes[stride as usize * 7..].fill(b'\n');
+        let (_file, mut cache) = cache_for(&bytes, TextEncoding::Utf8);
+        let mut layout = WrappedLayout::default();
+        let length = cache.len();
+        for anchor in [0, length] {
+            let view = layout.load(&mut cache, anchor, 0, 3, 32, false).unwrap();
+            assert_eq!(
+                view.visual_row_count(length),
+                Some(VisualRowCount::Estimated((length / 32) as f64))
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_full_screen_count_survives_block_eviction_and_tail_scrolling() {
+        let columns = 2048;
+        let bytes = vec![b'a'; block_stride(TextEncoding::Utf8, columns) as usize * 5];
+        let (_file, mut cache) = cache_for(&bytes, TextEncoding::Utf8);
+        let length = cache.len();
+        let mut layout = WrappedLayout::default();
+        for anchor in [0, length] {
+            let view = layout
+                .load(&mut cache, anchor, 0, 200, columns, false)
+                .unwrap();
+            assert_eq!(
+                view.visual_row_count(length),
+                Some(VisualRowCount::Exact(160))
+            );
+        }
     }
 
     #[test]

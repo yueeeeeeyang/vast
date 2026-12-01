@@ -20,7 +20,9 @@ fn window_menu_exposes_new_window_and_toggles_wrapping_without_editing_the_file(
             egui::PointerButton::Secondary,
         );
         let menu = painted_text(&ctx, &mut reader);
-        assert!(menu.iter().any(|(label, _)| label == "New Window"));
+        let item_y = |name| menu.iter().find(|(label, _)| label == name).unwrap().1.y;
+        assert!(item_y("Open File…") < item_y("New Window"));
+        assert!(menu.iter().all(|(label, _)| label != "Format JSON"));
         let (_, wrap) = menu.iter().find(|(label, _)| label == "Word Wrap").unwrap();
         click(&ctx, &mut reader, *wrap, egui::PointerButton::Primary);
         ready(&ctx, &mut reader);

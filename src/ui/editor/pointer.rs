@@ -183,8 +183,7 @@ impl Editor {
             match action {
                 Action::Press(pos, shift) => {
                     self.pointer.drag = None;
-                    if !area.contains_text(pos) || ui.ctx().layer_id_at(pos) != Some(ui.layer_id())
-                    {
+                    if !area.contains_text(pos) || !crate::ui::pane_accepts_press(ui, pos) {
                         self.pointer.last_click = None;
                         continue;
                     }

@@ -330,26 +330,32 @@ fn rust_and_json_tokens_are_distinct_and_readable_in_both_themes() {
     };
     let mut rust = open("demo.rs", rust_line);
     let mut json = open("theme.json", json_line);
+    let name_line = r#"  "name": "Tide","#;
+    let count_line = r#"  "count": 42,"#;
+    let open_line = r#"  "open": true"#;
+    markdown_modes::await_label(&ctx, &mut json, name_line);
     for theme in [egui::Theme::Light, egui::Theme::Dark] {
         ctx.set_theme(theme);
         let rust_frame = highlighted(&ctx, &mut rust, rust_line);
-        let json_frame = highlighted(&ctx, &mut json, json_line);
+        let json_frame = highlighted(&ctx, &mut json, name_line);
         let code = run(&rust_frame, rust_line);
-        let object = run(&json_frame, json_line);
+        let name = run(&json_frame, name_line);
+        let count = run(&json_frame, count_line);
+        let open = run(&json_frame, open_line);
         assert_eq!(color(code, "main"), color(code, "println"));
         assert_ne!(color(code, "main"), color(code, "("));
-        assert_eq!(color(code, "42"), color(object, "42"));
-        assert_eq!(color(code, "{n}"), color(object, "Tide"));
-        assert_eq!(color(object, "open"), color(object, "name"));
+        assert_eq!(color(code, "42"), color(count, "42"));
+        assert_eq!(color(code, "{n}"), color(name, "Tide"));
+        assert_eq!(color(open, "open"), color(name, "name"));
         let mut inks = [
             color(code, "fn"),
             color(code, "main"),
             color(code, "u8"),
             color(code, "//"),
-            color(object, "name"),
-            color(object, "Tide"),
-            color(object, "42"),
-            color(object, "true"),
+            color(name, "name"),
+            color(name, "Tide"),
+            color(count, "42"),
+            color(open, "true"),
         ];
         assert_readable(&ctx.style().visuals, &inks, color(code, "//"));
         inks.sort_by_key(|ink| ink.to_array());

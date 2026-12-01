@@ -9,7 +9,8 @@ use crate::position::SourceOffset;
 pub(crate) struct Source {
     file: File,
     path: PathBuf,
-    identity: same_file::Handle,
+    // 匿名预览只依赖文件句柄，显示的原文路径不会参与快照校验。
+    identity: Option<same_file::Handle>,
     modified: SystemTime,
     length: u64,
 }
@@ -30,9 +31,23 @@ impl Source {
 
     /// 从已打开的文件记录其身份，允许临时文件在原子替换前建立新的保存基线。
     pub(crate) fn from_file(path: &Path, file: File) -> io::Result<Self> {
+        let identity = same_file::Handle::from_file(file.try_clone()?)?;
+        Self::from_handle(path, file, Some(identity))
+    }
+
+    /// 匿名临时文件随最后一个句柄关闭自动删除，path 仅用于显示文件名和选择语法。
+    pub(crate) fn preview(path: &Path, file: File) -> io::Result<Self> {
+        Self::from_handle(path, file, None)
+    }
+
+    fn from_handle(
+        path: &Path,
+        file: File,
+        identity: Option<same_file::Handle>,
+    ) -> io::Result<Self> {
         let metadata = file.metadata()?;
         Ok(Self {
-            identity: same_file::Handle::from_file(file.try_clone()?)?,
+            identity,
             path: path.to_owned(),
             modified: metadata.modified()?,
             length: metadata.len(),
@@ -44,8 +59,12 @@ impl Source {
         &self.path
     }
 
+    pub(crate) fn is_preview(&self) -> bool {
+        self.identity.is_none()
+    }
+
     pub(crate) fn is_read_only(&self) -> io::Result<bool> {
-        if self.file.metadata()?.permissions().readonly() {
+        if self.is_preview() || self.file.metadata()?.permissions().readonly() {
             return Ok(true);
         }
         // 权限位不足以判断当前用户的 ACL、挂载卷或 Windows 共享模式。只申请句柄，保留内容。
@@ -79,7 +98,7 @@ impl Source {
         let metadata: Metadata = self.file.metadata()?;
         if metadata.len() != self.length
             || metadata.modified()? != self.modified
-            || self.identity != same_file::Handle::from_path(&self.path)?
+            || matches!(&self.identity, Some(identity) if *identity != same_file::Handle::from_path(&self.path)?)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

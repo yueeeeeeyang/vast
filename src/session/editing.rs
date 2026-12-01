@@ -2,7 +2,7 @@
 use super::{Mailbox, Navigation, Request, Session};
 use crate::{
     FileFormat,
-    document::{Document, PageCache},
+    document::{Document, PageCache, SCALAR_LOOKAHEAD},
     edit::{EDIT_LIMIT_BYTES, EditHistory, EditSnapshot},
     highlight::SyntaxLanguage,
     position::DocumentOffset,
@@ -67,25 +67,19 @@ pub(super) fn decode_range(
     let length = usize::try_from(range.end - at)
         .map_err(|_| io::Error::other("文档文本超出本机可寻址的内存范围"))?;
     // 最长标量占四字节。跨块时利用后继字节把切点退回完整标量的起点。
-    let mut bytes = vec![0; length.min(COPY_BLOCK + 3)];
+    let mut bytes = vec![0; length.min(COPY_BLOCK + SCALAR_LOOKAHEAD)];
     let mut result = String::new();
     result.try_reserve(length.min(COPY_BLOCK))?;
     while at < range.end {
         if !keep_going() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消文本读取"));
         }
-        let length = bytes.len().min((range.end - at) as usize);
-        let block = &mut bytes[..length];
-        document.read_exact(DocumentOffset(at), block)?;
-        let end = if length > COPY_BLOCK {
-            encoding.unit_start(block, COPY_BLOCK)
-        } else {
-            length
-        };
+        let end = document.read_scalar_block(at..range.end, COPY_BLOCK, &mut bytes)?;
+        let block = &bytes[..end];
         let decoded = if strict {
-            encoding.decode_strict_at(&block[..end], at)?
+            encoding.decode_strict_at(block, at)?
         } else {
-            encoding.decode_lossy(&block[..end])
+            encoding.decode_lossy(block)
         };
         result.try_reserve(decoded.len())?;
         result.push_str(&decoded);
@@ -234,6 +228,7 @@ impl Session {
         let (rows, columns) = self.dimensions;
         let anchor = self.view.as_ref().map_or(0, |view| view.anchor);
         reopened.navigate(Navigation::ScrollToByte(anchor), rows, columns);
+        reopened.vertical_scroll_target = None;
         if let Some(view) = &self.view
             && view.horizontal_offset != 0
             && !self.word_wrap
@@ -332,6 +327,7 @@ impl Session {
             highlight.invalidate(edit_start, unchanged_lines_end);
         }
         self.drag_preview = None;
+        self.vertical_scroll_target = None;
         self.edit_anchor = self.edit_anchor.min(document.len());
         self.edited_document = Some(document.clone());
         self.loading = true;

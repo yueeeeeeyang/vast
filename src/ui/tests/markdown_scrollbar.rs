@@ -109,6 +109,72 @@ fn preview_overlays_only_the_scrollable_axes_and_hides_them_outside() {
 }
 
 #[test]
+fn preview_vertical_thumb_scales_with_table_height_and_viewport() {
+    for mode in [markdown::Mode::Reading, markdown::Mode::Split] {
+        let thumb_height = |rows, size: Vec2| {
+            let (_file, ctx, mut reader) = preview(&table(1, rows), mode);
+            let hover = Event::PointerMoved(egui::pos2(size.x - 30.0, 100.0));
+            let frame = scroll_frame(&ctx, &mut reader, size, vec![hover]);
+            let rail = painted_thumb_areas(&frame)[1].unwrap();
+            thumb_in_area(&frame, rail).height()
+        };
+        let short = thumb_height(45, WINDOW);
+        let long = thumb_height(90, WINDOW);
+        assert!(short > 1.7 * long, "表格行数翻倍后，滑块应接近原来的一半");
+        let smaller = thumb_height(45, WINDOW - egui::vec2(0.0, 160.0));
+        assert!(
+            smaller < 0.7 * short,
+            "窗口变矮时可见比例与轨道长度都应减小"
+        );
+    }
+}
+
+#[test]
+fn paged_preview_thumb_reflects_the_visible_part_of_the_entire_document() {
+    let thumb_height = |count| {
+        let mut page = "# Start\n\n".to_owned();
+        page.push_str(&"## Heading\n\n".repeat(32));
+        page.push_str("<!--");
+        page.extend(std::iter::repeat_n(
+            ' ',
+            vast::MARKDOWN_PAGE_BYTES as usize - page.len() - 5,
+        ));
+        page.push_str("-->\n\n");
+        let (_file, ctx, mut reader) = preview(&page.repeat(count), markdown::Mode::Reading);
+        let hover = Event::PointerMoved(egui::pos2(WINDOW.x - 30.0, 100.0));
+        let frame = scroll_frame(&ctx, &mut reader, WINDOW, vec![hover]);
+        let rail = painted_thumb_areas(&frame)[1].unwrap();
+        thumb_in_area(&frame, rail).height()
+    };
+    let four_pages = thumb_height(4);
+    let eight_pages = thumb_height(8);
+    assert!((four_pages / eight_pages - 2.0).abs() < 0.05);
+}
+
+#[test]
+fn paged_preview_hides_its_thumb_when_all_rendered_content_fits() {
+    let mut text = "# Start\n\n<!--".to_owned();
+    text.extend(std::iter::repeat_n(
+        ' ',
+        vast::MARKDOWN_PAGE_BYTES as usize - text.len() - 5,
+    ));
+    text.push_str("-->\n\n# End\n");
+    let (_file, ctx, mut reader) = preview(&text, markdown::Mode::Reading);
+    let limit = Instant::now() + Duration::from_secs(5);
+    loop {
+        let hover = Event::PointerMoved(egui::pos2(WINDOW.x - 30.0, 100.0));
+        let frame = scroll_frame(&ctx, &mut reader, WINDOW, vec![hover]);
+        if preview_shows(&frame, "End", 0.0) {
+            assert!(preview_shows(&frame, "Start", 0.0));
+            assert!(painted_thumb_areas(&frame)[1].is_none());
+            break;
+        }
+        assert!(Instant::now() < limit, "第二页的标题应在同一屏显示");
+        thread::yield_now();
+    }
+}
+
+#[test]
 fn preview_thumb_drag_reaches_the_last_table_cell_and_stays_visible_outside() {
     let (_file, ctx, mut reader) = preview(&table(20, 75), markdown::Mode::Reading);
     let outside = egui::pos2(WINDOW.x + 8.0, WINDOW.y + 8.0);
@@ -214,12 +280,54 @@ fn split_panes_show_the_vertical_thumb_only_on_the_hovered_side() {
             panic!("悬停栏应只绘制纵向滑块")
         };
         let expected_edge = if side < 0.5 {
-            WINDOW.x * 0.5 - ctx.style().interaction.resize_grab_radius_side
+            markdown_divider::divider_x(&output)
         } else {
             WINDOW.x
         };
         assert_eq!(thumb_in_area(&output, area).right(), expected_edge);
     }
+}
+
+#[test]
+fn retina_source_thumb_meets_the_same_physical_pixel_boundary_after_resizing() {
+    let (_file, ctx, mut reader) = preview(&table(1, 75), markdown::Mode::Split);
+    let size = egui::vec2(899.0, 600.0);
+    let mut draw = |events| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(2.0);
+        ctx.run(input, |ctx| reader.show(ctx))
+    };
+    let hover = egui::pos2(160.0, 80.0);
+    let first = draw(vec![Event::PointerMoved(hover)]);
+    let initial = markdown_divider::divider_x(&first);
+    assert_eq!(initial, 449.5);
+    assert_eq!(
+        thumb_in_area(&first, painted_thumb_areas(&first)[1].unwrap()).right(),
+        initial
+    );
+    let start = egui::pos2(initial, hover.y);
+    let end = egui::pos2(511.27, hover.y);
+    draw(vec![
+        Event::PointerMoved(start),
+        primary_button(start, true),
+    ]);
+    draw(vec![Event::PointerMoved(end)]);
+    draw(vec![primary_button(end, false)]);
+    let frame = draw(vec![Event::PointerMoved(hover)]);
+    let boundary = markdown_divider::divider_x(&frame);
+    assert_eq!(boundary, 511.5);
+    assert_eq!(
+        thumb_in_area(&frame, painted_thumb_areas(&frame)[1].unwrap()).right(),
+        boundary
+    );
 }
 
 #[test]
@@ -232,7 +340,9 @@ fn dragging_the_source_thumb_past_the_divider_keeps_the_pane_width() {
         vec![Event::PointerMoved(egui::pos2(100.0, 100.0))],
     );
     let rail = painted_thumb_areas(&frame)[1].unwrap();
-    let start = thumb_in_area(&frame, rail).center();
+    let thumb = thumb_in_area(&frame, rail);
+    let start = egui::pos2(markdown_divider::divider_x(&frame) - 0.5, thumb.center().y);
+    assert!(thumb.contains(start), "紧贴分割线的源码一侧仍属于滑块");
     let end = egui::pos2(start.x + 90.0, rail.bottom());
     scroll_frame(
         &ctx,
@@ -247,6 +357,61 @@ fn dragging_the_source_thumb_past_the_divider_keeps_the_pane_width() {
     scroll_frame(&ctx, &mut reader, WINDOW, vec![primary_button(end, false)]);
     let frame = scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerMoved(start)]);
     assert_eq!(painted_thumb_areas(&frame)[1], Some(rail));
+}
+
+#[test]
+fn resizing_on_the_divider_at_thumb_height_leaves_the_source_scroll_position_alone() {
+    let (_file, ctx, mut reader) = preview(&table(1, 75), markdown::Mode::Split);
+    let frame = scroll_frame(
+        &ctx,
+        &mut reader,
+        WINDOW,
+        vec![Event::PointerMoved(egui::pos2(160.0, 80.0))],
+    );
+    let thumb = thumb_in_area(&frame, painted_thumb_areas(&frame)[1].unwrap());
+    let start = egui::pos2(markdown_divider::divider_x(&frame), thumb.center().y);
+    let end = start + egui::vec2(70.0, 90.0);
+    scroll_frame(
+        &ctx,
+        &mut reader,
+        WINDOW,
+        vec![Event::PointerMoved(start), primary_button(start, true)],
+    );
+    assert!(!reader.dragging_vertical, "按在分隔线上时应只调节栏宽");
+    scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerMoved(end)]);
+    let frame = scroll_frame(&ctx, &mut reader, WINDOW, vec![primary_button(end, false)]);
+    assert_eq!(markdown_divider::divider_x(&frame), end.x);
+    ready(&ctx, &mut reader);
+    assert_eq!(reader.session.as_ref().unwrap().view().unwrap().anchor, 0);
+}
+
+#[test]
+fn dragging_the_preview_thumb_inside_the_resize_area_only_scrolls_the_preview() {
+    let (_file, ctx, mut reader) = preview(&table(20, 1), markdown::Mode::Split);
+    let frame = scroll_frame(
+        &ctx,
+        &mut reader,
+        WINDOW,
+        vec![Event::PointerMoved(egui::pos2(650.0, 80.0))],
+    );
+    let rail = painted_thumb_areas(&frame)[0].unwrap();
+    let thumb = thumb_in_area(&frame, rail);
+    let divider = markdown_divider::divider_x(&frame);
+    let start = egui::pos2(divider + 1.0, thumb.center().y);
+    assert!(thumb.contains(start), "预览滑块应从分隔线旁开始");
+    let end = start + egui::vec2(85.0, 0.0);
+    scroll_frame(
+        &ctx,
+        &mut reader,
+        WINDOW,
+        vec![Event::PointerMoved(start), primary_button(start, true)],
+    );
+    let moved = scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerMoved(end)]);
+    let released = scroll_frame(&ctx, &mut reader, WINDOW, vec![primary_button(end, false)]);
+    for frame in [&moved, &released] {
+        assert_eq!(markdown_divider::divider_x(frame), divider);
+        assert!(thumb_in_area(frame, rail).left() > thumb.left() + 50.0);
+    }
 }
 
 /// 标题必须真正进入阅读窗格，预排版生成的屏外字形不算到达目标。
@@ -312,6 +477,20 @@ fn preview_drag_jumps_across_gibibytes_and_returns_to_start() {
                 vec![Event::PointerMoved(target), primary_button(target, false)],
             );
             frame = wait(&mut reader, label);
+            for _ in 0..10 {
+                frame = scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerMoved(hover)]);
+                let thumb = thumb_in_area(&frame, rail);
+                assert!(
+                    preview_shows(&frame, label, pane_left),
+                    "松手后应停在起点为 {pane_left} 的窗格中的 {label}，滑块 {thumb:?}"
+                );
+                let error = if bottom {
+                    thumb.bottom() - rail.bottom()
+                } else {
+                    thumb.top() - rail.top()
+                };
+                assert!(error.abs() < 0.01, "松手后滑块应保持在轨道端点");
+            }
         }
     }
 }

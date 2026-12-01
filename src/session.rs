@@ -1,11 +1,13 @@
 mod caret_position;
 mod editing;
 mod highlighting;
+mod json_preview;
 mod markdown_context;
 mod markdown_scan;
 mod markdown_source;
 mod selection;
 pub use caret_position::CaretPositionTask;
+pub use json_preview::JsonFormatTask;
 pub use markdown_context::{
     footnote_anchor as markdown_footnote_anchor, footnote_link as markdown_footnote_link,
     visible_html as markdown_visible_html,
@@ -137,7 +139,13 @@ impl Request {
         let refresh = self.row_delta == 0
             && self.column_delta == 0
             && self.column_origin == ColumnOrigin::Current;
-        if self.target.is_some() || (waiting.target.is_some() && !refresh) {
+        // 横移不撤销正在等待读取的纵条定位，否则滑块和正文会停在不同位置。
+        let keeps_scroll_target = self.row_delta == 0
+            && matches!(
+                waiting.target,
+                Some(Navigation::ScrollToByte(_) | Navigation::ScrollToLine(_))
+            );
+        if self.target.is_some() || (waiting.target.is_some() && !refresh && !keeps_scroll_target) {
             return;
         }
         if self.word_wrap != waiting.word_wrap {
@@ -228,6 +236,7 @@ pub struct Session {
     previous_edit_view: Option<(View, Arc<[crate::SyntaxSpan]>)>,
     error: Option<String>,
     drag_preview: Option<DragPreview>,
+    vertical_scroll_target: Option<Navigation>,
     history: Option<EditHistory>,
     edited_document: Option<Arc<Document>>,
     saved_source: Option<Arc<Source>>,
@@ -323,6 +332,7 @@ impl Session {
             previous_edit_view: None,
             error: None,
             drag_preview: None,
+            vertical_scroll_target: None,
             history,
             edited_document,
             saved_source: None,
@@ -346,6 +356,7 @@ impl Session {
     pub fn set_word_wrap(&mut self, enabled: bool) {
         if self.word_wrap != enabled {
             self.word_wrap = enabled;
+            self.vertical_scroll_target = None;
             let target = self
                 .view
                 .as_ref()
@@ -365,6 +376,7 @@ impl Session {
         self.serial += 1;
         self.drag_preview = match action {
             Navigation::ScrollToByte(_) | Navigation::ScrollToLine(_) => {
+                self.vertical_scroll_target = Some(action);
                 let first_serial = self
                     .drag_preview
                     .filter(|previous| {
@@ -378,7 +390,11 @@ impl Session {
                     dimensions: (rows, columns),
                 })
             }
-            _ => None,
+            Navigation::Horizontal(_) | Navigation::HorizontalTo(_) | Navigation::Refresh => None,
+            _ => {
+                self.vertical_scroll_target = None;
+                None
+            }
         };
         self.loading = true;
         if action != Navigation::Refresh {
@@ -413,11 +429,17 @@ impl Session {
         self.receive_reply();
     }
 
+    /// 返回最近一次纵条定位的原始字节或行号。松开和后台对齐行首后，滑块仍可使用同一坐标。
+    pub fn vertical_scroll_target(&self) -> Option<Navigation> {
+        self.vertical_scroll_target
+    }
+
     fn receive_reply(&mut self) {
         if self.shared.failure.get().is_some() {
             self.loading = false;
             self.view = None;
             self.previous_edit_view = None;
+            self.vertical_scroll_target = None;
             self.search.cancel();
             self.highlight = None;
             return;
@@ -466,6 +488,7 @@ impl Session {
                 Err(error) => {
                     self.loading = false;
                     self.error = Some(error.to_string());
+                    self.vertical_scroll_target = None;
                 }
             }
         }
@@ -736,7 +759,9 @@ impl Shared {
             None => Arc::new(Source::open(path)?),
         };
         // 只为可编辑文件读取全文；同一份原字节用于编码判定和编辑快照，避免重复读盘。
-        let contents = if source.len() > EDIT_LIMIT_BYTES {
+        let contents = if source.is_preview() {
+            Err("JSON 格式化预览为只读")
+        } else if source.len() > EDIT_LIMIT_BYTES {
             Err("File exceeds 64 MiB")
         } else if source.is_read_only()? {
             Err("File permissions are read-only")
@@ -912,6 +937,12 @@ impl Shared {
                             anchor,
                             opening_line_sample.or_else(|| view.line_sample()),
                         )?;
+                    }
+                    if !request.word_wrap {
+                        view.sampled_row_count = crate::VisualRowCount::from_line_sample(
+                            document.len(),
+                            opening_line_sample,
+                        );
                     }
                     if !request.word_wrap
                         && let Some(retry) = project_columns(
@@ -1118,6 +1149,75 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wait_for_scroll(session: &mut Session) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.is_loading() || !session.progress().complete {
+            session.poll();
+            assert!(Instant::now() < deadline, "等待滚动视口超时");
+            thread::park_timeout(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn released_scroll_target_survives_index_completion_and_horizontal_navigation() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "a\nb\n01234567890123456789").unwrap();
+        let mut session = Session::open(file.path().to_owned(), || {}).unwrap();
+        assert_eq!(session.vertical_scroll_target(), None);
+        let target = Navigation::ScrollToByte(20);
+        session.navigate(target, 2, 4);
+        session.poll_drag_preview();
+        session.poll();
+        assert_eq!(session.vertical_scroll_target(), Some(target));
+        wait_for_scroll(&mut session);
+        assert_eq!(session.view().unwrap().anchor, 4);
+        assert_eq!(session.vertical_scroll_target(), Some(target));
+        for action in [
+            Navigation::HorizontalTo(3),
+            Navigation::Horizontal(1),
+            Navigation::Refresh,
+        ] {
+            session.navigate(action, 2, 4);
+            wait_for_scroll(&mut session);
+            assert_eq!(session.vertical_scroll_target(), Some(target));
+        }
+        let line = Navigation::ScrollToLine(2);
+        session.navigate(line, 2, 4);
+        wait_for_scroll(&mut session);
+        assert_eq!(session.vertical_scroll_target(), Some(line));
+        session.navigate(Navigation::Rows(-1), 2, 4);
+        assert_eq!(session.vertical_scroll_target(), None);
+    }
+
+    #[test]
+    fn reflow_edit_and_rejected_scroll_clear_the_previous_target() {
+        let mut session = Session::untitled(|| {}).unwrap();
+        session.replace(0..0, "first\nsecond").unwrap();
+        let target = Navigation::ScrollToByte(7);
+        session.navigate(target, 2, 4);
+        session.set_word_wrap(true);
+        assert_eq!(session.vertical_scroll_target(), None);
+        session.navigate(target, 2, 4);
+        session.replace(0..1, "B").unwrap();
+        assert_eq!(session.vertical_scroll_target(), None);
+        session.navigate(Navigation::ScrollToByte(1000), 2, 4);
+        wait_for_scroll(&mut session);
+        assert!(session.error().is_some());
+        assert_eq!(session.vertical_scroll_target(), None);
+    }
+
+    #[test]
+    fn horizontal_request_keeps_an_outstanding_vertical_scroll_until_it_can_be_read() {
+        let mut pending = Request::new(1, 12, 60, false);
+        let target = Navigation::ScrollToByte(900);
+        pending.push(target);
+        let mut horizontal = Request::new(2, 12, 60, false);
+        horizontal.push(Navigation::HorizontalTo(20));
+        horizontal.merge_waiting(pending);
+        assert_eq!(horizontal.target, Some(target));
+        assert!(horizontal.column_origin == ColumnOrigin::Column(20));
+    }
 
     #[test]
     fn relative_scroll_keeps_unfinished_steps_and_an_absolute_jump_supersedes_them() {

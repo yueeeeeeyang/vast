@@ -147,6 +147,26 @@ impl Row {
     }
 }
 
+/// 当前排版宽度下的整篇视觉行数。只有确切行数可用于确认正文能否全部容纳。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VisualRowCount {
+    Exact(u64),
+    Estimated(f64),
+}
+
+impl VisualRowCount {
+    /// 采样统计的是换行间隔，末尾还包括最后一行。
+    pub(crate) fn from_line_sample(
+        document_bytes: u64,
+        sample: Option<(u64, u64)>,
+    ) -> Option<Self> {
+        let (bytes, breaks) = sample.filter(|&(bytes, breaks)| bytes > 0 && breaks > 0)?;
+        Some(Self::Estimated(
+            document_bytes as f64 * (breaks as f64 / bytes as f64) + 1.0,
+        ))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct View {
     pub anchor: u64,
@@ -160,9 +180,58 @@ pub struct View {
     /// 此会话已读取行的最大列宽减去当前视口宽度；包含为滚动预读的行。
     pub horizontal_max: u64,
     pub horizontal_pending: bool,
+    pub(crate) sampled_row_count: Option<VisualRowCount>,
 }
 
 impl View {
+    /// 返回顶行在纵向字节轨道上的位置。末行起点与文件尾可能相距很远，
+    /// 当正文已经不能再向下移动时用文件末尾表示滑块终点。
+    pub fn vertical_byte_offset(&self, document_bytes: u64) -> u64 {
+        if self.anchor > 0
+            && self
+                .rows
+                .first()
+                .is_some_and(|row| row.end == Some(document_bytes))
+        {
+            document_bytes
+        } else {
+            self.anchor
+        }
+    }
+
+    /// 根据现有行边界和文档字节长度计算总视觉行数。缺少完整行距时返回空，查询无需读盘。
+    pub fn visual_row_count(&self, document_bytes: u64) -> Option<VisualRowCount> {
+        let last = self.rows.last()?;
+        let rows = self.rows.len() as u64;
+        let at_end = last.end == Some(document_bytes);
+        if self.word_wrap {
+            return self.sampled_row_count;
+        }
+        // 顶行行号可代表整个已读前缀，即使当前位置只剩一个空末行也能保留其比例。
+        let last_number = |first: u64| first.saturating_add(rows - 1);
+        let known_first = self.first_line_number.or((self.anchor == 0).then_some(1));
+        if at_end && let Some(first) = known_first {
+            return Some(VisualRowCount::Exact(last_number(first)));
+        }
+        if self.sampled_row_count.is_some() {
+            return self.sampled_row_count;
+        }
+        let sample = if let Some(first) = known_first.or(self.estimated_first_line_number) {
+            let number = last_number(first);
+            if at_end {
+                return Some(VisualRowCount::Estimated(number as f64));
+            }
+            match last.next_line_start() {
+                Some(next) => Some((next, number)),
+                None if !last.source_continues_left => Some((last.origin, number - 1)),
+                None => None,
+            }
+        } else {
+            self.line_sample()
+        };
+        VisualRowCount::from_line_sample(document_bytes, sample)
+    }
+
     /// 返回给定视觉行与顶行之间经过的物理换行数。
     pub fn logical_line_offset(&self, row_index: usize) -> u64 {
         if self.word_wrap {
@@ -316,6 +385,7 @@ pub(crate) fn load_exact_view(
         horizontal_offset: 0,
         horizontal_max: 0,
         horizontal_pending: false,
+        sampled_row_count: None,
     };
     let mut position = anchor;
     let mut window = LineWindow::new(cache, anchor)?;
@@ -699,6 +769,62 @@ mod tests {
         assert_eq!(fragment.line_sample(), Some((4, 1)));
         let single = load_exact_view(&mut cache, 4, 2, 1).unwrap();
         assert_eq!(single.line_sample(), None);
+    }
+
+    #[test]
+    fn vertical_extent_uses_document_rows_including_an_empty_last_line() {
+        let line = b"abcdefghij\r\n";
+        let source = line.repeat(100);
+        let (_file, mut cache) = setup(&source);
+        let length = cache.len();
+        let mut view = load_exact_view(&mut cache, 0, 10, 2).unwrap();
+        let estimate = VisualRowCount::Estimated(101.0);
+        assert_eq!(view.visual_row_count(length), Some(estimate));
+        HorizontalLayout::default()
+            .project(&mut cache, &mut view, Some(6), 2)
+            .unwrap();
+        assert_eq!(view.visual_row_count(length), Some(estimate));
+
+        let mut tail = load_exact_view(&mut cache, length, 10, 2).unwrap();
+        assert_eq!(tail.visual_row_count(length), None);
+        tail.estimated_first_line_number = Some(95);
+        assert_eq!(
+            tail.visual_row_count(length),
+            Some(VisualRowCount::Estimated(95.0))
+        );
+        tail.first_line_number = Some(101);
+        assert_eq!(
+            tail.visual_row_count(length),
+            Some(VisualRowCount::Exact(101))
+        );
+
+        let (_file, mut empty) = setup(b"");
+        let view = load_exact_view(&mut empty, 0, 10, 2).unwrap();
+        assert_eq!(view.visual_row_count(0), Some(VisualRowCount::Exact(1)));
+    }
+
+    #[test]
+    fn incomplete_long_line_cannot_confirm_that_all_rows_fit() {
+        let (_file, mut cache) = setup(&vec![b'x'; 2 * LINE_PROBE]);
+        let view = load_exact_view(&mut cache, 0, 10, 2).unwrap();
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.visual_row_count(cache.len()), None);
+    }
+
+    #[test]
+    fn byte_scroll_reaches_the_end_when_aligned_to_a_long_final_row() {
+        let mut bytes = b"A\nB\n".to_vec();
+        bytes.resize(50_000, b'x');
+        let (_file, mut cache) = setup(&bytes);
+        let length = cache.len();
+        let aligned_end = scroll_anchor(&mut cache, length).unwrap();
+        assert_eq!(aligned_end, 4);
+        let view = load_exact_view(&mut cache, aligned_end, 5, 2).unwrap();
+        assert_eq!(view.vertical_byte_offset(length), length);
+        for anchor in [0, 2] {
+            let view = load_exact_view(&mut cache, anchor, 5, 2).unwrap();
+            assert_eq!(view.vertical_byte_offset(length), anchor);
+        }
     }
 
     #[test]

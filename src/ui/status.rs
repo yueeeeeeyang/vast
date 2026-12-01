@@ -124,7 +124,7 @@ impl Reader {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let format = session.file_format();
+        let format = self.source_session().and_then(Session::file_format);
         if format.is_some() {
             self.status.update(session, self.caret_byte());
         }
@@ -164,7 +164,12 @@ impl Reader {
             &format.map_or_else(|| "Encoding —".to_owned(), encoding_label),
         )
         .on_hover_text("File encoding");
-        if self.markdown.mode == super::markdown::Mode::Reading {
+        if self.json.source.is_some() {
+            status_label(&mut strip, "JSON 预览")
+                .on_hover_text("取消勾选 Format JSON 可编辑原文。");
+        } else if self.json.task.is_some() {
+            status_label(&mut strip, "正在格式化 JSON…").on_hover_text("可在右键菜单取消格式化。");
+        } else if self.markdown.mode == super::markdown::Mode::Reading {
             status_label(&mut strip, "Read-only").on_hover_text("Markdown 阅读模式");
         } else if session.is_editable() {
             status_label(&mut strip, "Editable");
@@ -182,7 +187,10 @@ impl Reader {
                     .layout(Layout::left_to_right(Align::Center)),
             );
             left.shrink_clip_rect(path_box);
-            let path = session.path().map(|path| path.to_string_lossy());
+            let path = self
+                .source_session()
+                .and_then(Session::path)
+                .map(|path| path.to_string_lossy());
             status_label(
                 &mut left,
                 path.as_deref()

@@ -5,7 +5,7 @@ mod images;
 mod prepare;
 pub(super) use anchors::find_anchor;
 
-use eframe::egui::{self, OutputCommand, Ui};
+use eframe::egui::{self, OutputCommand, Rect, Ui};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use images::{ImageUris, PreviewImages};
 pub(super) use prepare::PreparedDocument;
@@ -21,6 +21,7 @@ const VERTICAL_MARGIN: i8 = 8;
 pub(super) struct MarkdownRenderer {
     pages: Vec<Page>,
     images: PreviewImages,
+    pub(super) horizontal_thumb: Option<Rect>,
     page: u64,
     position: PagePosition,
 }
@@ -161,18 +162,24 @@ impl MarkdownRenderer {
                     });
             });
         let maximum = (area.content_size.y - area.inner_rect.height()).max(0.0);
-        let (top, pixels) = page_at_offset(&pages, area.state.offset.y);
         let at_end = pages.last().unwrap().number == last && area.state.offset.y >= maximum - 0.5;
-        let fraction = if at_end && (area.state.offset.y > 0.0 || self.page == last) {
-            1.0
-        } else {
-            let start = top.number * MARKDOWN_PAGE_BYTES;
-            let span = (length - start).min(MARKDOWN_PAGE_BYTES);
-            let in_page = f64::from((pixels / top.height.max(1.0)).clamp(0.0, 1.0));
-            (start as f64 + span as f64 * in_page) / length.max(1) as f64
-        };
-        let drag =
-            crate::ui::scrollbar::preview_bars(ui, &mut area, (count > 1).then_some(fraction));
+        // 分页文档始终使用源位置导航，即使拖动途中所有页都进入了排版窗口，也不切换坐标。
+        let document_window = (count > 1).then(|| {
+            if maximum == 0.0 && count == pages.len() as u64 {
+                return 0.0..1.0;
+            }
+            let offset = area.state.offset.y;
+            let start = page_fraction_at_offset(&pages, offset, length);
+            let end = if at_end {
+                1.0
+            } else {
+                page_fraction_at_offset(&pages, offset + area.inner_rect.height(), length)
+            };
+            start..end
+        });
+        let (drag, horizontal_thumb) =
+            crate::ui::scrollbar::preview_bars(ui, &mut area, document_window);
+        self.horizontal_thumb = horizontal_thumb;
         let (top, pixels) = page_at_offset(&pages, area.state.offset.y);
         let previous = self.page;
         if let Some(fraction) = drag {
@@ -207,6 +214,10 @@ impl MarkdownRenderer {
         }
         if previous != self.page {
             ui.ctx().request_repaint();
+        }
+        // 末页或前一页的实测高度可能与占位高度相差很多，用修正后的末端坐标重排当前帧。
+        if matches!(self.position, PagePosition::End) && (requested - maximum).abs() > 0.5 {
+            ui.ctx().request_discard("预览末页高度已修正");
         }
 
         // 页内位置用本页的实际高度，跨页的同名标题需要全文锚点顺序才能区分。
@@ -378,6 +389,15 @@ fn page_at_offset<'a, 'page>(
         local -= page.height;
     }
     unreachable!("预览始终至少包含一页")
+}
+
+/// 把局部排版坐标折算为文档中的字节比例，末页只按实际剩余字节计入。
+fn page_fraction_at_offset(pages: &[DisplayPage<'_>], offset: f32, length: u64) -> f64 {
+    let (page, pixels) = page_at_offset(pages, offset);
+    let start = page.number * MARKDOWN_PAGE_BYTES;
+    let span = (length - start).min(MARKDOWN_PAGE_BYTES);
+    let in_page = f64::from((pixels / page.height.max(1.0)).clamp(0.0, 1.0));
+    (start as f64 + span as f64 * in_page) / length as f64
 }
 
 impl PageLayout {
