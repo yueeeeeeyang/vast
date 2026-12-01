@@ -107,7 +107,10 @@ fn vertical_thumb_uses_formatted_json_rows_and_disappears_in_single_line_source(
         .fonts_mut(|fonts| fonts.row_height(&FontId::monospace(FONT_SIZE)))
         .ceil()
         + ROW_PADDING;
-    let size = egui::vec2(WINDOW.x, 16.0 * row_height + STATUS_BAR_HEIGHT);
+    let size = egui::vec2(
+        WINDOW.x,
+        16.0 * row_height + STATUS_BAR_HEIGHT + CONTENT_INSETS,
+    );
     check_scrollbar_layout(&ctx, &mut reader, size, [false, true]);
     let output = scroll_frame(&ctx, &mut reader, size, vec![]);
     let track = painted_thumb_areas(&output)[1].unwrap();

@@ -1,7 +1,7 @@
 //! 状态栏沿用正文的显示格。可见光标取自当前布局，只有离屏或长行片段才需要后台查询。
 
 use super::{Reader, STATUS_BAR_HEIGHT, edit_cursor::row_cursor, editor_font};
-use eframe::egui::{self, Align, Label, Layout, Rect, Response, RichText, Ui, UiBuilder};
+use eframe::egui::{self, Align, Label, Layout, Rect, RichText, Ui, UiBuilder};
 use vast::{CaretPositionTask, FileFormat, LineEnding, Session};
 
 #[derive(Default)]
@@ -99,12 +99,10 @@ fn line_ending_label(format: FileFormat) -> &'static str {
 }
 
 /// 状态字段与正文共用字体；窗口变窄时在一行内省略，保留悬停查看全文的能力。
-fn status_label(ui: &mut Ui, text: &str) -> Response {
-    ui.add(
-        Label::new(RichText::new(text).font(editor_font()))
-            .truncate()
-            .selectable(false),
-    )
+fn status_label(text: &str) -> Label {
+    Label::new(RichText::new(text).font(editor_font()))
+        .truncate()
+        .selectable(false)
 }
 
 impl Reader {
@@ -150,31 +148,45 @@ impl Reader {
         } else {
             "Ln —  Col —".into()
         };
-        status_label(&mut strip, &position).on_hover_text(
+        strip.add(status_label(&position)).on_hover_text(
             self.status
                 .error
                 .as_deref()
                 .or_else(|| session.error())
                 .unwrap_or("Lines and columns start at 1. Columns count display cells."),
         );
-        status_label(&mut strip, format.map_or("EOL —", line_ending_label))
+        strip
+            .add(status_label(format.map_or("EOL —", line_ending_label)))
             .on_hover_text("Line endings");
-        status_label(
-            &mut strip,
-            &format.map_or_else(|| "Encoding —".to_owned(), encoding_label),
-        )
-        .on_hover_text("File encoding");
+        let encoding = format.map_or_else(|| "Encoding —".to_owned(), encoding_label);
+        let blocker = self.encoding_reopen_blocker(format);
+        let encoding_button = strip.add_enabled(
+            blocker.is_none(),
+            status_label(&encoding).sense(egui::Sense::click()),
+        );
+        let encoding_button = if let Some(reason) = blocker {
+            encoding_button.on_disabled_hover_text(reason)
+        } else {
+            encoding_button
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("选择编码并重新打开原文件")
+        };
         if self.json.source.is_some() {
-            status_label(&mut strip, "JSON 预览")
+            strip
+                .add(status_label("JSON 预览"))
                 .on_hover_text("取消勾选 Format JSON 可编辑原文。");
         } else if self.json.task.is_some() {
-            status_label(&mut strip, "正在格式化 JSON…").on_hover_text("可在右键菜单取消格式化。");
+            strip
+                .add(status_label("正在格式化 JSON…"))
+                .on_hover_text("可在右键菜单取消格式化。");
         } else if self.markdown.mode == super::markdown::Mode::Reading {
-            status_label(&mut strip, "Read-only").on_hover_text("Markdown 阅读模式");
+            strip
+                .add(status_label("Read-only"))
+                .on_hover_text("Markdown 阅读模式");
         } else if session.is_editable() {
-            status_label(&mut strip, "Editable");
+            strip.add(status_label("Editable"));
         } else {
-            let mode = status_label(&mut strip, "Read-only");
+            let mode = strip.add(status_label("Read-only"));
             if let Some(reason) = session.read_only_reason().or_else(|| session.error()) {
                 mode.on_hover_text(reason);
             }
@@ -191,11 +203,17 @@ impl Reader {
                 .source_session()
                 .and_then(Session::path)
                 .map(|path| path.to_string_lossy());
-            status_label(
-                &mut left,
+            left.add(status_label(
                 path.as_deref()
                     .unwrap_or(super::file_actions::UNTITLED_NAME),
-            );
+            ));
+        }
+        if encoding_button.enabled() {
+            egui::Popup::menu(&encoding_button)
+                .align(egui::RectAlign::TOP_START)
+                .show(|ui| self.reopen_encoding_choices(ui, format));
+        } else {
+            egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&encoding_button));
         }
     }
 }

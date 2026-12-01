@@ -109,6 +109,53 @@ fn preview_overlays_only_the_scrollable_axes_and_hides_them_outside() {
 }
 
 #[test]
+fn preview_content_is_inset_while_both_scrollbars_touch_the_pane() {
+    for mode in [markdown::Mode::Reading, markdown::Mode::Split] {
+        let (_file, ctx, mut reader) = preview(&table(20, 75), mode);
+        let output = scroll_frame(
+            &ctx,
+            &mut reader,
+            WINDOW,
+            vec![Event::PointerMoved(egui::pos2(WINDOW.x - 30.0, 100.0))],
+        );
+        let left = if mode == markdown::Mode::Split {
+            markdown_divider::divider_x(&output)
+        } else {
+            0.0
+        };
+        let pane = Rect::from_min_max(
+            egui::pos2(left, 0.0),
+            egui::pos2(WINDOW.x, WINDOW.y - STATUS_BAR_HEIGHT),
+        );
+        let (clip, heading) = output
+            .shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                egui::Shape::Text(text)
+                    if text.galley.job.text == "Start" && text.pos.x >= left =>
+                {
+                    Some((item.clip_rect, text.pos))
+                }
+                _ => None,
+            })
+            .expect("预览应绘制标题");
+        assert_eq!(clip, pane.shrink(EXPECTED_CONTENT_PADDING));
+        assert_eq!(heading.x, left + 12.0 + EXPECTED_CONTENT_PADDING);
+        let [Some(horizontal), Some(vertical)] = painted_thumb_areas(&output) else {
+            panic!("长宽溢出的表格应同时显示两个滑块")
+        };
+        assert_eq!(
+            thumb_in_area(&output, horizontal).left_bottom(),
+            pane.left_bottom()
+        );
+        assert_eq!(
+            thumb_in_area(&output, vertical).right_top(),
+            pane.right_top()
+        );
+    }
+}
+
+#[test]
 fn preview_vertical_thumb_scales_with_table_height_and_viewport() {
     for mode in [markdown::Mode::Reading, markdown::Mode::Split] {
         let thumb_height = |rows, size: Vec2| {

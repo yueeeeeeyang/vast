@@ -27,6 +27,121 @@ fn fields(ctx: &egui::Context, reader: &mut Reader) -> Vec<String> {
         .collect()
 }
 
+fn click_status_encoding(ctx: &egui::Context, reader: &mut Reader, encoding: &str) {
+    let (_, bounds, _) = drawn_fields(ctx, reader, egui::vec2(900.0, 600.0))
+        .into_iter()
+        .find(|(label, _, _)| label == encoding)
+        .unwrap_or_else(|| panic!("状态栏缺少编码 {encoding}"));
+    click(ctx, reader, bounds.center(), egui::PointerButton::Primary);
+}
+
+#[test]
+fn status_encoding_reopens_the_original_file_in_source_and_json_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = r#"{"value":"©"}"#;
+    for name in ["示例.txt", "示例.json"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, original).unwrap();
+        let ctx = egui::Context::default();
+        let mut reader = Reader::new(&ctx, Some(path.clone()));
+        ready(&ctx, &mut reader);
+        if reader.is_json_file() {
+            markdown_modes::await_label(&ctx, &mut reader, "JSON 预览");
+            assert!(reader.json.source.is_some());
+        }
+        click_status_encoding(&ctx, &mut reader, "UTF-8");
+        let menu = painted_text(&ctx, &mut reader);
+        for name in ["UTF-8", "UTF-16LE", "UTF-16BE", "GBK", "GB18030"] {
+            assert!(
+                menu.iter()
+                    .any(|(label, pos)| label == name && pos.y < 600.0 - STATUS_BAR_HEIGHT),
+                "状态栏的编码菜单缺少 {name}"
+            );
+        }
+        let (_, gbk) = menu.iter().find(|(label, _)| label == "GBK").unwrap();
+        // 在打开菜单后模拟其他程序改写文件，必须从磁盘读取最新字节才能看到新增字段。
+        let disk_text = if reader.is_json_file() {
+            original
+        } else {
+            let changed = r#"{"value":"©","updated":true}"#;
+            std::fs::write(&path, changed).unwrap();
+            changed
+        };
+        click(&ctx, &mut reader, *gbk, egui::PointerButton::Primary);
+        ready(&ctx, &mut reader);
+        assert!(
+            !painted_text(&ctx, &mut reader)
+                .iter()
+                .any(|(label, _)| label == "GB18030")
+        );
+        if reader.is_json_file() {
+            markdown_modes::await_label(&ctx, &mut reader, "JSON 预览");
+            ready(&ctx, &mut reader);
+            assert_eq!(
+                reader.session.as_ref().unwrap().view().unwrap().rows[1].text,
+                r#"  "value": "漏""#
+            );
+        }
+        assert_eq!(fields(&ctx, &mut reader)[2], "GBK");
+        let source = reader.source_session().unwrap();
+        assert_eq!(source.path(), Some(path.as_path()));
+        assert_eq!(
+            source.read_text(0..source.length().unwrap()).unwrap(),
+            disk_text.replace('©', "漏")
+        );
+        assert!(!source.is_dirty());
+        assert_eq!(std::fs::read(path).unwrap(), disk_text.as_bytes());
+    }
+}
+
+#[test]
+fn status_encoding_protects_untitled_files_and_utf16_bom() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let body = [0xff, 0xfe, b'A', 0];
+    std::fs::write(file.path(), body).unwrap();
+    for (path, encoding) in [
+        (None, "UTF-8"),
+        (Some(file.path().to_owned()), "UTF-16LE BOM"),
+    ] {
+        let ctx = egui::Context::default();
+        let mut reader = Reader::new(&ctx, path.clone());
+        ready(&ctx, &mut reader);
+        click_status_encoding(&ctx, &mut reader, encoding);
+        assert!(
+            !painted_text(&ctx, &mut reader)
+                .iter()
+                .any(|(label, _)| label == "GBK")
+        );
+        assert_eq!(fields(&ctx, &mut reader)[2], encoding);
+        assert_eq!(reader.source_session().unwrap().path(), path.as_deref());
+    }
+    assert_eq!(std::fs::read(file.path()).unwrap(), body);
+}
+
+#[test]
+fn status_encoding_keeps_unsaved_changes() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "saved").unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(file.path().to_owned()));
+    ready(&ctx, &mut reader);
+    find_input(&ctx, &mut reader, vec![egui::Event::Text("前缀".into())]);
+    ready(&ctx, &mut reader);
+    click_status_encoding(&ctx, &mut reader, "UTF-8");
+    assert!(
+        !painted_text(&ctx, &mut reader)
+            .iter()
+            .any(|(label, _)| label == "GBK")
+    );
+    let source = reader.source_session().unwrap();
+    assert!(source.is_dirty());
+    assert_eq!(
+        source.read_text(0..source.length().unwrap()).unwrap(),
+        "前缀saved"
+    );
+    assert_eq!(std::fs::read(file.path()).unwrap(), b"saved");
+}
+
 fn reopen_from_encoding_menu(ctx: &egui::Context, reader: &mut Reader, name: &str) {
     click(
         ctx,

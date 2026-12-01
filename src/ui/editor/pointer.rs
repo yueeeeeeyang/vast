@@ -50,16 +50,6 @@ pub(crate) struct TextArea {
 }
 
 impl TextArea {
-    /// 文字光标与按下位置避开滑块，已经开始的文字拖选可以穿过滑块。
-    fn contains_text(&self, point: Pos2) -> bool {
-        let over_thumb = self
-            .thumb_rects
-            .iter()
-            .flatten()
-            .any(|thumb| thumb.contains(point));
-        self.rect.contains(point) && !over_thumb
-    }
-
     /// 仅在实际可见行上命中。预读的下一行不能提前进入选区。
     fn hit(self, rows: &[Row], point: Pos2) -> Option<RowHit> {
         if rows.is_empty() || !self.rect.is_positive() {
@@ -145,9 +135,18 @@ impl Editor {
             self.suspend_input();
             return Ok(Vec2::ZERO);
         }
+        // 留白处的按压可定位到最近的字符，滑块仍独占其矩形内的按压。
+        let accepts_text = |point| {
+            pane.rect.contains(point)
+                && !area
+                    .thumb_rects
+                    .iter()
+                    .flatten()
+                    .any(|thumb| thumb.contains(point))
+        };
         let hovered = ui
             .input(|i| i.pointer.hover_pos())
-            .is_some_and(|p| area.contains_text(p));
+            .is_some_and(accepts_text);
         if pane.contains_pointer() && hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
             if session.is_editable() {
@@ -183,7 +182,7 @@ impl Editor {
             match action {
                 Action::Press(pos, shift) => {
                     self.pointer.drag = None;
-                    if !area.contains_text(pos) || !crate::ui::pane_accepts_press(ui, pos) {
+                    if !accepts_text(pos) || !crate::ui::pane_accepts_press(ui, pos) {
                         self.pointer.last_click = None;
                         continue;
                     }
