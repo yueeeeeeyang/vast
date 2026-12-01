@@ -42,6 +42,7 @@ fn save_as_refreshes_relative_images_in_both_markdown_views_and_restores_source_
         std::fs::write(&path, source).unwrap();
         let ctx = egui::Context::default();
         let mut reader = Reader::new(&ctx, Some(path));
+        reader.show_line_numbers = true;
         ready(&ctx, &mut reader);
         reader.markdown.mode = mode;
         await_image_color(&ctx, &mut reader, first_color);

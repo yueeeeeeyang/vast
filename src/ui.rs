@@ -116,7 +116,6 @@ impl Reader {
     /// 初始化字体与编辑区，直接启动时创建未命名文档，带路径时打开指定文件。
     fn new(ctx: &egui::Context, initial_file: Option<PathBuf>) -> Self {
         let mut reader = Self {
-            show_line_numbers: true,
             font_notice: fonts::install_fonts(ctx).err().map(|err| err.to_string()),
             ..Self::default()
         };
@@ -3074,6 +3073,7 @@ mod tests {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         let ctx = egui::Context::default();
         let mut reader = Reader::new(&ctx, Some(file.path().into()));
+        reader.show_line_numbers = true;
         check_scrollbar_layout(&ctx, &mut reader, egui::vec2(300.0, 230.0), [false; 2]);
         write!(file, "{}\nb\nc", "x".repeat(LINE_WIDTH)).unwrap();
         reader.open(&ctx, file.path().into());
