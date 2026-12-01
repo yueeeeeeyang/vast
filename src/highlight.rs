@@ -52,6 +52,19 @@ pub enum SyntaxKind {
     Literal,
 }
 
+/// 扫描从 start 开始的行注释片段，返回本块消费的字节数。换行留给各语言处理。
+fn scan_line_comment(
+    bytes: &[u8],
+    start: u64,
+    emit: &mut impl FnMut(Range<u64>, SyntaxKind),
+) -> usize {
+    let len = memchr::memchr2(b'\r', b'\n', bytes).unwrap_or(bytes.len());
+    if len > 0 {
+        emit(start..start + len as u64, SyntaxKind::Comment);
+    }
+    len
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SyntaxLanguage {
     Html,

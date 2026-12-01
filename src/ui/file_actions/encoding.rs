@@ -2,7 +2,7 @@
 use super::{Departure, Reader};
 use eframe::egui;
 use std::path::{Path, PathBuf};
-use vast::{FileFormat, TextEncoding, TranscodeTask};
+use vast::{FileFormat, Session, TextEncoding, TranscodeTask};
 
 const ENCODINGS: [TextEncoding; 5] = [
     TextEncoding::Utf8,
@@ -43,22 +43,15 @@ impl Reader {
         ui: &mut egui::Ui,
         format: Option<FileFormat>,
     ) {
-        let Some(path) = self.source_session().and_then(|session| session.path()) else {
+        let Some(path) = self.source_session().and_then(Session::path) else {
             return;
         };
         for encoding in ENCODINGS {
             let compatible =
                 format.is_none_or(|f| !f.has_bom || f.encoding == encoding || encoding.is_gb());
-            if ui
-                .add_enabled_ui(compatible, |ui| {
-                    ui.selectable_label(
-                        format.is_some_and(|f| f.encoding == encoding),
-                        encoding.name(),
-                    )
-                })
-                .inner
-                .clicked()
-            {
+            let current = format.is_some_and(|f| f.encoding == encoding);
+            let choice = egui::Button::selectable(current, encoding.name());
+            if ui.add_enabled(compatible, choice).clicked() {
                 egui::Popup::close_all(ui.ctx());
                 ui.close();
                 self.load_file(ui.ctx(), path.to_owned(), Some(encoding));
@@ -72,8 +65,7 @@ impl Reader {
             return;
         };
         let format = session.file_format();
-        let path = session.path().map(Path::to_owned);
-        if path.is_some() {
+        if session.path().is_some() {
             ui.add_enabled_ui(self.encoding_reopen_blocker(format).is_none(), |ui| {
                 ui.menu_button("Reopen with Encoding", |ui| {
                     self.reopen_encoding_choices(ui, format)
@@ -90,14 +82,14 @@ impl Reader {
                 for encoding in ENCODINGS {
                     if encoding.is_gb() {
                         if ui.button(format!("{}…", encoding.name())).clicked() {
-                            self.choose_copy_path(ui, path.as_deref(), encoding, false);
+                            self.choose_copy_path(ui, encoding, false);
                         }
                         continue;
                     }
                     ui.menu_button(encoding.name(), |ui| {
                         for (label, bom) in [("With BOM…", true), ("Without BOM…", false)] {
                             if ui.button(label).clicked() {
-                                self.choose_copy_path(ui, path.as_deref(), encoding, bom);
+                                self.choose_copy_path(ui, encoding, bom);
                             }
                         }
                     });
@@ -106,16 +98,14 @@ impl Reader {
         }
     }
 
-    fn choose_copy_path(
-        &mut self,
-        ui: &mut egui::Ui,
-        source: Option<&Path>,
-        encoding: TextEncoding,
-        bom: bool,
-    ) {
+    fn choose_copy_path(&mut self, ui: &mut egui::Ui, encoding: TextEncoding, bom: bool) {
         ui.close();
         let mut dialog = rfd::FileDialog::new().set_title("Save Encoded Copy to a New File");
-        if let Some(parent) = source.and_then(Path::parent) {
+        if let Some(parent) = self
+            .source_session()
+            .and_then(Session::path)
+            .and_then(Path::parent)
+        {
             dialog = dialog.set_directory(parent);
         }
         if let Some(target) = dialog.save_file() {

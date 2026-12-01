@@ -1,6 +1,6 @@
 //! SQL 按语句原文识别常见关键字和数据类型，字符串、带引号的标识符与注释支持跨块。
-use super::{SyntaxKind, word::WordPrefix};
-use memchr::{memchr, memchr2};
+use super::{SyntaxKind, scan_line_comment, word::WordPrefix};
+use memchr::memchr;
 use std::ops::Range;
 
 const LONGEST_WORD: usize = b"current_timestamp".len();
@@ -193,11 +193,7 @@ impl SqlLexer {
                     i += 1;
                 }
                 Mode::LineComment => {
-                    let count = memchr2(b'\r', b'\n', &bytes[i..]).unwrap_or(bytes.len() - i);
-                    i += count;
-                    if count > 0 {
-                        emit(at..start + i as u64, SyntaxKind::Comment);
-                    }
+                    i += scan_line_comment(&bytes[i..], at, &mut emit);
                     if i < bytes.len() {
                         self.mode = Mode::Code;
                     }

@@ -6,7 +6,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
+        mpsc::{self, Receiver},
     },
     thread,
     time::{Duration, Instant},
@@ -65,13 +65,10 @@ impl TranscodeTask {
 
     /// 仍在转码时返回空值；收到最终结果后即可释放任务或打开副本。
     pub fn poll(&self) -> Option<io::Result<()>> {
-        match self.completed.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(io::Error::other(
-                "The encoding conversion ended without a result",
-            ))),
-        }
+        crate::task::poll_result(
+            &self.completed,
+            "The encoding conversion ended without a result",
+        )
     }
 
     /// 请求在下一个块边界或提交前取消；可继续 poll，等临时文件清理完成后关闭窗口。

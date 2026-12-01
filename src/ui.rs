@@ -45,7 +45,7 @@ fn editor_font() -> FontId {
     FontId::monospace(FONT_SIZE)
 }
 
-/// 查找控件与对话框的强调色随编辑区主题切换。
+/// 保存确认框的强调色随编辑区主题切换。
 fn ink_color(dark: bool) -> egui::Color32 {
     if dark {
         egui::Color32::from_rgb(207, 220, 211)
@@ -426,10 +426,12 @@ impl Reader {
         let response = egui::Modal::new(id)
             .area(egui::Modal::default_area(id).anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 10.0)))
             .backdrop_color(egui::Color32::TRANSPARENT)
-            .frame(dialog::surface(&ctx.style().visuals))
+            .frame(egui::Frame::popup(&ctx.style()))
             .show(ctx, |ui| {
+                egui::containers::menu::menu_style(ui.style_mut());
                 let submitted = ui
                     .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = ui.spacing().icon_spacing;
                         let input = dialog::jump_field(
                             ui,
                             egui::Id::new(JUMP_FIELD_ID),
@@ -443,10 +445,13 @@ impl Reader {
                         if !enter && ui.memory(|memory| memory.focused().is_none()) {
                             input.request_focus();
                         }
-                        dialog::action(ui, "Go", true).clicked() || enter
+                        let go = egui::Button::new("Go").min_size(ui.spacing().interact_size);
+                        let response = ui.add(go).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        response.clicked() || enter
                     })
                     .inner;
                 if let Some(error) = self.jump_error {
+                    ui.set_max_width(ui.min_size().x);
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
                 submitted
@@ -1967,8 +1972,9 @@ mod tests {
 
     #[test]
     fn search_bar_moves_away_from_a_covered_first_line_hit_and_stays_put() {
+        const HIT_COLUMN: usize = 90;
         let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), format!("{}X", " ".repeat(76))).unwrap();
+        std::fs::write(file.path(), format!("{}X", " ".repeat(HIT_COLUMN))).unwrap();
         let ctx = egui::Context::default();
         let mut reader = Reader::default();
         reader.open(&ctx, file.path().to_owned());
@@ -1992,7 +1998,8 @@ mod tests {
                 key_event(Key::Enter, Modifiers::NONE),
             ],
         );
-        await_find(&ctx, &mut reader, vast::SearchStatus::Found(76..77));
+        let hit = HIT_COLUMN as u64;
+        await_find(&ctx, &mut reader, vast::SearchStatus::Found(hit..hit + 1));
         let bounds = ctx.content_rect();
         for _ in 0..5 {
             let output = scroll_frame(&ctx, &mut reader, bounds.size(), Vec::new());

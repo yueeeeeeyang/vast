@@ -1,7 +1,7 @@
 //! 对象中的键在起始引号处即可着色，超长的键和值都不需要缓存原文或预读后面的冒号。
 
-use super::SyntaxKind;
-use memchr::{memchr2, memmem};
+use super::{SyntaxKind, scan_line_comment};
+use memchr::memmem;
 use std::ops::Range;
 
 // 每个检查点固定使用 32 字节区分嵌套容器。超出容量后仍可识别左花括号后的键，
@@ -231,12 +231,7 @@ impl JsonLexer {
                     }
                 }
                 Mode::LineComment => {
-                    let remaining = &bytes[i..];
-                    let count = memchr2(b'\r', b'\n', remaining).unwrap_or(remaining.len());
-                    i += count;
-                    if count != 0 {
-                        emit(at..start + i as u64, SyntaxKind::Comment);
-                    }
+                    i += scan_line_comment(&bytes[i..], at, &mut emit);
                     if i < bytes.len() {
                         self.mode = Mode::Code;
                     }

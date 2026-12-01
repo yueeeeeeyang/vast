@@ -30,15 +30,9 @@ fn choose_save_path(path: Option<&Path>) -> Option<PathBuf> {
     dialog.save_file()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TitleState {
-    Untitled,
-    Named { dirty: bool },
-}
-
 #[derive(Default)]
 pub(super) struct FileActions {
-    title: Option<TitleState>,
+    title_has_asterisk: Option<bool>,
     pending: Option<Departure>,
     save_before_leaving: bool,
     task: Option<PendingSave>,
@@ -213,7 +207,7 @@ impl Reader {
         {
             let dirty = session.is_dirty();
             if pending.previous_path.as_deref() != session.path() {
-                self.files.title = None;
+                self.files.title_has_asterisk = None;
                 self.markdown.refresh_path(session.is_markdown());
                 let previously_json =
                     super::json::has_json_extension(pending.previous_path.as_deref());
@@ -249,26 +243,23 @@ impl Reader {
         let Some(session) = self.source_session() else {
             return;
         };
-        let state = if session.path().is_none() {
-            TitleState::Untitled
-        } else if session.length().is_some() {
-            TitleState::Named {
-                dirty: session.is_dirty(),
-            }
-        } else {
-            return;
-        };
-        if self.files.title == Some(state) {
+        let path = session.path();
+        if path.is_some() && session.length().is_none() {
             return;
         }
-        let title = match state {
-            TitleState::Untitled | TitleState::Named { dirty: true } => {
-                format!("{}*", filename(session.path()))
-            }
-            TitleState::Named { dirty: false } => filename(session.path()).into_owned(),
+        // 打开和另存时已使标题缓存失效，同一文件只需比较是否显示星号。
+        let has_asterisk = self.document_needs_save();
+        if self.files.title_has_asterisk == Some(has_asterisk) {
+            return;
+        }
+        let name = filename(path);
+        let title = if has_asterisk {
+            format!("{name}*")
+        } else {
+            name.into_owned()
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
-        self.files.title = Some(state);
+        self.files.title_has_asterisk = Some(has_asterisk);
     }
 
     pub(super) fn confirm_departure(&mut self, ctx: &egui::Context) {

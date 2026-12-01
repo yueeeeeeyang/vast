@@ -9,7 +9,7 @@ use std::{
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
+        mpsc::{self, Receiver},
     },
     thread,
 };
@@ -36,18 +36,14 @@ impl Session {
         if let Some(message) = self.shared.failure.get() {
             return Err(io::Error::other(message.clone()));
         }
-        let document = self
-            .current_document()
-            .cloned()
-            .ok_or_else(Self::not_ready)?;
-        if byte > document.len() {
+        let identity = self.current_document().ok_or_else(Self::not_ready)?;
+        if byte > identity.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Selection is outside the document",
             ));
         }
-        let (task, sender) = SelectionTask::new(&document);
-        let cancelled = task.cancelled.clone();
+        let (task, sender) = SelectionTask::new(identity);
         // 可见行中的明确定界可当帧交付，使紧随多击到达的复制和输入操作使用新选区。
         if let Some(range) = self.view().and_then(|view| {
             view.rows.iter().find_map(|row| match unit {
@@ -60,12 +56,8 @@ impl Session {
         }
         // 首次编辑前视口仍以磁盘快照标识版本，但小文件已备有 Rope。选择与随后输入
         // 共用这份内存文本，避免编辑事件为了跨屏词界等待磁盘 I/O。
-        let document = match document.as_ref() {
-            Document::Source { .. } if self.is_editable() => {
-                Arc::new(Document::Edited(self.edit_snapshot()?))
-            }
-            _ => document,
-        };
+        let document = self.selection_document()?;
+        let cancelled = task.cancelled.clone();
         let shared = self.shared.clone();
         thread::Builder::new()
             .name("vast-selection".into())
@@ -132,13 +124,7 @@ impl<T> SelectionTask<T> {
         if let Err(error) = self.validate_session(session) {
             return Some(Err(error));
         }
-        match self.result.try_recv() {
-            Ok(range) => Some(range),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(io::Error::other(
-                "Selection lookup ended without a result",
-            ))),
-        }
+        crate::task::poll_result(&self.result, "Selection lookup ended without a result")
     }
 
     fn validate_session(&self, session: &Session) -> io::Result<()> {

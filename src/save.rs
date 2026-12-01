@@ -8,7 +8,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
+        mpsc::{self, Receiver},
     },
     thread,
 };
@@ -162,13 +162,7 @@ impl SaveTask {
                 "The save result belongs to another document",
             )));
         }
-        let result = match self.completed.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => {
-                return Some(Err(io::Error::other("The save ended without a result")));
-            }
-        };
+        let result = crate::task::poll_result(&self.completed, "The save ended without a result")?;
         Some(result.and_then(|replacement| {
             let Replacement {
                 source,

@@ -55,23 +55,12 @@ struct Track {
 }
 
 impl Track {
-    fn horizontal(rect: Rect, visible_fraction: f32) -> Self {
-        Self::new(rect, Axis::Horizontal, rect.width() * visible_fraction)
-    }
-
-    fn vertical(rect: Rect, visible_fraction: f64) -> Self {
-        Self::new(
-            rect,
-            Axis::Vertical,
-            rect.height() * visible_fraction as f32,
-        )
-    }
-
     /// 滑块行程扣除自身长度，使两个端点恰好贴住可用边界。
-    fn new(rect: Rect, axis: Axis, thumb_length: f32) -> Self {
+    fn new(rect: Rect, axis: Axis, visible_fraction: f64) -> Self {
         let dimension = axis as usize;
         let length = rect.size()[dimension];
-        let thumb_length = thumb_length.clamp(MIN_THUMB_LENGTH.min(length), length);
+        let thumb_length =
+            (length * visible_fraction as f32).clamp(MIN_THUMB_LENGTH.min(length), length);
         Self {
             axis,
             start: rect.min[dimension],
@@ -320,10 +309,7 @@ fn preview_thumb(
         .data(|d| d.get_temp::<PreviewDrag>(id))
         .unwrap_or_default();
     let track = previous.grab.map_or_else(
-        || match axis {
-            Axis::Vertical => Track::vertical(bounds, visible_fraction),
-            Axis::Horizontal => Track::horizontal(bounds, visible_fraction as f32),
-        },
+        || Track::new(bounds, axis, visible_fraction),
         |grab| grab.track,
     );
     let document_travel = 1.0 - visible_fraction;
@@ -410,22 +396,17 @@ pub(super) fn horizontal_bar(
     }
     let visible = visible_columns.max(1) as f64;
     let fraction = visible / (visible + max_offset as f64);
-    let track = Track::horizontal(rect, fraction as f32);
+    let track = Track::new(rect, Axis::Horizontal, fraction);
     let mut change = None;
-    let thumb_rect = track.thumb_rect(rect, track.thumb_start(offset, max_offset));
+    let start = track.thumb_start(offset, max_offset);
+    let thumb_rect = track.thumb_rect(rect, start);
     let response = ui.interact(thumb_rect, id, Sense::click_and_drag());
     let mut drag = ui.data(|d| d.get_temp::<Drag>(id));
     let pointer = ThumbPointer::read(ui, &response, drag.is_some(), vertical_thumb);
     if track.travel > 0.0 && (pointer.held || pointer.released) {
         // 行宽可能随后台读取而增长。一次拖动使用按下时的范围，避免滑块在指针下跳动。
         if let Some(origin) = pointer.origin {
-            drag = Some(Drag::begin(
-                track,
-                origin.x,
-                track.thumb_start(offset, max_offset),
-                offset,
-                max_offset,
-            ));
+            drag = Some(Drag::begin(track, origin.x, start, offset, max_offset));
         }
         if let Some(drag) = &mut drag
             && let Some(pos) = pointer.position
@@ -443,12 +424,13 @@ pub(super) fn horizontal_bar(
         ui.data_mut(|d| d.remove::<Drag>(id));
     }
 
-    let (track, offset, max_offset) = drag.map_or((track, offset, max_offset), |drag| {
-        (drag.track, drag.offset, drag.maximum)
+    let paint_rect = drag.map_or(thumb_rect, |drag| {
+        let start = drag.track.thumb_start(drag.offset, drag.maximum);
+        drag.track.thumb_rect(rect, start)
     });
     let thumb = Thumb {
         hit_rect: thumb_rect,
-        rect: track.thumb_rect(rect, track.thumb_start(offset, max_offset)),
+        rect: paint_rect,
         bounds: rect,
         visible_state: pointer.visible_state(editor_hovered),
     };
@@ -459,6 +441,15 @@ pub(super) fn horizontal_bar(
 enum VerticalUnit {
     Line,
     Byte,
+}
+
+impl VerticalUnit {
+    fn navigation(self, offset: u64) -> Navigation {
+        match self {
+            Self::Line => Navigation::ScrollToLine(offset + 1),
+            Self::Byte => Navigation::ScrollToByte(offset),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -552,18 +543,11 @@ impl VerticalPosition {
         };
         Some(Self::bytes(offset, length, capacity / total))
     }
-
-    fn navigation(self, offset: u64) -> Navigation {
-        match self.unit {
-            VerticalUnit::Line => Navigation::ScrollToLine(offset + 1),
-            VerticalUnit::Byte => Navigation::ScrollToByte(offset),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
 struct VerticalDrag {
-    position: VerticalPosition,
+    unit: VerticalUnit,
     drag: Drag,
 }
 
@@ -581,7 +565,7 @@ pub(super) fn vertical_bar(
         return (None, false, None);
     };
     let (offset, maximum, fraction) = (position.offset, position.maximum, position.row_fraction);
-    let track = Track::vertical(rect, position.visible_fraction);
+    let track = Track::new(rect, Axis::Vertical, position.visible_fraction);
     let mut thumb_start = track.thumb_start(offset, maximum);
     if offset < maximum {
         thumb_start += track.travel * (f64::from(fraction) / maximum as f64) as f32;
@@ -592,11 +576,11 @@ pub(super) fn vertical_bar(
     let pointer = ThumbPointer::read(ui, &response, drag.is_some(), None);
     let mut drag = drag.filter(|_| pointer.origin.is_none());
     let mut target = None;
-    let mut paint_track = track;
+    let mut paint_rect = thumb_rect;
     if pointer.held || pointer.released {
         if let Some(point) = pointer.position {
             let held = drag.get_or_insert_with(|| VerticalDrag {
-                position,
+                unit: position.unit,
                 drag: Drag::begin(
                     track,
                     pointer.origin.unwrap_or(point).y,
@@ -606,14 +590,15 @@ pub(super) fn vertical_bar(
                 ),
             });
             if let Some(value) = held.drag.move_to(point.y, held.drag.maximum) {
-                target = Some(held.position.navigation(value));
+                target = Some(held.unit.navigation(value));
             }
         }
         if let Some(held) = drag {
-            paint_track = held.drag.track;
+            let track = held.drag.track;
             // 正文定位到整行，滑块本身保持连续像素移动，少行文件也不会在指针下跳格。
-            thumb_start = (held.drag.pointer - held.drag.grab)
-                .clamp(paint_track.start, paint_track.start + paint_track.travel);
+            let start =
+                (held.drag.pointer - held.drag.grab).clamp(track.start, track.start + track.travel);
+            paint_rect = track.thumb_rect(rect, start);
         }
     }
     if pointer.held
@@ -625,7 +610,7 @@ pub(super) fn vertical_bar(
     }
     let thumb = Thumb {
         hit_rect: thumb_rect,
-        rect: paint_track.thumb_rect(rect, thumb_start),
+        rect: paint_rect,
         bounds: rect,
         visible_state: pointer.visible_state(editor_hovered),
     };

@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
+        mpsc::{self, Receiver},
     },
     thread,
 };
@@ -78,13 +78,7 @@ impl<T: Send + 'static> MarkdownPageSearch<T> {
 
     /// 未结束时返回空值，结束时交付一次目标页与页内位置或读取错误。
     pub fn poll(&self) -> Option<io::Result<Option<(u64, T)>>> {
-        match self.result.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                Some(Err(io::Error::other("Markdown 锚点查找意外结束")))
-            }
-        }
+        crate::task::poll_result(&self.result, "Markdown 锚点查找意外结束")
     }
 }
 

@@ -174,8 +174,11 @@ impl FindBar {
             .movable(false)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                super::dialog::surface(ui.visuals())
-                    .show(ui, |ui| self.controls(ui, session, current))
+                egui::Frame::popup(ui.style())
+                    .show(ui, |ui| {
+                        egui::containers::menu::menu_style(ui.style_mut());
+                        self.controls(ui, session, current)
+                    })
                     .inner
             });
         let rect = output.response.rect;
@@ -297,6 +300,8 @@ impl FindBar {
             _ => "Current match / total matches".to_owned(),
         };
         bar.show_count(ui, counter, &hint);
+        // 较长的提示在控件下方换行，避免浮层向左扩张而移走指针下的模式开关。
+        ui.set_max_width(ui.min_size().x);
         if let Some(error) = &self.start_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
             return Action::None;

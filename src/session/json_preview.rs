@@ -13,7 +13,7 @@ use std::{
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
+        mpsc::{self, Receiver},
     },
     thread,
 };
@@ -88,13 +88,7 @@ impl JsonFormatTask {
             self.cancelled.store(true, Ordering::Release);
             return Some(Err(io::Error::other(error.clone())));
         }
-        let file = match self.result.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => {
-                return Some(Err(io::Error::other("JSON 格式化线程未返回结果")));
-            }
-        };
+        let file = crate::task::poll_result(&self.result, "JSON 格式化线程未返回结果")?;
         Some(file.and_then(|file| {
             let source = Source::preview(&self.path, file)?;
             Session::start(

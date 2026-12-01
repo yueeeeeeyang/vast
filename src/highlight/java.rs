@@ -4,9 +4,9 @@
 mod javadoc;
 mod names;
 
-use super::SyntaxKind;
+use super::{SyntaxKind, scan_line_comment};
 use javadoc::Javadoc;
-use memchr::{memchr2, memmem};
+use memchr::memmem;
 use names::{NameContext, Word};
 use std::ops::Range;
 
@@ -260,12 +260,7 @@ impl JavaLexer {
                     }
                 }
                 Mode::LineComment => {
-                    let remaining = &bytes[i..];
-                    let count = memchr2(b'\r', b'\n', remaining).unwrap_or(remaining.len());
-                    if count > 0 {
-                        emit(at..at + count as u64, SyntaxKind::Comment);
-                    }
-                    i += count;
+                    i += scan_line_comment(&bytes[i..], at, &mut emit);
                     if i < bytes.len() {
                         self.mode = Mode::Code;
                     }

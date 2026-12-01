@@ -7,7 +7,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
+        mpsc::{self, Receiver},
     },
     thread,
 };
@@ -69,13 +69,10 @@ impl Session {
 impl CaretPositionTask {
     /// 非阻塞领取本次请求的精确坐标，任务尚在读取时返回空。
     pub fn poll(&self) -> Option<io::Result<(u64, u64)>> {
-        match self.result.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(io::Error::other(
-                "Cursor position lookup ended without a result",
-            ))),
-        }
+        crate::task::poll_result(
+            &self.result,
+            "Cursor position lookup ended without a result",
+        )
     }
 }
 

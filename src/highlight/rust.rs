@@ -1,6 +1,6 @@
 //! Rust 注释可嵌套，原始字符串的结束标记须与开头的井号数量相同。两者都只需保存计数。
 
-use super::{SyntaxKind, word::WordPrefix};
+use super::{SyntaxKind, scan_line_comment, word::WordPrefix};
 use memchr::{memchr, memchr2};
 use std::ops::Range;
 
@@ -388,10 +388,7 @@ impl RustLexer {
                     }
                 }
                 Mode::LineComment => {
-                    i += memchr2(b'\r', b'\n', &bytes[i..]).unwrap_or(bytes.len() - i);
-                    if at < start + i as u64 {
-                        emit(at..start + i as u64, SyntaxKind::Comment);
-                    }
+                    i += scan_line_comment(&bytes[i..], at, &mut emit);
                     if i < bytes.len() {
                         self.mode = if std::mem::take(&mut self.expect_name_after_comment) {
                             Mode::ExpectName

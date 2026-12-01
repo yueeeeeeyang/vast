@@ -11,6 +11,7 @@ mod save;
 mod search;
 mod session;
 mod storage;
+mod task;
 mod transcode;
 mod viewport;
 

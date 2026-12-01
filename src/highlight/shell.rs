@@ -1,9 +1,9 @@
 //! Shell 的引号、参数展开和命令替换都可能跨行，分页时须保留其词法上下文。
 use std::ops::Range;
 
-use memchr::{memchr, memchr2};
+use memchr::memchr;
 
-use super::{SyntaxKind, word::WordPrefix};
+use super::{SyntaxKind, scan_line_comment, word::WordPrefix};
 
 #[derive(Clone)]
 pub(super) struct ShellLexer {
@@ -185,7 +185,7 @@ impl ShellLexer {
         eof: bool,
         mut emit: impl FnMut(Range<u64>, SyntaxKind),
     ) {
-        use SyntaxKind::{Comment, Keyword, Property, String};
+        use SyntaxKind::{Keyword, Property, String};
         let mut i = 0;
         loop {
             let next = bytes.get(i).copied();
@@ -223,11 +223,7 @@ impl ShellLexer {
             match &mut self.mode {
                 Mode::Word(_) => unreachable!(),
                 Mode::Comment => {
-                    let len = memchr2(b'\r', b'\n', &bytes[i..]).unwrap_or(bytes.len() - i);
-                    if len > 0 {
-                        emit(pos..pos + len as u64, Comment);
-                        i += len;
-                    }
+                    i += scan_line_comment(&bytes[i..], pos, &mut emit);
                     if i < bytes.len() {
                         self.mode = Mode::Text;
                     }

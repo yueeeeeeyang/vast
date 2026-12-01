@@ -6,11 +6,8 @@ use eframe::egui::{
 };
 
 use super::FIELD_ID;
-use crate::ui::dialog::{FIELD_HEIGHT, paint_field};
+use crate::ui::dialog::{NAVIGATION_FIELD_WIDTH, field_icon_space, menu_row_height, paint_field};
 
-const ICON_WIDTH: f32 = 26.0;
-const FIELD_WIDTH: f32 = 240.0;
-const COUNTER_GAP: f32 = 8.0;
 const COUNT_FONT_SIZE: f32 = 12.0;
 const SPINNER_SIZE: f32 = 14.0;
 const SPINNER_GAP: f32 = 4.0;
@@ -36,17 +33,20 @@ impl Toolbar {
             FontId::monospace(COUNT_FONT_SIZE),
             ui.visuals().text_color(),
         );
-        let available = ui.ctx().content_rect().width() - 36.0 - COUNTER_GAP;
-        let width = FIELD_WIDTH.min(available - largest.size().x).max(1.0);
-        let (field, _) = ui.allocate_exact_size(vec2(width, FIELD_HEIGHT), Sense::hover());
-        let slot = |right: f32, width: f32| {
+        let available = ui.ctx().content_rect().width() - 36.0 - ui.spacing().icon_spacing;
+        let width = NAVIGATION_FIELD_WIDTH
+            .min(available - largest.size().x)
+            .max(1.0);
+        let (field, _) = ui.allocate_exact_size(vec2(width, menu_row_height(ui)), Sense::hover());
+        let slot_width = field_icon_space(ui);
+        let slot = |right: f32| {
             Rect::from_min_max(
-                pos2(right - width, field.top()),
+                pos2(right - slot_width, field.top()),
                 pos2(right, field.bottom()),
             )
         };
-        let regex_button = slot(field.right() - 3.0, ICON_WIDTH);
-        let case_button = slot(regex_button.left() - 1.0, ICON_WIDTH);
+        let regex_button = slot(field.right() - 2.0);
+        let case_button = slot(regex_button.left() - 1.0);
         Self {
             field,
             case_button,
@@ -58,21 +58,25 @@ impl Toolbar {
     pub(super) fn text_edit(&self, ui: &mut Ui, query: &mut String) -> Response {
         let field_id = egui::Id::new(FIELD_ID);
         paint_field(ui, self.field, field_id);
-        let lens = pos2(self.field.left() + 13.0, self.field.center().y - 1.0);
+        let icon_space = field_icon_space(ui);
+        let lens = pos2(
+            self.field.left() + icon_space / 2.0,
+            self.field.center().y - 1.0,
+        );
         let stroke = Stroke::new(1.4_f32, ui.visuals().weak_text_color());
         ui.painter().circle_stroke(lens, 4.2, stroke);
         ui.painter()
             .line_segment([lens + vec2(3.2, 3.2), lens + vec2(6.2, 6.2)], stroke);
         let field = Rect::from_min_max(
-            self.field.min + vec2(26.0, 1.0),
-            self.case_button.left_bottom() - vec2(3.0, 1.0),
+            self.field.min + vec2(icon_space, 0.0),
+            self.case_button.left_bottom() - vec2(2.0, 0.0),
         );
         ui.place(
             field,
             egui::TextEdit::singleline(query)
                 .id(field_id)
                 .hint_text("Find")
-                .font(FontId::proportional(14.0))
+                .font(egui::TextStyle::Button)
                 .frame(false)
                 .margin(0)
                 .vertical_align(Align::Center)
@@ -98,8 +102,8 @@ impl Toolbar {
             0.0
         };
         let rect = Rect::from_min_size(
-            self.field.right_top() + vec2(COUNTER_GAP, 0.0),
-            vec2(galley.size().x + spinner_width, FIELD_HEIGHT),
+            self.field.right_top() + vec2(ui.spacing().icon_spacing, 0.0),
+            vec2(galley.size().x + spinner_width, self.field.height()),
         );
         let response = ui.allocate_rect(rect, Sense::hover());
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, label.as_str()));
@@ -110,12 +114,10 @@ impl Toolbar {
         );
         if counter.loading {
             let center = pos2(rect.right() - SPINNER_SIZE / 2.0, rect.center().y);
-            egui::Spinner::new()
-                .color(super::super::ink_color(ui.visuals().dark_mode))
-                .paint_at(
-                    ui,
-                    Rect::from_center_size(center, egui::Vec2::splat(SPINNER_SIZE)),
-                );
+            egui::Spinner::new().paint_at(
+                ui,
+                Rect::from_center_size(center, egui::Vec2::splat(SPINNER_SIZE)),
+            );
         }
         response.on_hover_text(hint)
     }
@@ -131,37 +133,26 @@ pub(super) fn mode_button(
 ) -> Response {
     let response = ui.interact(rect, egui::Id::new((super::AREA_ID, label)), Sense::click());
     response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, active, label));
-    let accent = super::super::ink_color(ui.visuals().dark_mode);
-    let surface = rect.shrink2(vec2(1.0, 4.0));
-    if active || response.hovered() {
-        let fill = if active {
-            ui.visuals()
-                .extreme_bg_color
-                .lerp_to_gamma(accent, if response.hovered() { 0.26 } else { 0.17 })
-        } else {
-            ui.visuals().widgets.hovered.weak_bg_fill
-        };
-        ui.painter().rect_filled(surface, 4.0, fill);
-    }
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            surface,
-            4.0,
-            Stroke::new(1.0_f32, accent),
-            StrokeKind::Inside,
-        );
-    }
-    let color = if active || response.hovered() {
-        accent
+    let visuals = ui.style().interact_selectable(&response, active);
+    let surface = rect.shrink(1.0);
+    let stroke = if response.has_focus() {
+        ui.visuals().selection.stroke
     } else {
-        ui.visuals().text_color()
+        visuals.bg_stroke
     };
+    ui.painter().rect(
+        surface,
+        visuals.corner_radius,
+        visuals.weak_bg_fill,
+        stroke,
+        StrokeKind::Inside,
+    );
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         symbol,
-        FontId::monospace(13.0),
-        color,
+        egui::TextStyle::Button.resolve(ui.style()),
+        visuals.text_color(),
     );
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -196,7 +187,7 @@ mod tests {
                     };
                     let rect = bar.show_count(ui, counter, "全文命中").rect;
                     assert!((galley.size().x - rect.width()).abs() < 0.01);
-                    assert_eq!(rect.left() - bar.field.right(), COUNTER_GAP);
+                    assert_eq!(rect.left() - bar.field.right(), ui.spacing().icon_spacing);
                     assert!(
                         bar.case_button.left() - bar.field.left() > 42.0,
                         "输入文本还要留出至少一个汉字的空间"
@@ -247,8 +238,8 @@ mod tests {
                                 0.0
                             };
                         let rect = bar.show_count(ui, counter, "当前 / 全部").rect;
-                        assert_eq!(rect.left() - bar.field.right(), COUNTER_GAP);
-                        assert_eq!(bar.field.width(), FIELD_WIDTH);
+                        assert_eq!(rect.left() - bar.field.right(), ui.spacing().icon_spacing);
+                        assert_eq!(bar.field.width(), NAVIGATION_FIELD_WIDTH);
                         assert!((width - rect.width()).abs() < 0.01);
                         rect
                     });

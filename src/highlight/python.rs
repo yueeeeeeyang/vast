@@ -1,7 +1,6 @@
 //! Python 词法状态仅保留有限的单词前缀和引号状态，长字符串与长注释可逐块交付。
 
-use super::{SyntaxKind, word::WordPrefix};
-use memchr::memchr2;
+use super::{SyntaxKind, scan_line_comment, word::WordPrefix};
 use std::ops::Range;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -268,12 +267,7 @@ impl PythonLexer {
                     }
                 }
                 Mode::Comment => {
-                    let rest = &bytes[i..];
-                    let count = memchr2(b'\r', b'\n', rest).unwrap_or(rest.len());
-                    if count > 0 {
-                        emit(at..at + count as u64, SyntaxKind::Comment);
-                    }
-                    i += count;
+                    i += scan_line_comment(&bytes[i..], at, &mut emit);
                     if i < bytes.len() {
                         self.mode = Mode::Code;
                     }
