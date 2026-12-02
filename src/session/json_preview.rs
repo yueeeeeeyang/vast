@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::PathBuf,
     sync::{
         Arc, Weak,
@@ -19,6 +19,7 @@ use std::{
 };
 
 const BLOCK_BYTES: usize = 64 * 1024;
+const MAX_PREVIEW_BYTES: usize = 256 * 1024 * 1024;
 
 /// 格式化任务绑定原文件、路径和编辑版本。释放任务会取消后台工作。
 pub struct JsonFormatTask {
@@ -53,7 +54,7 @@ impl JsonFormatTask {
         thread::Builder::new()
             .name("vast-json-preview".into())
             .spawn(move || {
-                let ready = format_snapshot(&document, &stop);
+                let ready = format_snapshot(&document, &stop, MAX_PREVIEW_BYTES);
                 if sender.send(ready).is_ok() {
                     notify();
                 }
@@ -108,9 +109,26 @@ impl Drop for JsonFormatTask {
 }
 
 /// 只有完整 JSON 且源快照仍然有效才开放预览；匿名文件在所有失败和取消路径自动清理。
-fn format_snapshot(document: &Document, cancelled: &AtomicBool) -> io::Result<File> {
+fn format_snapshot(
+    document: &Document,
+    cancelled: &AtomicBool,
+    max_output_bytes: usize,
+) -> io::Result<File> {
     document.validate()?;
-    let mut output = tempfile::tempfile()?;
+    let output = PreviewOutput {
+        file: tempfile::tempfile()?,
+        max_bytes: max_output_bytes,
+        written: 0,
+    };
+    write_preview(document, cancelled, output).map(|output| output.file)
+}
+
+/// 只有完整排版并再次校验快照后才交付输出，避免部分结果进入预览会话。
+fn write_preview<W: Write>(
+    document: &Document,
+    cancelled: &AtomicBool,
+    mut output: W,
+) -> io::Result<W> {
     let input = Utf8Input {
         document,
         cancelled,
@@ -121,7 +139,45 @@ fn format_snapshot(document: &Document, cancelled: &AtomicBool) -> io::Result<Fi
     };
     format_json(input, &mut output)?;
     document.validate()?;
+    // 最后一批写入发生在输入读到 EOF 之后，此时读取端已无法再观察取消请求。
+    check_cancelled(cancelled)?;
     Ok(output)
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> io::Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        // Interrupted 会被部分标准库读操作自动重试，取消请求必须终止排版。
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "已取消 JSON 格式化",
+        ));
+    }
+    Ok(())
+}
+
+/// 按实际排版后的 UTF-8 字节计量，大量空白的源文件仍可生成小预览。
+struct PreviewOutput {
+    file: File,
+    max_bytes: usize,
+    written: usize,
+}
+
+impl Write for PreviewOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.max_bytes - self.written {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("JSON 格式化结果超过预览容量上限（{} 字节）", self.max_bytes),
+            ));
+        }
+        let count = self.file.write(bytes)?;
+        self.written += count;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 /// 编辑快照直接取已解码的树块。只读源文件从已知标量边界严格解码，保留一个块的 UTF-8。
@@ -136,13 +192,7 @@ struct Utf8Input<'a> {
 
 impl Read for Utf8Input<'_> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if self.cancelled.load(Ordering::Acquire) {
-            // Interrupted 会被部分标准库读操作自动重试，取消请求必须结束本次读操作。
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "已取消 JSON 格式化",
-            ));
-        }
+        check_cancelled(self.cancelled)?;
         if output.is_empty() {
             return Ok(0);
         }
@@ -189,7 +239,7 @@ mod tests {
     use crate::SaveTask;
     use std::{
         fs,
-        io::{Seek, Write},
+        io::Seek,
         time::{Duration, Instant},
     };
 
@@ -267,7 +317,8 @@ mod tests {
             let file = tempfile::NamedTempFile::new().unwrap();
             fs::write(file.path(), bytes).unwrap();
             let document = Document::open_with_encoding(file.path(), Some(encoding)).unwrap();
-            let mut output = format_snapshot(&document, &AtomicBool::new(false)).unwrap();
+            let mut output =
+                format_snapshot(&document, &AtomicBool::new(false), MAX_PREVIEW_BYTES).unwrap();
             output.rewind().unwrap();
             let mut pretty = String::new();
             output.read_to_string(&mut pretty).unwrap();
@@ -282,7 +333,7 @@ mod tests {
             fs::write(file.path(), invalid).unwrap();
             let doc = Document::open_with_encoding(file.path(), Some(TextEncoding::Utf8)).unwrap();
             assert_eq!(
-                format_snapshot(&doc, &AtomicBool::new(false))
+                format_snapshot(&doc, &AtomicBool::new(false), MAX_PREVIEW_BYTES)
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::InvalidData
@@ -291,11 +342,88 @@ mod tests {
         fs::write(file.path(), "[1]").unwrap();
         let doc = Document::open(file.path()).unwrap();
         assert_eq!(
-            format_snapshot(&doc, &AtomicBool::new(true))
+            format_snapshot(&doc, &AtomicBool::new(true), MAX_PREVIEW_BYTES)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::ConnectionAborted
         );
+    }
+
+    #[test]
+    fn cancelling_during_a_partial_or_final_write_prevents_publication() {
+        struct CancelAfterWrite<'a> {
+            output: &'a mut File,
+            cancelled: &'a AtomicBool,
+        }
+
+        impl Write for CancelAfterWrite<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let count = self.output.write(bytes)?;
+                if count > 0 {
+                    self.cancelled.store(true, Ordering::Release);
+                }
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.output.flush()
+            }
+        }
+
+        let long = format!("\"{}\"", "x".repeat(3 * BLOCK_BYTES));
+        for (original, expected_written) in [(long.as_str(), 1..long.len() as u64), ("null", 4..5)]
+        {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            fs::write(file.path(), original).unwrap();
+            let document = Document::open(file.path()).unwrap();
+            let cancelled = AtomicBool::new(false);
+            let mut output = tempfile::tempfile().unwrap();
+            let writer = CancelAfterWrite {
+                output: &mut output,
+                cancelled: &cancelled,
+            };
+            assert!(matches!(
+                write_preview(&document, &cancelled, writer),
+                Err(error) if error.kind() == io::ErrorKind::ConnectionAborted
+            ));
+            assert!(expected_written.contains(&output.metadata().unwrap().len()));
+        }
+    }
+
+    #[test]
+    fn preview_budget_counts_formatted_utf8_bytes_and_rejects_partial_output() {
+        let value = "界".repeat(BLOCK_BYTES);
+        let original = format!("[\"{value}\"]");
+        let formatted = format!("[\n  \"{value}\"\n]");
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), &original).unwrap();
+        let document = Document::open(file.path()).unwrap();
+        let cancelled = AtomicBool::new(false);
+
+        let mut preview = format_snapshot(&document, &cancelled, formatted.len()).unwrap();
+        preview.rewind().unwrap();
+        let mut text = String::new();
+        preview.read_to_string(&mut text).unwrap();
+        assert_eq!(text, formatted);
+
+        let error = format_snapshot(&document, &cancelled, formatted.len() - 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        assert_eq!(fs::read_to_string(file.path()).unwrap(), original);
+    }
+
+    #[test]
+    fn preview_output_rejects_each_write_that_would_exceed_the_disk_budget() {
+        let mut output = PreviewOutput {
+            file: tempfile::tempfile().unwrap(),
+            max_bytes: 4,
+            written: 0,
+        };
+        output.write_all(b"123").unwrap();
+        let error = output.write_all(b"45").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        assert_eq!(output.file.metadata().unwrap().len(), 3);
+        output.write_all(b"4").unwrap();
+        assert_eq!(output.file.metadata().unwrap().len(), 4);
     }
 
     #[test]
@@ -317,6 +445,24 @@ mod tests {
         assert_eq!(
             view.read_text(0..view.length().unwrap()).unwrap(),
             "[\n  123\n]"
+        );
+    }
+
+    #[test]
+    fn preview_task_preserves_all_two_thousand_nested_arrays() {
+        let original = format!("{}123{}", "[".repeat(2_000), "]".repeat(2_000));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("深层.json");
+        fs::write(&path, &original).unwrap();
+        let mut source = Session::open(path, || {}).unwrap();
+        ready(&mut source);
+        let mut preview = result(&JsonFormatTask::start(&source).unwrap(), &source).unwrap();
+        ready(&mut preview);
+        let formatted = preview.read_text(0..preview.length().unwrap()).unwrap();
+        assert!(formatted.contains('\n'));
+        assert_eq!(
+            formatted.split_ascii_whitespace().collect::<String>(),
+            original
         );
     }
 }
