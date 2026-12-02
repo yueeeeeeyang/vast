@@ -1,3 +1,6 @@
+#[path = "support/mod.rs"]
+mod test_support;
+
 use std::{
     fs,
     io::{ErrorKind, Seek, SeekFrom, Write},
@@ -226,6 +229,7 @@ fn counting_and_navigation_agree_on_greedy_and_lazy_multiblock_matches() {
 fn navigating_and_replacing_a_running_query_use_independent_workers() {
     const OFFSET: u64 = 160 << 30;
     let mut file = NamedTempFile::new().unwrap();
+    crate::test_support::mark_sparse(file.as_file());
     file.as_file().set_len(OFFSET + 1024).unwrap();
     file.seek(SeekFrom::Start(OFFSET - 1)).unwrap();
     file.write_all("\n远端命中\n".as_bytes()).unwrap();
@@ -271,6 +275,7 @@ fn navigating_and_replacing_a_running_query_use_independent_workers() {
 fn far_search_hit_is_centered_and_visible_before_the_line_index_reaches_it() {
     const BASE: u64 = 160 << 30;
     let mut file = NamedTempFile::new().unwrap();
+    crate::test_support::mark_sparse(file.as_file());
     file.as_file().set_len(200 << 30).unwrap();
     file.seek(SeekFrom::Start(BASE - 1)).unwrap();
     file.write_all(b"\n").unwrap();

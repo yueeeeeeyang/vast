@@ -583,6 +583,7 @@ mod tests {
             };
             let far = 100u64 << 30;
             let mut file = NamedTempFile::new().unwrap();
+            crate::test_support::mark_sparse(file.as_file());
             file.write_all(encoding.bom()).unwrap();
             file.write_all(&encode("文")).unwrap();
             file.seek(SeekFrom::Start(far + 2)).unwrap();
@@ -852,6 +853,7 @@ mod tests {
     #[test]
     fn jumps_near_eof_in_a_huge_line_without_reading_its_prefix() {
         let mut file = NamedTempFile::new().unwrap();
+        crate::test_support::mark_sparse(file.as_file());
         let large = (160_u64 << 30) + 113;
         file.seek(SeekFrom::Start(large)).unwrap();
         file.write_all(b"TARGET\r\ntail").unwrap();

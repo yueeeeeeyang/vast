@@ -490,6 +490,7 @@ mod tests {
     #[test]
     fn absolute_byte_jump_keeps_target_and_can_pan_left_beyond_the_initial_fragment() {
         let mut file = NamedTempFile::new().unwrap();
+        crate::test_support::mark_sparse(file.as_file());
         let target = (150u64 << 30) + 301;
         file.seek(SeekFrom::Start(target)).unwrap();
         file.write_all("中MARK".as_bytes()).unwrap();

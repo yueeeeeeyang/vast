@@ -474,6 +474,7 @@ fn preview_shows(output: &egui::FullOutput, label: &str, pane_left: f32) -> bool
 fn preview_drag_jumps_across_gibibytes_and_returns_to_start() {
     use std::io::{Seek, SeekFrom, Write};
     let mut file = tempfile::Builder::new().suffix(".md").tempfile().unwrap();
+    crate::test_support::mark_sparse(file.as_file());
     file.write_all(b"# Start\n\n").unwrap();
     // 尾部有单独一页的正常段落，覆盖文件末页很短、需连同上一页显示的情形。
     file.seek(SeekFrom::Start(4 * 1024 * 1024 * 1024 - 32))

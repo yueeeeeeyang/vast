@@ -57,6 +57,7 @@ fn sample(
     file.write_all(bom).unwrap();
     let header = bom.len() as u64;
     if sparse {
+        crate::test_support::mark_sparse(file.as_file());
         let starts = std::iter::once(0)
             .chain(TARGETS.map(|p| target(length, p) - BLOCK_BYTES as u64 / 2))
             .chain([length - BLOCK_BYTES as u64]);

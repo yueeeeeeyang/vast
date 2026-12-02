@@ -374,7 +374,10 @@ mod tests {
         assert_eq!(
             targets,
             [
-                format!("file://{}", dir.path().join("素材/图 片(一).png").display()),
+                format!(
+                    "file://{}",
+                    dir.path().join("素材").join("图 片(一).png").display()
+                ),
                 "https://example.org/a.png".to_owned()
             ]
         );

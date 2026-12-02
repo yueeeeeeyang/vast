@@ -203,6 +203,7 @@ fn pages_prefer_blank_lines_and_keep_giant_lines_and_crlf_intact() {
 fn giant_sparse_file_serves_first_and_final_pages_without_materializing_the_middle() {
     let length = 120u64 << 30;
     let mut file = tempfile::NamedTempFile::new().unwrap();
+    crate::test_support::mark_sparse(file.as_file());
     file.write_all(b"# Start\n\n").unwrap();
     file.seek(SeekFrom::Start(length - 8)).unwrap();
     file.write_all(b"\n# Last\n").unwrap();

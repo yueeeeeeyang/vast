@@ -608,6 +608,7 @@ mod tests {
     #[test]
     fn far_navigation_and_narrow_reflow_keep_reads_bounded_and_boundaries_reproducible() {
         let mut file = NamedTempFile::new().unwrap();
+        crate::test_support::mark_sparse(file.as_file());
         let target = (150u64 << 30) + 307;
         file.seek(SeekFrom::Start(target)).unwrap();
         file.write_all("中MARK".as_bytes()).unwrap();

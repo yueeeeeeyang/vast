@@ -1,3 +1,6 @@
+#[path = "support/mod.rs"]
+mod test_support;
+
 use std::{
     fs::{self, File},
     io::{self, Write},
@@ -447,7 +450,10 @@ fn cancelling_a_large_conversion_cleans_up_before_reporting_completion() {
     let directory = tempdir().unwrap();
     let source = directory.path().join("large.txt");
     let target = directory.path().join("copy.txt");
-    File::create(&source).unwrap().set_len(2 << 30).unwrap();
+    let file = File::create(&source).unwrap();
+    crate::test_support::mark_sparse(&file);
+    file.set_len(2 << 30).unwrap();
+    drop(file);
     let session = open(&source);
     let consumer = thread::current();
     let task = TranscodeTask::start(

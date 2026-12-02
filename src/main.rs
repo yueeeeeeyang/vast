@@ -1,5 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
 mod ui;
 mod window;
 

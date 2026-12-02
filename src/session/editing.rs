@@ -438,6 +438,7 @@ mod tests {
     #[test]
     fn copy_checks_exact_gb_edges_and_cancels_an_ambiguous_lookup_between_blocks() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
+        crate::test_support::mark_sparse(file.as_file());
         let far = 100_u64 << 30;
         file.write_all(b"\x81\x40\n").unwrap();
         file.seek(SeekFrom::Start(far - 2 * 1024 * 1024)).unwrap();

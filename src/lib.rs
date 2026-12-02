@@ -13,6 +13,9 @@ mod search;
 mod session;
 mod storage;
 mod task;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
 mod transcode;
 mod viewport;
 

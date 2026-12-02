@@ -1,3 +1,6 @@
+#[path = "support/mod.rs"]
+mod test_support;
+
 use std::{
     fs::{self, File},
     io::{Seek, SeekFrom, Write},
@@ -283,6 +286,7 @@ fn dragging_to_a_cold_log_view_highlights_records_after_a_hundred_gibibytes() {
     let path = directory.path().join("application.log");
     let remote = (100_u64 << 30) + 241;
     let mut file = File::create(&path).unwrap();
+    crate::test_support::mark_sparse(&file);
     file.write_all(b"INFO start\n").unwrap();
     file.seek(SeekFrom::Start(remote - 1)).unwrap();
     let records = "WARN near end\r\n   java.lang.Thread.State: BLOCKED\n";
@@ -323,6 +327,7 @@ fn cold_jump_supplies_text_and_can_cancel_or_switch_documents() {
     let path = directory.path().join("Large.java");
     let remote = 100_u64 << 30;
     let mut file = File::create(&path).unwrap();
+    crate::test_support::mark_sparse(&file);
     file.write_all(b"class Near {}\n/*\n").unwrap();
     file.seek(SeekFrom::Start(remote - 1)).unwrap();
     file.write_all(b"\nclass InsideComment {}\n").unwrap();

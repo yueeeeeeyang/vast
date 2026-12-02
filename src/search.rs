@@ -652,6 +652,7 @@ mod tests {
         use std::io::{Seek, SeekFrom};
 
         let mut file = NamedTempFile::new().unwrap();
+        crate::test_support::mark_sparse(file.as_file());
         let first = 100 * 1024u64.pow(3);
         file.seek(SeekFrom::Start(first)).unwrap();
         file.write_all("海".as_bytes()).unwrap();

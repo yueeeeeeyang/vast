@@ -1,3 +1,6 @@
+#[path = "support/mod.rs"]
+mod test_support;
+
 use std::{
     fs::{self, File},
     io::{Seek, SeekFrom, Write},
@@ -9,9 +12,46 @@ use std::{
 use tempfile::NamedTempFile;
 use vast::{Navigation, Session};
 
+#[cfg(windows)]
+#[test]
+fn extending_a_sparse_fixture_only_allocates_the_written_ranges() {
+    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_SPARSE_FILE, GetCompressedFileSizeW,
+    };
+
+    const LENGTH: u64 = 8 << 20;
+    let mut file = NamedTempFile::new().unwrap();
+    crate::test_support::mark_sparse(file.as_file());
+    file.as_file().set_len(LENGTH).unwrap();
+    file.seek(SeekFrom::Start(LENGTH - 1)).unwrap();
+    file.write_all(b"x").unwrap();
+    file.as_file().sync_all().unwrap();
+
+    let metadata = file.as_file().metadata().unwrap();
+    assert_eq!(metadata.len(), LENGTH);
+    assert_ne!(metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE, 0);
+    let path: Vec<u16> = file.path().as_os_str().encode_wide().chain([0]).collect();
+    let mut high = 0;
+    // 路径以空字符结尾，high 在调用期间可写；返回值包含稀疏文件的实际磁盘占用。
+    let low = unsafe { GetCompressedFileSizeW(path.as_ptr(), &mut high) };
+    assert_ne!(
+        low,
+        u32::MAX,
+        "无法读取稀疏文件占用：{}",
+        std::io::Error::last_os_error()
+    );
+    let allocated = (u64::from(high) << 32) | u64::from(low);
+    assert!(
+        allocated <= LENGTH / 4,
+        "稀疏样本实际占用了 {allocated} 字节"
+    );
+}
+
 #[test]
 fn new_gb_navigation_supersedes_a_seek_into_an_unindexed_ambiguous_run() {
     let mut file = NamedTempFile::new().unwrap();
+    crate::test_support::mark_sparse(file.as_file());
     file.write_all(b"first\nsecond\n").unwrap();
     let far = 99u64 << 30;
     file.seek(SeekFrom::Start(far - (2 << 20))).unwrap();
@@ -34,6 +74,7 @@ fn new_gb_navigation_supersedes_a_seek_into_an_unindexed_ambiguous_run() {
 #[test]
 fn gb_jump_into_a_long_chinese_record_resolves_before_the_prefix_is_indexed() {
     let mut file = NamedTempFile::new().unwrap();
+    crate::test_support::mark_sparse(file.as_file());
     let far = 70_u64 << 30;
     file.seek(SeekFrom::Start(far)).unwrap();
     file.write_all(b"\n").unwrap();
@@ -124,6 +165,7 @@ fn word_wrap_scrolls_by_display_rows_and_keeps_edits_and_physical_lines() {
 #[test]
 fn wrapped_navigation_recovers_from_an_invalid_target_and_cancels_a_large_scroll() {
     let mut file = NamedTempFile::new().unwrap();
+    crate::test_support::mark_sparse(file.as_file());
     file.write_all(b"top\r\n").unwrap();
     let far = 10_u64 << 30;
     file.seek(SeekFrom::Start(far)).unwrap();
@@ -155,6 +197,7 @@ fn wrapped_navigation_recovers_from_an_invalid_target_and_cancels_a_large_scroll
 #[test]
 fn a_far_read_only_view_reports_invalid_utf8_before_the_index_reaches_it() {
     let mut file = NamedTempFile::new().unwrap();
+    crate::test_support::mark_sparse(file.as_file());
     file.write_all(b"\xef\xbb\xbf").unwrap();
     let offset = 100u64 << 30;
     file.seek(SeekFrom::Start(3 + offset - 1)).unwrap();
@@ -252,6 +295,7 @@ fn centered_match_after_an_indexed_giant_line_uses_the_correct_logical_row() {
 fn sparse_200_gib_seek_scroll_and_page_cache_are_independent_of_index() {
     const OFFSET: u64 = 160 << 30;
     let mut file = NamedTempFile::new().unwrap();
+    crate::test_support::mark_sparse(file.as_file());
     file.as_file().set_len(200 << 30).unwrap();
     file.seek(SeekFrom::Start(OFFSET)).unwrap();
     file.write_all("\n前一行\r\n目标\n下一行\n".as_bytes())
@@ -283,6 +327,7 @@ fn sparse_200_gib_seek_scroll_and_page_cache_are_independent_of_index() {
 #[test]
 fn superseded_line_seek_and_reopened_document_cannot_replace_current_view() {
     let huge = NamedTempFile::new().unwrap();
+    crate::test_support::mark_sparse(huge.as_file());
     huge.as_file().set_len(160 << 30).unwrap();
     let mut session = open(huge.path());
     settle(&mut session);
@@ -425,6 +470,7 @@ fn vertical_byte_and_line_navigation_keep_the_horizontal_axis_independent() {
 #[test]
 fn vertical_seek_in_an_unindexed_giant_line_keeps_column_zero_with_bounded_reads() {
     let file = NamedTempFile::new().unwrap();
+    crate::test_support::mark_sparse(file.as_file());
     file.as_file().set_len(200 << 30).unwrap();
     let mut session = open(file.path());
     let target = 160 << 30;

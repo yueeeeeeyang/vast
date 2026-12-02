@@ -596,6 +596,7 @@ fn search_marks_and_selection_overlay_java_syntax_text() {
 fn dragging_the_vertical_thumb_to_a_large_logs_end_paints_thread_state_colors() {
     use std::io::{Seek, SeekFrom};
     let mut file = tempfile::Builder::new().suffix(".log").tempfile().unwrap();
+    crate::test_support::mark_sparse(file.as_file());
     let head = "ERROR startup record";
     let tail = "java.lang.Thread.State: BLOCKED (on object monitor)";
     writeln!(file, "{head}").unwrap();

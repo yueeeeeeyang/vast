@@ -320,6 +320,7 @@ mod tests {
     #[test]
     fn unindexed_line_at_large_offset_and_crlf_across_a_page_are_complete() {
         let mut file = NamedTempFile::new().unwrap();
+        crate::test_support::mark_sparse(file.as_file());
         let offset = 5u64 << 30;
         let line = vec![b'X'; BLOCK - 1];
         file.seek(SeekFrom::Start(offset - 1)).unwrap();
@@ -353,6 +354,7 @@ mod tests {
         let start = 5_u64 << 30;
         for encoding in [TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
             let mut file = NamedTempFile::new().unwrap();
+            crate::test_support::mark_sparse(file.as_file());
             file.write_all(encoding.bom()).unwrap();
             let mut raw = Vec::new();
             encoding.try_encode_into("H\n", &mut raw).unwrap();

@@ -460,6 +460,7 @@ fn dragging_beyond_horizontal_text_edges_extends_the_range_of_a_long_line() {
 #[test]
 fn triple_click_after_a_far_jump_selects_a_full_line_at_its_u64_offset() {
     let mut file = tempfile::NamedTempFile::new().unwrap();
+    crate::test_support::mark_sparse(file.as_file());
     let start = 100u64 << 30;
     let row = "stream word boundary";
     file.as_file().set_len(start + 4096).unwrap();
@@ -534,6 +535,7 @@ fn an_immediate_edit_and_save_after_double_click_replace_the_whole_clipped_word(
 #[test]
 fn a_new_click_cancels_the_pending_selection_of_a_giant_line() {
     let mut file = tempfile::NamedTempFile::new().unwrap();
+    crate::test_support::mark_sparse(file.as_file());
     file.write_all(b"header\nlong line").unwrap();
     file.as_file().set_len(100_u64 << 30).unwrap();
     let (ctx, mut reader) = open_path(file.path());
@@ -615,6 +617,7 @@ fn oversized_copy_keeps_the_clipboard_and_starts_no_background_read() {
 #[test]
 fn copying_an_unindexed_gb_range_leaves_the_ui_free_and_only_delivers_the_latest_copy() {
     let mut file = tempfile::NamedTempFile::new().unwrap();
+    crate::test_support::mark_sparse(file.as_file());
     let far = 100_u64 << 30;
     file.write_all(b"fresh\n").unwrap();
     file.seek(SeekFrom::Start(far - 2 * 1024 * 1024)).unwrap();

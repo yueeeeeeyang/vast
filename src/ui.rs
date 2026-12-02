@@ -2837,6 +2837,7 @@ mod tests {
 
         const LENGTH: u64 = 100 << 30;
         let mut file = tempfile::NamedTempFile::new().unwrap();
+        crate::test_support::mark_sparse(file.as_file());
         file.as_file().set_len(LENGTH).unwrap();
         file.write_all(&b"opening row\n".repeat(100)).unwrap();
         // 首次拖动实际跨过一千万个换行，稀疏区只提供跨度中其余的字节。
@@ -3350,6 +3351,7 @@ mod tests {
 
         let numbers = [209_715_141_u64, 100_000_000_001];
         let mut file = tempfile::NamedTempFile::new().unwrap();
+        crate::test_support::mark_sparse(file.as_file());
         file.as_file().set_len(100 << 30).unwrap();
         // 首屏每行一字节，暂停索引即可在两个远端位置得到可复现的九位和十二位估算行号。
         file.write_all(&[b'\n'; 256]).unwrap();
