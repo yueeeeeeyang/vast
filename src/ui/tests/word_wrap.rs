@@ -16,7 +16,7 @@ fn wrapped_reader(text: &str) -> (tempfile::NamedTempFile, egui::Context, Reader
 fn wrapped_rows_share_line_number_and_selection_keeps_the_original_bytes() {
     let first = "one ".repeat(80);
     let (_file, ctx, mut reader) = wrapped_reader(&format!("{first}\r\nlast"));
-    let session = reader.session.as_ref().unwrap();
+    let session = reader.documents.display().unwrap();
     let rows = &session.view().unwrap().rows;
     let wrap_byte = rows[1].start;
     assert_eq!(edit_cursor::row_cursor(&rows[0], wrap_byte), None);
@@ -53,8 +53,8 @@ fn wrapped_rows_share_line_number_and_selection_keeps_the_original_bytes() {
     assert_eq!(selected, 1..wrap_byte + 2);
     assert_eq!(
         reader
-            .session
-            .as_ref()
+            .documents
+            .display()
             .unwrap()
             .read_text(selected)
             .unwrap(),
@@ -73,7 +73,7 @@ fn a_single_wrapped_line_scrolls_and_moves_the_caret_across_viewports() {
     let (_file, ctx, mut reader) = wrapped_reader(&"a".repeat(12_000));
     let size = ctx.content_rect().size();
     check_scrollbar_layout(&ctx, &mut reader, size, [false, true]);
-    let session = reader.session.as_ref().unwrap();
+    let session = reader.documents.display().unwrap();
     let rows = &session.view().unwrap().rows;
     let width = rows[1].start;
     let last = rows.last().unwrap().start;
@@ -94,7 +94,7 @@ fn a_single_wrapped_line_scrolls_and_moves_the_caret_across_viewports() {
         + ROW_PADDING;
     frame(&ctx, &mut reader, wheel_input(-row_height));
     ready(&ctx, &mut reader);
-    let session = reader.session.as_ref().unwrap();
+    let session = reader.documents.display().unwrap();
     assert_eq!(session.view().unwrap().anchor, width);
     assert_eq!(session.view().unwrap().first_line_number, Some(1));
 }

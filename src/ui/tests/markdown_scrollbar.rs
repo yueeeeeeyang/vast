@@ -429,7 +429,10 @@ fn resizing_on_the_divider_at_thumb_height_leaves_the_source_scroll_position_alo
     let frame = scroll_frame(&ctx, &mut reader, WINDOW, vec![primary_button(end, false)]);
     assert_eq!(markdown_divider::divider_x(&frame), end.x);
     ready(&ctx, &mut reader);
-    assert_eq!(reader.session.as_ref().unwrap().view().unwrap().anchor, 0);
+    assert_eq!(
+        reader.documents.display().unwrap().view().unwrap().anchor,
+        0
+    );
 }
 
 #[test]

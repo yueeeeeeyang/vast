@@ -63,7 +63,7 @@ fn status_encoding_reopens_the_original_file_in_source_and_json_preview() {
         ready(&ctx, &mut reader);
         if reader.is_json_file() {
             markdown_modes::await_label(&ctx, &mut reader, "JSON 预览");
-            assert!(reader.json.source.is_some());
+            assert!(reader.documents.is_formatted_json());
         }
         click_status_encoding(&ctx, &mut reader, "UTF-8");
         let menu = painted_text(&ctx, &mut reader);
@@ -94,12 +94,12 @@ fn status_encoding_reopens_the_original_file_in_source_and_json_preview() {
             markdown_modes::await_label(&ctx, &mut reader, "JSON 预览");
             ready(&ctx, &mut reader);
             assert_eq!(
-                reader.session.as_ref().unwrap().view().unwrap().rows[1].text,
+                reader.documents.display().unwrap().view().unwrap().rows[1].text,
                 r#"  "value": "漏""#
             );
         }
         assert_eq!(fields(&ctx, &mut reader)[2], "GBK");
-        let source = reader.source_session().unwrap();
+        let source = reader.documents.source().unwrap();
         assert_eq!(source.path(), Some(path.as_path()));
         assert_eq!(
             source.read_text(0..source.length().unwrap()).unwrap(),
@@ -129,7 +129,7 @@ fn status_encoding_protects_untitled_files_and_utf16_bom() {
                 .any(|(label, _)| label == "GBK")
         );
         assert_eq!(fields(&ctx, &mut reader)[2], encoding);
-        assert_eq!(reader.source_session().unwrap().path(), path.as_deref());
+        assert_eq!(reader.documents.source().unwrap().path(), path.as_deref());
     }
     assert_eq!(std::fs::read(file.path()).unwrap(), body);
 }
@@ -149,7 +149,7 @@ fn status_encoding_keeps_unsaved_changes() {
             .iter()
             .any(|(label, _)| label == "GBK")
     );
-    let source = reader.source_session().unwrap();
+    let source = reader.documents.source().unwrap();
     assert!(source.is_dirty());
     assert_eq!(
         source.read_text(0..source.length().unwrap()).unwrap(),
@@ -237,7 +237,7 @@ fn utf16_reopen_from_menu_edits_graphemes_and_exports_the_unsaved_version() {
         16,
         "删除后提示 {:?}，文件长度 {:?}，选区 {:?}",
         reader.notice,
-        reader.session.as_ref().unwrap().length(),
+        reader.documents.display().unwrap().length(),
         reader.editor.cursor.selection()
     );
     find_input(
@@ -263,7 +263,7 @@ fn utf16_reopen_from_menu_edits_graphemes_and_exports_the_unsaved_version() {
     }
     assert_eq!(std::fs::read_to_string(copy).unwrap(), "甲\r\n\r\n");
     assert_eq!(std::fs::read(path).unwrap(), bytes);
-    assert!(reader.session.as_ref().unwrap().is_dirty());
+    assert!(reader.documents.display().unwrap().is_dirty());
 }
 
 #[test]
@@ -280,7 +280,7 @@ fn bomless_open_shows_detected_encoding_and_decoded_text() {
         let mut reader = Reader::new(&ctx, Some(file.path().to_owned()));
         ready(&ctx, &mut reader);
         assert_eq!(&fields(&ctx, &mut reader)[1..3], ["Editable", encoding]);
-        let session = reader.session.as_ref().unwrap();
+        let session = reader.documents.display().unwrap();
         assert_eq!(
             session.read_text(0..source.len() as u64).unwrap(),
             expected_text
@@ -314,7 +314,7 @@ fn gb_menu_edits_and_saves_with_the_selected_encoding() {
         );
         if prefix == utf8_like {
             assert_eq!(
-                reader.session.as_ref().unwrap().read_text(0..2).unwrap(),
+                reader.documents.display().unwrap().read_text(0..2).unwrap(),
                 "漏"
             );
         }
@@ -346,7 +346,7 @@ fn gb_menu_edits_and_saves_with_the_selected_encoding() {
             ],
         );
         let deadline = Instant::now() + Duration::from_secs(5);
-        while reader.session.as_ref().unwrap().is_dirty() {
+        while reader.documents.display().unwrap().is_dirty() {
             frame(&ctx, &mut reader, Default::default());
             assert!(
                 Instant::now() < deadline,
@@ -436,8 +436,8 @@ fn jump_sets_the_reported_caret_and_scroll_keeps_its_location() {
     ready(&ctx, &mut reader);
     assert_eq!(
         reader
-            .session
-            .as_ref()
+            .documents
+            .display()
             .unwrap()
             .read_text(316..321)
             .unwrap(),
@@ -481,7 +481,7 @@ fn read_only_status_uses_the_selected_byte_and_marks_invalid_utf8() {
     std::fs::write(file.path(), []).unwrap();
     reader.navigate(Navigation::Refresh);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while reader.session.as_ref().unwrap().error().is_none() {
+    while reader.documents.display().unwrap().error().is_none() {
         frame(&ctx, &mut reader, Default::default());
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(1));

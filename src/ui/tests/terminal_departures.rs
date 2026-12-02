@@ -163,7 +163,7 @@ fn quitting_waits_for_every_document_and_frontmost_job_before_destroying_any_pan
         egui::pos2(80.0, 50.0),
         PointerButton::Primary,
     );
-    assert!(window.session.as_ref().unwrap().is_dirty());
+    assert!(window.documents.display().unwrap().is_dirty());
     assert_eq!(active_text(&window), "未保存");
 }
 

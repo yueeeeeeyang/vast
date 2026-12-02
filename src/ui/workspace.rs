@@ -411,9 +411,11 @@ impl Workspace {
                 let has_status = is_split
                     || match &self.panes[&self.active] {
                         Pane::Terminal(_) => true,
-                        Pane::Document(reader) => {
-                            reader.session.as_ref().and_then(Session::length).is_some()
-                        }
+                        Pane::Document(reader) => reader
+                            .documents
+                            .display()
+                            .and_then(Session::length)
+                            .is_some(),
                     };
                 let bottom = if has_status {
                     (bounds.bottom() - STATUS_BAR_HEIGHT).max(bounds.top())

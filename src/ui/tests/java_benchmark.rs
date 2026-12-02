@@ -24,7 +24,7 @@ fn paint(ctx: &egui::Context, reader: &mut Reader, input: egui::RawInput) -> boo
 
 /// 滚轮和跳转均从真实视口队列取结果，限时防止误将等待整份文件扫描计入成功。
 fn wait_for_view(reader: &mut Reader) {
-    let session = reader.session.as_mut().unwrap();
+    let session = reader.documents.display_mut().unwrap();
     let start = Instant::now();
     while session.is_loading() {
         session.poll();
@@ -42,7 +42,7 @@ fn wait_for_view(reader: &mut Reader) {
 fn wait_for_color(ctx: &egui::Context, reader: &mut Reader) {
     let start = Instant::now();
     while !paint(ctx, reader, Default::default()) {
-        let session = reader.session.as_ref().unwrap();
+        let session = reader.documents.display().unwrap();
         assert!(
             session.highlight_error().is_none(),
             "{:?}",
@@ -89,7 +89,7 @@ fn measure_local_java_scrolling() {
     let mut reader = Reader::new(&ctx, Some(java));
     ready(&ctx, &mut reader);
     let first_frame = started.elapsed();
-    let session = reader.session.as_ref().unwrap();
+    let session = reader.documents.display().unwrap();
     assert!(session.is_highlight_enabled() && !session.is_editable());
     let length = session.length().unwrap();
     wait_for_color(&ctx, &mut reader);
@@ -102,7 +102,7 @@ fn measure_local_java_scrolling() {
     for series in 0..5 {
         let down = series % 2 == 0;
         for _ in 0..STEPS {
-            let before = reader.session.as_ref().unwrap().view().unwrap().anchor;
+            let before = reader.documents.display().unwrap().view().unwrap().anchor;
             let requested = Instant::now();
             paint(
                 &ctx,
@@ -112,7 +112,7 @@ fn measure_local_java_scrolling() {
             wait_for_view(&mut reader);
             let painted = paint(&ctx, &mut reader, Default::default());
             let elapsed = requested.elapsed();
-            let after = reader.session.as_ref().unwrap().view().unwrap().anchor;
+            let after = reader.documents.display().unwrap().view().unwrap().anchor;
             assert!(if down { after > before } else { after < before });
             if !painted {
                 wait_for_color(&ctx, &mut reader);
@@ -136,7 +136,7 @@ fn measure_local_java_scrolling() {
         let colored = paint(&ctx, &mut reader, Default::default());
         jumps.push(start.elapsed());
         plain_jumps += usize::from(!colored);
-        let session = reader.session.as_ref().unwrap();
+        let session = reader.documents.display().unwrap();
         let view = session.view().unwrap();
         assert!(view.anchor <= target && target - view.anchor < 128 << 10);
         let lower = view.rows[0].start.saturating_sub(1 << 20);
@@ -155,7 +155,7 @@ fn measure_local_java_scrolling() {
             "远跳后不应复用其他位置的词元"
         );
     }
-    let session = reader.session.as_ref().unwrap();
+    let session = reader.documents.display().unwrap();
     assert!(
         session.progress().scanned < length,
         "远跳验收应在后台行索引完成前结束"

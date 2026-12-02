@@ -62,7 +62,7 @@ pub struct Reader {
     is_active: bool,
     can_close_split: bool,
     pane_command: Option<PaneCommand>,
-    session: Option<Session>,
+    documents: json::DocumentSessions,
     focus_editor_on_load: bool,
     editor: editor::Editor,
     json: json::JsonView,
@@ -121,7 +121,7 @@ impl Reader {
         if let Some(path) = initial_file {
             reader.open(ctx, path);
         }
-        if reader.session.is_none() {
+        if reader.documents.source().is_none() {
             reader.start_untitled(ctx);
         }
         reader
@@ -162,7 +162,7 @@ impl Reader {
     fn use_session(&mut self, ctx: &egui::Context, mut session: Session, focus_editor: bool) {
         self.reset_viewport(ctx);
         session.set_word_wrap(self.word_wrap);
-        self.session = Some(session);
+        self.documents.open(session);
         self.focus_editor_on_load = focus_editor;
         self.editor = editor::Editor::default();
         self.json = json::JsonView::default();
@@ -192,7 +192,7 @@ impl Reader {
 
     /// 将跳转目标和最新视口大小一起提交，保留尺寸变化前的提示和标记。
     fn navigate(&mut self, target: Navigation) {
-        if let Some(session) = &mut self.session {
+        if let Some(session) = self.documents.display_mut() {
             let (rows, columns) = self.dimensions;
             self.jump_mark = match target {
                 Navigation::Byte(offset) | Navigation::CenterByte(offset) => {
@@ -231,7 +231,7 @@ impl Reader {
 
     /// 将滚轮和按键增量约束到可见行的列范围，预读行不能把正文卷出视口。
     fn scroll_columns(&mut self, delta: i32, maximum: u64) {
-        let Some(view) = self.session.as_ref().and_then(Session::view) else {
+        let Some(view) = self.documents.display().and_then(Session::view) else {
             return;
         };
         let current = self.requested_column.unwrap_or(view.horizontal_offset);
@@ -250,13 +250,13 @@ impl Reader {
         if self.is_json_file() {
             self.json_menu(ui);
             ui.separator();
-        } else if self.session.as_ref().is_some_and(Session::is_markdown) {
+        } else if self.documents.display().is_some_and(Session::is_markdown) {
             self.markdown_menu(ui);
             ui.separator();
         }
         let source_visible = self.markdown.mode != markdown::Mode::Reading;
         let can_navigate =
-            source_visible && self.session.as_ref().and_then(Session::length).is_some();
+            source_visible && self.documents.display().and_then(Session::length).is_some();
         if let Some(command) = workspace::window_menu(ui, self.can_close_split) {
             match command {
                 PaneCommand::OpenTerminal => self.request_terminal(ui.ctx()),
@@ -265,7 +265,7 @@ impl Reader {
             }
         }
         let can_save =
-            self.source_session().is_some_and(Session::is_editable) && self.document_needs_save();
+            self.documents.source().is_some_and(Session::is_editable) && self.document_needs_save();
         if ui
             .add_enabled(can_save, egui::Button::new("Save"))
             .clicked()
@@ -296,7 +296,7 @@ impl Reader {
         }
         ui.add_enabled_ui(source_visible, |ui| {
             if ui.checkbox(&mut self.word_wrap, "Word Wrap").changed() {
-                if let Some(session) = &mut self.session {
+                if let Some(session) = self.documents.display_mut() {
                     session.set_word_wrap(self.word_wrap);
                 }
                 self.requested_column = None;
@@ -313,8 +313,8 @@ impl Reader {
                 ui.close();
             }
             if let Some(session) = self
-                .session
-                .as_mut()
+                .documents
+                .display_mut()
                 .filter(|session| session.supports_highlighting())
             {
                 let mut enabled = session.is_highlight_enabled();
@@ -369,7 +369,7 @@ impl Reader {
         let find = self.find.get_or_insert_with(|| {
             let mut find = find::FindBar::default();
             if self.editor.active
-                && let Some(session) = &self.session
+                && let Some(session) = self.documents.display()
             {
                 find.read_selection(session, self.editor.cursor.selection());
             }
@@ -383,7 +383,7 @@ impl Reader {
     fn close_find(&mut self, ctx: &egui::Context) {
         if self.find.take().is_some() {
             find::FindBar::surrender_focus(ctx);
-            if let Some(session) = &mut self.session {
+            if let Some(session) = self.documents.display_mut() {
                 session.cancel_search();
             }
         }
@@ -399,7 +399,7 @@ impl Reader {
         match self.jump_mark? {
             JumpMark::Byte(offset) => Some(offset),
             JumpMark::Line(number) => {
-                let view = self.session.as_ref()?.view()?;
+                let view = self.documents.display()?.view()?;
                 let offset = usize::try_from(number.checked_sub(view.first_line_number?)?).ok()?;
                 let (first, rest) = view.rows.split_first()?;
                 std::iter::once(first)
@@ -413,7 +413,7 @@ impl Reader {
     /// 从显式定位点或正文左上角开始查找，后台结果每次只触发一次定位。
     fn find_bar(&mut self, ctx: &egui::Context, bounds: Rect) {
         let marked_byte = self.marked_byte();
-        let (Some(find), Some(session)) = (&mut self.find, &mut self.session) else {
+        let (Some(find), Some(session)) = (&mut self.find, self.documents.display_mut()) else {
             return;
         };
         let start = marked_byte.unwrap_or_else(|| {
@@ -439,7 +439,7 @@ impl Reader {
             self.editor.cursor.head
         } else {
             self.marked_byte()
-                .or_else(|| self.session.as_ref()?.view().map(|view| view.anchor))
+                .or_else(|| self.documents.display()?.view().map(|view| view.anchor))
                 .unwrap_or(0)
         }
     }
@@ -508,8 +508,8 @@ impl Reader {
     fn notifications(&mut self, ctx: &egui::Context, bounds: Rect, pane_id: split::PaneId) {
         const WAIT_DELAY: f64 = 0.25;
         const EDGE_INSET: f32 = 12.0;
-        let highlight_error = self.session.as_ref().and_then(Session::highlight_error);
-        let session_error = self.session.as_ref().and_then(Session::error);
+        let highlight_error = self.documents.display().and_then(Session::highlight_error);
+        let session_error = self.documents.display().and_then(Session::error);
         let message = session_error.or(highlight_error.as_deref());
         if message.is_none() {
             self.dismissed_error = None;
@@ -519,7 +519,7 @@ impl Reader {
         let copying = self.editor.clipboard_read_pending();
         let waiting = if (selection_pending
             || copying
-            || self.session.as_ref().is_some_and(Session::is_loading))
+            || self.documents.display().is_some_and(Session::is_loading))
             && session_error.is_none()
         {
             let now = ctx.input(|input| input.time);
@@ -562,7 +562,7 @@ impl Reader {
                             ui.label("Resolving selection…");
                         } else if waiting && copying {
                             ui.label("Copying selection…");
-                        } else if waiting && let Some(session) = &self.session {
+                        } else if waiting && let Some(session) = self.documents.display() {
                             let progress = session.progress();
                             if let Some(length) = session.length().filter(|_| !progress.complete) {
                                 let percent =
@@ -588,8 +588,8 @@ impl Reader {
     /// 绘制局部视口与命中高亮，滚动滑块叠在正文之上。
     fn document(&mut self, ui: &mut egui::Ui) {
         let Some(session) = self
-            .session
-            .as_ref()
+            .documents
+            .display()
             .filter(|session| session.view().is_some() || session.error().is_none())
         else {
             self.dragging_vertical = false;
@@ -640,7 +640,7 @@ impl Reader {
             self.navigate(Navigation::Refresh);
         }
 
-        let Some(session) = &self.session else {
+        let Some(session) = self.documents.display() else {
             return;
         };
         let pane = ui.interact(text_rect, ui.id().with("正文"), Sense::click_and_drag());
@@ -662,10 +662,12 @@ impl Reader {
         self.dragging_vertical = vertical_held;
         let visible_rows =
             ((text_rect.height() + self.displayed_inset) / row_height).ceil() as usize;
-        if let Some(session) = &mut self.session {
+        if let Some(session) = self.documents.display_mut() {
             session.request_highlight(visible_rows);
         }
-        let Some(session) = &self.session else { return };
+        let Some(session) = self.documents.display() else {
+            return;
+        };
         let current_view = session.view().is_some();
         let marked_byte = self.marked_byte().filter(|_| current_view);
         let mut move_find_bar = false;
@@ -1005,7 +1007,7 @@ impl Reader {
             self.is_active && (self.markdown.mode != markdown::Mode::Split || pane.has_focus());
         if selection_enabled && source_focused {
             let initial = self.caret_byte();
-            if let Some(session) = &mut self.session {
+            if let Some(session) = self.documents.display_mut() {
                 let revision = session.revision();
                 let input = self.editor.keyboard(ui, &pane, session, initial);
                 if revision != session.revision() {
@@ -1036,7 +1038,7 @@ impl Reader {
 
     /// 根据纵条按压状态接收结果；最新目标交付后结束横向请求的累加。
     fn poll_viewport(&mut self, preview: bool) {
-        if let Some(session) = &mut self.session {
+        if let Some(session) = self.documents.display_mut() {
             if preview {
                 session.poll_drag_preview();
             } else {
@@ -1062,15 +1064,15 @@ impl Reader {
             self.dragging_vertical = false;
             self.poll_viewport(false);
         }
-        if self.json.source.is_none()
+        if !self.documents.is_formatted_json()
             && let Some(error) = self
-                .session
-                .as_ref()
+                .documents
+                .source()
                 .filter(|session| session.path().is_some() && session.length().is_none())
                 .and_then(Session::error)
         {
             self.notice = Some(error.to_owned());
-            self.session = None;
+            self.documents.close();
             self.start_untitled(ctx);
         }
     }
@@ -1103,7 +1105,7 @@ impl Reader {
             accepts_shortcuts && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O));
         let save =
             accepts_shortcuts && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
-        let length = self.session.as_ref().and_then(Session::length);
+        let length = self.documents.display().and_then(Session::length);
         let source_navigation =
             accepts_shortcuts && length.is_some() && self.markdown.mode != markdown::Mode::Reading;
         if source_navigation && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::G)) {
@@ -1141,7 +1143,7 @@ impl Reader {
         {
             self.jump_dialog(ctx, length, bounds);
         }
-        if let Some(session) = &self.session
+        if let Some(session) = self.documents.display()
             && let Err(error) = self.editor.poll_clipboard(ctx, session)
         {
             self.notice = Some(error.to_string());
@@ -1314,7 +1316,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             frame(ctx, reader, egui::RawInput::default());
-            let session = reader.session.as_ref().unwrap();
+            let session = reader.documents.display().unwrap();
             assert!(session.error().is_none(), "{:?}", session.error());
             if !session.is_loading() && session.view().is_some() {
                 return;
@@ -1421,7 +1423,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             frame(ctx, reader, egui::RawInput::default());
-            let session = reader.session.as_ref().unwrap();
+            let session = reader.documents.display().unwrap();
             let status = session.search_status();
             let drawn = match &expected {
                 vast::SearchStatus::Found(range) => reader.find_match() == Some(range),
@@ -1460,7 +1462,7 @@ mod tests {
         reader.navigate(Navigation::Byte(offset));
         ready(&ctx, &mut reader);
         assert_eq!(
-            reader.session.as_ref().unwrap().view().unwrap().anchor,
+            reader.documents.display().unwrap().view().unwrap().anchor,
             offset
         );
         find_input(
@@ -1481,7 +1483,7 @@ mod tests {
         );
         await_find(&ctx, &mut reader, SearchStatus::Found(second..second + 6));
         assert_eq!(
-            reader.session.as_ref().unwrap().view().unwrap().anchor,
+            reader.documents.display().unwrap().view().unwrap().anchor,
             0,
             "命中靠近文件开头，应显示首行及其下文"
         );
@@ -1493,12 +1495,12 @@ mod tests {
         );
         assert_eq!(reader.find_match(), Some(&(second..second + 6)));
         assert_eq!(
-            reader.session.as_ref().unwrap().search_status(),
+            reader.documents.display().unwrap().search_status(),
             SearchStatus::Found(second..second + 6)
         );
         frame(&ctx, &mut reader, wheel_input(-220.0));
         ready(&ctx, &mut reader);
-        let after_scroll = reader.session.as_ref().unwrap().view().unwrap().anchor;
+        let after_scroll = reader.documents.display().unwrap().view().unwrap().anchor;
         assert!(after_scroll > second, "搜索框打开时仍可滚动");
         find_input(
             &ctx,
@@ -1513,7 +1515,7 @@ mod tests {
                 .any(|(label, _)| label == "End of file. Press Enter to search from the start.")
         );
         assert_eq!(
-            reader.session.as_ref().unwrap().view().unwrap().anchor,
+            reader.documents.display().unwrap().view().unwrap().anchor,
             after_scroll
         );
         find_input(
@@ -1522,7 +1524,10 @@ mod tests {
             vec![key_event(Key::Enter, Modifiers::NONE)],
         );
         await_find(&ctx, &mut reader, SearchStatus::Found(0..6));
-        assert_eq!(reader.session.as_ref().unwrap().view().unwrap().anchor, 0);
+        assert_eq!(
+            reader.documents.display().unwrap().view().unwrap().anchor,
+            0
+        );
         find_input(
             &ctx,
             &mut reader,
@@ -1530,7 +1535,7 @@ mod tests {
         );
         assert!(reader.find.is_none());
         assert_eq!(
-            reader.session.as_ref().unwrap().search_status(),
+            reader.documents.display().unwrap().search_status(),
             SearchStatus::Idle
         );
     }
@@ -1596,7 +1601,7 @@ mod tests {
                 clip.contains(highlight.center()),
                 "长行的命中应已横向滚入视口"
             );
-            let view = reader.session.as_ref().unwrap().view().unwrap();
+            let view = reader.documents.display().unwrap().view().unwrap();
             if index == 0 {
                 first_anchor = Some(view.anchor);
             } else if index == 1 {
@@ -1607,16 +1612,16 @@ mod tests {
                 );
             }
         }
-        let centered_anchor = reader.session.as_ref().unwrap().view().unwrap().anchor;
+        let centered_anchor = reader.documents.display().unwrap().view().unwrap().anchor;
         frame(&ctx, &mut reader, wheel_input(-150.0));
         ready(&ctx, &mut reader);
-        let manual_anchor = reader.session.as_ref().unwrap().view().unwrap().anchor;
+        let manual_anchor = reader.documents.display().unwrap().view().unwrap().anchor;
         assert_ne!(manual_anchor, centered_anchor);
         for _ in 0..4 {
             frame(&ctx, &mut reader, egui::RawInput::default());
         }
         assert_eq!(
-            reader.session.as_ref().unwrap().view().unwrap().anchor,
+            reader.documents.display().unwrap().view().unwrap().anchor,
             manual_anchor,
             "手动滚动后应保留所选位置"
         );
@@ -1639,11 +1644,11 @@ mod tests {
         );
         find_input(&ctx, &mut reader, vec![egui::Event::Text("目标".into())]);
         assert_eq!(
-            reader.session.as_ref().unwrap().search_status(),
+            reader.documents.display().unwrap().search_status(),
             SearchStatus::Idle
         );
         // 刻意让后台完成而不推进 UI 帧，精确重现用户改词时旧命中已就绪的时序。
-        let session = reader.session.as_mut().unwrap();
+        let session = reader.documents.display_mut().unwrap();
         session
             .start_search("目标", 0, vast::SearchOptions::default())
             .unwrap();
@@ -1655,7 +1660,10 @@ mod tests {
         find_input(&ctx, &mut reader, vec![egui::Event::Text("甲".into())]);
         await_find(&ctx, &mut reader, SearchStatus::Idle);
         assert!(reader.find_match().is_none());
-        assert_eq!(reader.session.as_ref().unwrap().view().unwrap().anchor, 0);
+        assert_eq!(
+            reader.documents.display().unwrap().view().unwrap().anchor,
+            0
+        );
         find_input(
             &ctx,
             &mut reader,
@@ -1673,7 +1681,7 @@ mod tests {
         ready(&ctx, &mut reader);
         assert!(reader.find.is_none());
         assert_eq!(
-            reader.session.as_ref().unwrap().search_status(),
+            reader.documents.display().unwrap().search_status(),
             SearchStatus::Idle
         );
     }
@@ -1758,7 +1766,7 @@ mod tests {
             .find(|(label, _)| label == "2")
             .unwrap()
             .1;
-        let session = reader.session.as_mut().unwrap();
+        let session = reader.documents.display_mut().unwrap();
         session
             .start_search("命中", 0, vast::SearchOptions::default())
             .unwrap();
@@ -1771,7 +1779,7 @@ mod tests {
         click(&ctx, &mut reader, gutter, egui::PointerButton::Primary);
         ready(&ctx, &mut reader);
         assert!(reader.find.is_none());
-        let session = reader.session.as_ref().unwrap();
+        let session = reader.documents.display().unwrap();
         assert_eq!(session.search_status(), vast::SearchStatus::Idle);
         assert_eq!(session.view().unwrap().anchor, 0);
         assert_eq!(reader.marked_byte(), None);
@@ -1860,8 +1868,8 @@ mod tests {
         assert!(reader.find.is_none());
         assert!(
             reader
-                .session
-                .as_ref()
+                .documents
+                .display()
                 .unwrap()
                 .view()
                 .unwrap()
@@ -2057,7 +2065,10 @@ mod tests {
                 after.center().y > bounds.center().y && !after.intersects(highlight),
                 "查找框应稳定在下方且不再遮挡首行 {after:?} {highlight:?}"
             );
-            assert_eq!(reader.session.as_ref().unwrap().view().unwrap().anchor, 0);
+            assert_eq!(
+                reader.documents.display().unwrap().view().unwrap().anchor,
+                0
+            );
         }
     }
 
@@ -2131,7 +2142,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(reader.session.as_ref().unwrap().view().unwrap().anchor, 0);
+        assert_eq!(
+            reader.documents.display().unwrap().view().unwrap().anchor,
+            0
+        );
         frame(
             &ctx,
             &mut reader,
@@ -2225,7 +2239,7 @@ mod tests {
         };
         click(&ctx, &mut reader, close, egui::PointerButton::Primary);
         ready(&ctx, &mut reader);
-        let session = reader.session.as_ref().unwrap();
+        let session = reader.documents.display().unwrap();
         assert!(session.path().is_none() && session.is_editable());
         assert_eq!(session.length(), Some(0));
         let labels = painted_text(&ctx, &mut reader);
@@ -2250,7 +2264,7 @@ mod tests {
         );
         ready(&ctx, &mut reader);
         assert_eq!(
-            reader.session.as_ref().unwrap().view().unwrap().rows[0].text,
+            reader.documents.display().unwrap().view().unwrap().rows[0].text,
             "再次打开成功"
         );
     }
@@ -2286,7 +2300,7 @@ mod tests {
     fn startup_accepts_input_in_the_untitled_document_without_a_click() {
         let ctx = egui::Context::default();
         let mut reader = Reader::new(&ctx, None);
-        let session = reader.session.as_ref().unwrap();
+        let session = reader.documents.display().unwrap();
         assert!(session.path().is_none() && session.is_editable() && !session.is_dirty());
         assert_eq!(session.line_count(), Some(1));
 
@@ -2305,7 +2319,7 @@ mod tests {
                 )
         );
         ready(&ctx, &mut reader);
-        let session = reader.session.as_ref().unwrap();
+        let session = reader.documents.display().unwrap();
         assert!(session.is_dirty());
         assert_eq!(session.view().unwrap().rows[0].text, "第一行");
         assert_eq!(reader.editor.cursor.head, "第一行".len() as u64);
@@ -2498,7 +2512,7 @@ mod tests {
                 size,
                 vec![egui::Event::PointerMoved((size * 0.5).to_pos2())],
             );
-            let session = reader.session.as_ref().unwrap();
+            let session = reader.documents.display().unwrap();
             assert!(session.error().is_none(), "{:?}", session.error());
             if !session.is_loading() && session.view().is_some() {
                 let areas = painted_thumb_areas(&output);
@@ -2558,7 +2572,7 @@ mod tests {
                 );
                 ready(&ctx, &mut reader);
             }
-            let view = reader.session.as_ref().unwrap().view().unwrap();
+            let view = reader.documents.display().unwrap().view().unwrap();
             assert_eq!(view.horizontal_offset, view.horizontal_max);
             assert_eq!(view.first_line_number, Some(lines as u64));
             let output = scroll_frame(&ctx, &mut reader, size, vec![]);
@@ -2618,7 +2632,7 @@ mod tests {
             );
             assert_eq!(text_bounds(&output), bounds);
             assert_eq!(reader.dimensions, dimensions);
-            assert!(!reader.session.as_ref().unwrap().is_loading());
+            assert!(!reader.documents.display().unwrap().is_loading());
         }
         scroll_frame(
             &ctx,
@@ -2694,8 +2708,8 @@ mod tests {
             ready(&ctx, &mut reader);
             assert_eq!(
                 reader
-                    .session
-                    .as_ref()
+                    .documents
+                    .display()
                     .unwrap()
                     .view()
                     .unwrap()
@@ -2733,8 +2747,8 @@ mod tests {
         ready(&ctx, &mut reader);
         assert_eq!(
             reader
-                .session
-                .as_ref()
+                .documents
+                .display()
                 .unwrap()
                 .view()
                 .unwrap()
@@ -2795,7 +2809,7 @@ mod tests {
                 );
             }
             ready(&ctx, &mut reader);
-            let session = reader.session.as_ref().unwrap();
+            let session = reader.documents.display().unwrap();
             if horizontal {
                 let view = session.view().unwrap();
                 assert!(view.horizontal_max > 0);
@@ -2818,7 +2832,7 @@ mod tests {
                 size,
                 vec![egui::Event::PointerMoved(start)],
             );
-            assert!(!reader.session.as_ref().unwrap().is_loading());
+            assert!(!reader.documents.display().unwrap().is_loading());
         }
     }
 
@@ -2877,7 +2891,7 @@ mod tests {
         })
         .unwrap();
         let mut reader = Reader::default();
-        reader.session = Some(session);
+        reader.documents.open(session);
         reader.show_line_numbers = byte_length.is_some();
         ready(&ctx, &mut reader);
         let size = egui::vec2(900.0, 600.0);
@@ -2901,7 +2915,7 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         let position = |r: &Reader| {
-            let view = r.session.as_ref().unwrap().view().unwrap();
+            let view = r.documents.display().unwrap().view().unwrap();
             match byte_length {
                 Some(length) => view.anchor * 1000 / length,
                 None => view.first_line_number.unwrap(),
@@ -2929,9 +2943,9 @@ mod tests {
         );
         let preview = position(&reader);
         assert!((100..200).contains(&preview));
-        assert!(reader.session.as_ref().unwrap().is_loading());
+        assert!(reader.documents.display().unwrap().is_loading());
         if byte_length.is_some() {
-            let view = reader.session.as_ref().unwrap().view().unwrap();
+            let view = reader.documents.display().unwrap().view().unwrap();
             assert_eq!(view.rows[0].text, "draggable row");
             let number = view
                 .first_line_number
@@ -2965,7 +2979,7 @@ mod tests {
             vec![egui::Event::PointerMoved(point(0.85)), button(0.85, false)],
         );
         assert_eq!(position(&reader), preview, "松手后应只等待最终目标");
-        assert!(reader.session.as_ref().unwrap().is_loading());
+        assert!(reader.documents.display().unwrap().is_loading());
         pause.store(false, Ordering::Release);
         third.unpark();
         ready(&ctx, &mut reader);
@@ -3001,8 +3015,8 @@ mod tests {
                 check_scrollbar_layout(&ctx, &mut reader, size, [width == 300.0, true]);
                 assert_eq!(
                     reader
-                        .session
-                        .as_ref()
+                        .documents
+                        .display()
                         .unwrap()
                         .view()
                         .unwrap()
@@ -3060,7 +3074,7 @@ mod tests {
         check_scrollbar_layout(&ctx, &mut reader, size, [true, false]);
         reader.navigate(Navigation::Line(2));
         check_scrollbar_layout(&ctx, &mut reader, size, [true, false]);
-        let session = reader.session.as_ref().unwrap();
+        let session = reader.documents.display().unwrap();
         assert!(!session.is_editable());
         assert_eq!(session.view().unwrap().first_line_number, Some(2));
     }
@@ -3112,8 +3126,8 @@ mod tests {
         check_scrollbar_layout(&ctx, &mut reader, size, [false, false]);
         assert_eq!(
             reader
-                .session
-                .as_ref()
+                .documents
+                .display()
                 .unwrap()
                 .view()
                 .unwrap()
@@ -3140,7 +3154,7 @@ mod tests {
             + ROW_PADDING;
         let size = egui::vec2(570.0, height * 3.0 + STATUS_BAR_HEIGHT);
         check_scrollbar_layout(&ctx, &mut reader, size, [false, true]);
-        let view = reader.session.as_ref().unwrap().view().unwrap();
+        let view = reader.documents.display().unwrap().view().unwrap();
         assert_eq!(view.rows[3].width_columns, 800);
         assert_eq!(reader.widest_visible_line, 1);
         scroll_frame(
@@ -3149,7 +3163,7 @@ mod tests {
             size,
             vec![key_event(Key::ArrowRight, Modifiers::NONE)],
         );
-        assert!(!reader.session.as_ref().unwrap().is_loading());
+        assert!(!reader.documents.display().unwrap().is_loading());
         reader.navigate(Navigation::Rows(1));
         check_scrollbar_layout(&ctx, &mut reader, size, [true, true]);
         assert_eq!(reader.widest_visible_line, 800);
@@ -3157,13 +3171,13 @@ mod tests {
         check_scrollbar_layout(&ctx, &mut reader, size, [true, true]);
         reader.navigate(Navigation::Rows(-1));
         check_scrollbar_layout(&ctx, &mut reader, size, [true, true]);
-        let view = reader.session.as_ref().unwrap().view().unwrap();
+        let view = reader.documents.display().unwrap().view().unwrap();
         assert_eq!(view.horizontal_offset, 32);
         assert!(view.rows[0].text.is_empty());
         reader.navigate(Navigation::HorizontalTo(0));
         check_scrollbar_layout(&ctx, &mut reader, size, [true, true]);
         assert_eq!(
-            reader.session.as_ref().unwrap().view().unwrap().rows[0].text,
+            reader.documents.display().unwrap().view().unwrap().rows[0].text,
             "a"
         );
     }
@@ -3216,7 +3230,7 @@ mod tests {
                 vec![egui::Event::PointerMoved(point)],
             );
             ready(&ctx, &mut reader);
-            let view = reader.session.as_ref().unwrap().view().unwrap();
+            let view = reader.documents.display().unwrap().view().unwrap();
             assert!(lines.contains(&view.first_line_number.unwrap()));
             assert_eq!(view.horizontal_offset, 40);
             let output = scroll_frame(&ctx, &mut reader, size, vec![]);
@@ -3232,8 +3246,8 @@ mod tests {
         assert_eq!(reader.widest_visible_line, 1500);
         assert_eq!(
             reader
-                .session
-                .as_ref()
+                .documents
+                .display()
                 .unwrap()
                 .view()
                 .unwrap()
@@ -3371,7 +3385,7 @@ mod tests {
         .unwrap();
         let ctx = egui::Context::default();
         let mut reader = reader_with_line_numbers();
-        reader.session = Some(session);
+        reader.documents.open(session);
         ready(&ctx, &mut reader);
         let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(FONT_SIZE), '0'));
         let mut text_left = None;
@@ -3548,7 +3562,7 @@ mod tests {
         .unwrap();
         let ctx = egui::Context::default();
         let mut reader = reader_with_line_numbers();
-        reader.session = Some(session);
+        reader.documents.open(session);
         ready(&ctx, &mut reader);
         let check_numbers = |labels: &[(String, Pos2)], first: u64, count: u64, marker: &str| {
             let numbers: Vec<_> = labels
@@ -3580,8 +3594,8 @@ mod tests {
         reader.navigate(Navigation::ScrollToByte(FINAL_ROWS));
         ready(&ctx, &mut reader);
         let estimate = reader
-            .session
-            .as_ref()
+            .documents
+            .display()
             .unwrap()
             .view()
             .unwrap()
@@ -3595,8 +3609,8 @@ mod tests {
         let corrected = loop {
             let labels = painted_text(&ctx, &mut reader);
             if reader
-                .session
-                .as_ref()
+                .documents
+                .display()
                 .unwrap()
                 .view()
                 .unwrap()
@@ -3639,8 +3653,8 @@ mod tests {
         };
         let offset = |reader: &Reader| {
             reader
-                .session
-                .as_ref()
+                .documents
+                .display()
                 .unwrap()
                 .view()
                 .unwrap()
@@ -3669,7 +3683,7 @@ mod tests {
         let right = Pos2::new(780.0, start.y);
         drag_primary(&ctx, &mut reader, start, right);
         ready(&ctx, &mut reader);
-        let view = reader.session.as_ref().unwrap().view().unwrap();
+        let view = reader.documents.display().unwrap().view().unwrap();
         assert!(view.horizontal_offset > after_wheel);
         assert_eq!(view.anchor, 0);
         assert!(view.rows[0].text.is_empty());
@@ -3712,14 +3726,17 @@ mod tests {
             },
         );
         ready(&ctx, &mut reader);
-        let first = &reader.session.as_ref().unwrap().view().unwrap().rows[0];
+        let first = &reader.documents.display().unwrap().view().unwrap().rows[0];
         assert_eq!(first.text, "A   中");
         assert_eq!(target_character(first, Some(7), 3), Some(4));
         assert_eq!(target_character(first, Some(7), 6), Some(5));
         frame(&ctx, &mut reader, wheel_input(-4.0));
         ready(&ctx, &mut reader);
         assert_eq!(reader.displayed_inset, 4.0);
-        assert_eq!(reader.session.as_ref().unwrap().view().unwrap().anchor, 0);
+        assert_eq!(
+            reader.documents.display().unwrap().view().unwrap().anchor,
+            0
+        );
         frame(&ctx, &mut reader, wheel_input(6.0));
         ready(&ctx, &mut reader);
         assert_eq!(reader.displayed_inset, 0.0);
@@ -3732,7 +3749,10 @@ mod tests {
             },
         );
         ready(&ctx, &mut reader);
-        assert_eq!(reader.session.as_ref().unwrap().view().unwrap().anchor, 7);
+        assert_eq!(
+            reader.documents.display().unwrap().view().unwrap().anchor,
+            7
+        );
         frame(
             &ctx,
             &mut reader,
@@ -3754,7 +3774,10 @@ mod tests {
             },
         );
         ready(&ctx, &mut reader);
-        assert_eq!(reader.session.as_ref().unwrap().view().unwrap().anchor, 0);
+        assert_eq!(
+            reader.documents.display().unwrap().view().unwrap().anchor,
+            0
+        );
         assert_eq!(reader.marked_byte(), Some(9), "短文件跳行后应标记目标行");
     }
 
@@ -3780,7 +3803,7 @@ mod tests {
         for indexing in [true, false] {
             let deadline = Instant::now() + Duration::from_secs(60);
             if !indexing {
-                while !reader.session.as_ref().unwrap().progress().complete {
+                while !reader.documents.display().unwrap().progress().complete {
                     assert!(Instant::now() < deadline, "等待索引完成超时");
                     thread::sleep(Duration::from_millis(1));
                 }
@@ -3789,13 +3812,13 @@ mod tests {
             let mut navigation_times = Vec::new();
             for _ in 0..256 {
                 let start = Instant::now();
-                let session = reader.session.as_ref().unwrap();
+                let session = reader.documents.display().unwrap();
                 let prior_anchor = session.view().unwrap().anchor;
                 if indexing && session.progress().complete {
                     break;
                 }
                 frame(&ctx, &mut reader, wheel_input(-45.0));
-                let session = reader.session.as_mut().unwrap();
+                let session = reader.documents.display_mut().unwrap();
                 while session.is_loading() {
                     assert!(Instant::now() < deadline, "等待读取视口超时");
                     session.poll();

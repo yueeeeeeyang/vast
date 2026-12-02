@@ -14,7 +14,7 @@ fn opened(contents: &[u8]) -> (tempfile::TempDir, PathBuf, egui::Context, Reader
 }
 
 fn contents(reader: &Reader) -> String {
-    let session = reader.session.as_ref().unwrap();
+    let session = reader.documents.display().unwrap();
     session.read_text(0..session.length().unwrap()).unwrap()
 }
 
@@ -104,8 +104,8 @@ fn repeated_backspace_on_chinese_keeps_the_painted_text_and_caret_together() {
     let size = ctx.content_rect().size();
     wait_for(&ctx, &mut reader, |reader| {
         reader
-            .session
-            .as_ref()
+            .documents
+            .display()
             .unwrap()
             .highlight_spans()
             .iter()
@@ -171,7 +171,7 @@ fn repeated_backspace_on_chinese_keeps_the_painted_text_and_caret_together() {
     }
     ready(&ctx, &mut reader);
     assert_eq!(
-        reader.session.as_ref().unwrap().view().unwrap().rows[1].text,
+        reader.documents.display().unwrap().view().unwrap().rows[1].text,
         "A甲Z"
     );
     assert_eq!(reader.editor.cursor.head, "// 常\nA甲".len() as u64);
@@ -317,7 +317,7 @@ fn composition_selection_history_and_save_use_the_current_document() {
         ],
     );
     wait_for(&ctx, &mut reader, |r| {
-        !r.session.as_ref().unwrap().is_dirty()
+        !r.documents.display().unwrap().is_dirty()
     });
     assert_eq!(
         fs::read(&path).unwrap(),
@@ -402,7 +402,7 @@ fn rejected_paste_preserves_drag_selection_and_cut_returns_the_original_bytes() 
         )
     );
     assert_eq!(reader.editor.cursor.selection(), 1..4);
-    assert!(!reader.session.as_ref().unwrap().is_dirty());
+    assert!(!reader.documents.display().unwrap().is_dirty());
     assert!(reader.notice.as_ref().unwrap().contains("64 MiB"));
     let cut = scroll_frame(
         &ctx,
@@ -465,7 +465,7 @@ fn conflicted_save_keeps_the_draft_and_pending_open_can_be_discarded() {
         thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(contents(&reader), "草稿abc");
-    assert!(reader.session.as_ref().unwrap().is_dirty());
+    assert!(reader.documents.display().unwrap().is_dirty());
     assert!(reader.files.has_dialog());
     button(&ctx, &mut reader, "Discard Changes");
     ready(&ctx, &mut reader);
@@ -518,7 +518,7 @@ fn oversized_file_uses_its_basename_as_title_and_stays_read_only() {
     reader.open(&ctx, path.clone());
     expect_title(&ctx, &mut reader, vec![], "大文件.txt");
     assert_eq!(
-        reader.session.as_ref().unwrap().read_only_reason(),
+        reader.documents.display().unwrap().read_only_reason(),
         Some("File exceeds 64 MiB")
     );
     assert!(reader.can_save_as());
@@ -531,7 +531,7 @@ fn oversized_file_uses_its_basename_as_title_and_stays_read_only() {
             key_event(Key::S, Modifiers::COMMAND),
         ],
     );
-    assert!(!reader.session.as_ref().unwrap().is_dirty());
+    assert!(!reader.documents.display().unwrap().is_dirty());
     assert!(reader.notice.as_ref().unwrap().contains("Read-only"));
     assert_eq!(fs::metadata(path).unwrap().len(), length);
 }
@@ -563,7 +563,7 @@ fn title_tracks_the_saved_revision_across_edits_undo_redo_and_file_changes() {
         );
 
         // 先固定旧版本开始保存，再编辑。旧版本写完时仍应显示同一个星号。
-        let session = reader.session.as_mut().unwrap();
+        let session = reader.documents.display_mut().unwrap();
         let save = vast::SaveTask::start(session, || {}).unwrap();
         session.replace(0..0, "Y").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -578,14 +578,14 @@ fn title_tracks_the_saved_revision_across_edits_undo_redo_and_file_changes() {
         drop(save);
         let out = scroll_frame(&ctx, &mut reader, egui::vec2(900.0, 600.0), vec![]);
         assert!(title_command(&out).is_none());
-        assert!(reader.session.as_ref().unwrap().is_dirty());
+        assert!(reader.documents.display().unwrap().is_dirty());
         expect_title(
             &ctx,
             &mut reader,
             vec![key_event(Key::S, Modifiers::COMMAND)],
             filename,
         );
-        assert!(!reader.session.as_ref().unwrap().is_dirty());
+        assert!(!reader.documents.display().unwrap().is_dirty());
     }
     reader.open(&ctx, dir.path().join("不存在.txt"));
     expect_title(&ctx, &mut reader, vec![], "Untitled*");
@@ -607,7 +607,7 @@ fn first_save_binds_the_selected_name_and_preserves_newer_edits_and_history() {
         vec![Event::Text("和终点".into())],
         "路线.md*",
     );
-    let session = reader.session.as_ref().unwrap();
+    let session = reader.documents.display().unwrap();
     assert_eq!(session.path(), Some(target.as_path()));
     assert!(session.is_dirty() && session.is_highlight_enabled());
     assert_eq!(fs::read_to_string(&target).unwrap(), "# 起点");
@@ -685,7 +685,7 @@ fn save_as_retargets_a_clean_document_and_ordinary_save_writes_the_new_file() {
     assert!(!reader.can_save_as());
     reader.save_as_with_dialog(&ctx, || panic!("另存进行中应避免再次选择目标"));
     expect_title(&ctx, &mut reader, vec![], "副本.md");
-    let session = reader.session.as_ref().unwrap();
+    let session = reader.documents.display().unwrap();
     assert_eq!(session.path(), Some(target.as_path()));
     assert!(session.is_markdown() && !session.is_dirty());
     assert_eq!(fs::read(&target).unwrap(), b"# Text");
@@ -715,7 +715,7 @@ fn save_as_cancel_and_failure_keep_the_original_binding_and_unsaved_text() {
     find_input(&ctx, &mut reader, vec![Event::Text("X".into())]);
     reader.save_as_with_dialog(&ctx, || None);
     assert!(reader.notice.is_none());
-    let session = reader.session.as_ref().unwrap();
+    let session = reader.documents.display().unwrap();
     assert!(session.is_dirty());
     assert_eq!(session.path(), Some(original.as_path()));
     assert_eq!(contents(&reader), "Xbase");
@@ -727,7 +727,7 @@ fn save_as_cancel_and_failure_keep_the_original_binding_and_unsaved_text() {
             .as_deref()
             .is_some_and(|text| text.contains("Could not save the file"))
     });
-    let session = reader.session.as_ref().unwrap();
+    let session = reader.documents.display().unwrap();
     assert_eq!(session.path(), Some(original.as_path()));
     assert!(session.is_dirty() && reader.can_save_as());
     assert_eq!(contents(&reader), "Xbase");
@@ -745,7 +745,7 @@ fn empty_untitled_document_can_be_named_through_save_as() {
     assert!(reader.can_save_as());
     reader.save_as_with_dialog(&ctx, || Some(target.clone()));
     expect_title(&ctx, &mut reader, vec![], "空白.txt");
-    let session = reader.session.as_ref().unwrap();
+    let session = reader.documents.display().unwrap();
     assert_eq!(session.path(), Some(target.as_path()));
     assert!(!session.is_dirty());
     assert!(fs::read(target).unwrap().is_empty());
@@ -774,7 +774,7 @@ fn empty_draft_can_be_saved_and_a_cancelled_first_save_abandons_pending_open() {
     );
     reader.save_with_dialog(&ctx, || None);
     assert!(!reader.files.has_dialog());
-    assert!(reader.session.as_ref().unwrap().path().is_none());
+    assert!(reader.documents.display().unwrap().path().is_none());
     assert_eq!(contents(&reader), "草稿");
     find_input(&ctx, &mut reader, vec![Event::Text("继续".into())]);
     assert_eq!(contents(&reader), "草稿继续");
@@ -794,7 +794,7 @@ fn empty_draft_can_be_saved_and_a_cancelled_first_save_abandons_pending_open() {
         thread::sleep(Duration::from_millis(1));
     }
     assert!(reader.files.has_dialog());
-    assert!(reader.session.as_ref().unwrap().path().is_none());
+    assert!(reader.documents.display().unwrap().path().is_none());
     assert_eq!(contents(&reader), "草稿继续");
     let draft = directory.path().join("草稿.txt");
     reader.save_with_dialog(&ctx, || Some(draft.clone()));
@@ -802,7 +802,7 @@ fn empty_draft_can_be_saved_and_a_cancelled_first_save_abandons_pending_open() {
     ready(&ctx, &mut reader);
     assert_eq!(fs::read_to_string(draft).unwrap(), "草稿继续");
     assert_eq!(
-        reader.session.as_ref().unwrap().path(),
+        reader.documents.display().unwrap().path(),
         Some(empty.as_path())
     );
 }

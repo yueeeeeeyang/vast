@@ -158,7 +158,7 @@ fn java_styles_theme_and_plain_text_toggle_preserve_the_display_grid() {
         click(&ctx, reader, item, egui::PointerButton::Primary);
     };
     toggle(&mut reader);
-    assert!(!reader.session.as_ref().unwrap().is_highlight_enabled());
+    assert!(!reader.documents.display().unwrap().is_highlight_enabled());
     for (theme, highlighted) in [(egui::Theme::Light, &light), (egui::Theme::Dark, &dark)] {
         ctx.set_theme(theme);
         let off = scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
@@ -188,7 +188,7 @@ fn java_styles_theme_and_plain_text_toggle_preserve_the_display_grid() {
         }
     }
     toggle(&mut reader);
-    assert!(reader.session.as_ref().unwrap().is_highlight_enabled());
+    assert!(reader.documents.display().unwrap().is_highlight_enabled());
     let restored = highlighted(&ctx, &mut reader, line);
     assert_eq!(
         run(&restored, line).galley.job.sections,
@@ -630,7 +630,7 @@ fn dragging_the_vertical_thumb_to_a_large_logs_end_paints_thread_state_colors() 
     );
     ready(&ctx, &mut reader);
     assert_eq!(
-        reader.session.as_ref().unwrap().view().unwrap().anchor,
+        reader.documents.display().unwrap().view().unwrap().anchor,
         tail_start
     );
     let last = highlighted(&ctx, &mut reader, tail);

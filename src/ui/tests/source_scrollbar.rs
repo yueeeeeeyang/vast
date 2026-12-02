@@ -30,7 +30,7 @@ fn released_large_file_thumb_keeps_its_byte_position_when_line_index_finishes() 
         .unwrap();
         let ctx = egui::Context::default();
         let mut reader = Reader::default();
-        reader.session = Some(session);
+        reader.documents.open(session);
         ready(&ctx, &mut reader);
         let size = egui::vec2(900.0, 600.0);
         let paint = |reader: &mut Reader| {
@@ -55,20 +55,20 @@ fn released_large_file_thumb_keeps_its_byte_position_when_line_index_finishes() 
                 (thumb.top() - expected).abs() < 0.1,
                 "松手后应停在全文的 {fraction}"
             );
-            let session = reader.session.as_ref().unwrap();
+            let session = reader.documents.display().unwrap();
             assert_eq!(session.view().unwrap().rows[0].text, marker);
             assert!(
                 session.viewport_bytes_read() < 1024 * 1024,
                 "拖动只需读取目标附近的视口"
             );
         };
-        assert!(!reader.session.as_ref().unwrap().progress().complete);
+        assert!(!reader.documents.display().unwrap().progress().complete);
         assert_position(&mut reader);
         resume.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             assert_position(&mut reader);
-            let session = reader.session.as_ref().unwrap();
+            let session = reader.documents.display().unwrap();
             if session.progress().complete && session.view().unwrap().first_line_number.is_some() {
                 break;
             }

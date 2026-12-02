@@ -51,14 +51,14 @@ fn save_as_refreshes_relative_images_in_both_markdown_views_and_restores_source_
         await_image_color(&ctx, &mut reader, second_color);
         assert!(reader.markdown.mode == mode);
         assert_eq!(
-            reader.session.as_ref().unwrap().path(),
+            reader.documents.display().unwrap().path(),
             Some(target.as_path())
         );
 
         let plain = destination.path().join("notes.txt");
         reader.save_as_with_dialog(&ctx, || Some(plain.clone()));
         let deadline = Instant::now() + Duration::from_secs(5);
-        while reader.session.as_ref().unwrap().path() != Some(plain.as_path()) {
+        while reader.documents.display().unwrap().path() != Some(plain.as_path()) {
             frame(&ctx, &mut reader, egui::RawInput::default());
             assert!(
                 Instant::now() < deadline,

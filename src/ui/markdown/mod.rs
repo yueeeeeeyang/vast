@@ -190,7 +190,9 @@ impl Reader {
 
     /// 阅读和分栏均按需读取，菜单覆盖正文、链接、图片及文末留白。
     fn markdown_preview(&mut self, ui: &mut Ui, bounds: Rect) {
-        let Some(session) = &self.session else { return };
+        let Some(session) = self.documents.display() else {
+            return;
+        };
         let mut preview = ui.new_child(
             UiBuilder::new()
                 .id_salt(("Markdown 预览", session.path()))
@@ -254,7 +256,7 @@ mod tests {
             ],
         );
         frame(&mut reader, vec![egui::Event::Text("文本".into())]);
-        assert_eq!(reader.session.as_ref().unwrap().length(), Some(0));
+        assert_eq!(reader.documents.display().unwrap().length(), Some(0));
     }
 
     #[test]

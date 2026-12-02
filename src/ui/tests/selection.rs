@@ -24,7 +24,10 @@ fn open(contents: &str, read_only: bool) -> (tempfile::NamedTempFile, egui::Cont
         file.write_all(b"\n\xff").unwrap();
     }
     let (ctx, reader) = open_path(file.path());
-    assert_eq!(reader.session.as_ref().unwrap().is_editable(), !read_only);
+    assert_eq!(
+        reader.documents.display().unwrap().is_editable(),
+        !read_only
+    );
     (file, ctx, reader)
 }
 
@@ -55,8 +58,8 @@ fn wait_for(ctx: &egui::Context, reader: &mut Reader, condition: impl Fn(&Reader
             "等待选区或视口更新超时，选区 {:?}，视口 {:?}，提示 {:?}",
             reader.editor.cursor.selection(),
             reader
-                .session
-                .as_ref()
+                .documents
+                .display()
                 .and_then(Session::view)
                 .map(|v| (v.anchor, v.horizontal_offset)),
             reader.notice
@@ -156,7 +159,7 @@ fn find_shortcut_with_no_selection_opens_an_empty_editable_query() {
             .any(|(label, _)| label == "Find")
     );
     assert_eq!(
-        reader.session.as_ref().unwrap().search_status(),
+        reader.documents.display().unwrap().search_status(),
         vast::SearchStatus::Idle
     );
     find_input(&ctx, &mut reader, vec![Event::Text("editable".into())]);
@@ -196,7 +199,7 @@ fn word_and_line_clicks_select_the_same_document_bytes_in_both_modes() {
                     Event::Cut,
                 ],
             );
-            let session = reader.session.as_ref().unwrap();
+            let session = reader.documents.display().unwrap();
             assert_eq!(session.revision(), 0);
             assert_eq!(session.read_text(0..content.len() as u64).unwrap(), content);
 
@@ -215,8 +218,8 @@ fn word_and_line_clicks_select_the_same_document_bytes_in_both_modes() {
             );
             assert_eq!(
                 reader
-                    .session
-                    .as_ref()
+                    .documents
+                    .display()
                     .unwrap()
                     .read_bytes(start..start + 1)
                     .unwrap(),
@@ -227,7 +230,7 @@ fn word_and_line_clicks_select_the_same_document_bytes_in_both_modes() {
 }
 
 fn position(reader: &Reader) -> (u64, u64) {
-    let view = reader.session.as_ref().unwrap().view().unwrap();
+    let view = reader.documents.display().unwrap().view().unwrap();
     (view.anchor, view.horizontal_offset)
 }
 
@@ -299,7 +302,7 @@ fn held_drag_aligns_the_last_row_with_the_bottom_of_the_viewport() {
     );
     scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerMoved(below)]);
     wait_for(&ctx, &mut reader, |r| {
-        let session = r.session.as_ref().unwrap();
+        let session = r.documents.display().unwrap();
         let rows_left =
             session.line_count().unwrap() - session.view().unwrap().first_line_number.unwrap() + 1;
         (rows_left as f32 * row_height - r.displayed_inset - view_height).abs() < 0.01
@@ -307,7 +310,7 @@ fn held_drag_aligns_the_last_row_with_the_bottom_of_the_viewport() {
     let settled = (position(&reader), reader.displayed_inset);
     for _ in 0..12 {
         scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
-        assert!(!reader.session.as_ref().unwrap().is_loading());
+        assert!(!reader.documents.display().unwrap().is_loading());
         assert_eq!((position(&reader), reader.displayed_inset), settled);
     }
 }
@@ -330,8 +333,8 @@ fn gutter_clicks_leave_the_view_and_selection_in_place_and_wheel_still_scrolls()
         let focus = ctx.memory(|m| m.focused()).expect("正文应已获得焦点");
         assert_eq!(
             reader
-                .session
-                .as_ref()
+                .documents
+                .display()
                 .unwrap()
                 .read_text(selected.clone())
                 .unwrap(),
@@ -424,7 +427,7 @@ fn holding_and_reversing_a_vertical_drag_scrolls_and_extends_in_both_modes() {
             (position(&reader), reader.editor.cursor.selection()),
             settled
         );
-        assert!(!reader.session.as_ref().unwrap().is_dirty());
+        assert!(!reader.documents.display().unwrap().is_dirty());
     }
 }
 
@@ -468,7 +471,7 @@ fn triple_click_after_a_far_jump_selects_a_full_line_at_its_u64_offset() {
     file.seek(SeekFrom::Start(start - 1)).unwrap();
     write!(file, "\n{row}\r\nend\n").unwrap();
     let (ctx, mut reader) = open_path(file.path());
-    assert!(!reader.session.as_ref().unwrap().is_editable());
+    assert!(!reader.documents.display().unwrap().is_editable());
     reader.navigate(Navigation::ScrollToByte(start + 7));
     ready(&ctx, &mut reader);
     let point = point_on_column(&ctx, &mut reader, row, 8.0);
@@ -509,10 +512,10 @@ fn an_immediate_edit_and_save_after_double_click_replace_the_whole_clipped_word(
         PointerButton::Primary,
     );
     wait_for(&ctx, &mut reader, |r| {
-        let session = r.session.as_ref().unwrap();
+        let session = r.documents.display().unwrap();
         session.revision() > 0 && !session.is_dirty()
     });
-    let session = reader.session.as_ref().unwrap();
+    let session = reader.documents.display().unwrap();
     let length = session.length().unwrap();
     assert_eq!(session.read_text(0..length).unwrap(), "left X right\n");
     assert_eq!(
@@ -524,7 +527,7 @@ fn an_immediate_edit_and_save_after_double_click_replace_the_whole_clipped_word(
         &mut reader,
         vec![key_event(Key::Z, Modifiers::COMMAND)],
     );
-    let session = reader.session.as_ref().unwrap();
+    let session = reader.documents.display().unwrap();
     assert!(session.is_dirty());
     assert_eq!(
         session.read_text(0..session.length().unwrap()).unwrap(),
@@ -596,7 +599,7 @@ fn oversized_copy_keeps_the_clipboard_and_starts_no_background_read() {
         let mut reader = Reader::default();
         reader.load_file(&ctx, file.path().to_owned(), Some(encoding));
         ready(&ctx, &mut reader);
-        assert!(!reader.session.as_ref().unwrap().is_editable());
+        assert!(!reader.documents.display().unwrap().is_editable());
         reader.editor.cursor.place(0, false);
         reader.editor.cursor.place(length, true);
         reader.editor.active = true;

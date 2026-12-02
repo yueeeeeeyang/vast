@@ -79,7 +79,7 @@ fn sample(
 
 /// 截止于接受导航结果并将其转为 CPU 绘制网格；计入滚轮的输入帧。
 fn draw_result(ctx: &egui::Context, reader: &mut Reader) {
-    let session = reader.session.as_mut().unwrap();
+    let session = reader.documents.display_mut().unwrap();
     let start = Instant::now();
     while session.is_loading() {
         session.poll();
@@ -124,7 +124,7 @@ fn opens_bomless_files_with_ascii_headers_and_decodes_distant_rows() {
         let ctx = egui::Context::default();
         let mut reader = Reader::new(&ctx, Some(file.path().to_owned()));
         ready(&ctx, &mut reader);
-        let session = reader.session.as_ref().unwrap();
+        let session = reader.documents.display().unwrap();
         let format = session.file_format().unwrap();
         assert_eq!(format.encoding, encoding);
         assert!(!format.has_bom && !session.is_editable());
@@ -133,7 +133,7 @@ fn opens_bomless_files_with_ascii_headers_and_decodes_distant_rows() {
         let at = target(length, 99);
         reader.navigate(Navigation::ScrollToByte(at + 1));
         draw_result(&ctx, &mut reader);
-        let session = reader.session.as_ref().unwrap();
+        let session = reader.documents.display().unwrap();
         let view = session.view().unwrap();
         assert_eq!(view.anchor, at);
         assert!(view.rows[0].text.starts_with(&prefix));
@@ -176,7 +176,7 @@ fn measure_navigation(encodings: &[TextEncoding]) {
             let mut reader = Reader::new(&ctx, Some(file.path().to_owned()));
             ready(&ctx, &mut reader);
             let first = start.elapsed();
-            let session = reader.session.as_mut().unwrap();
+            let session = reader.documents.display_mut().unwrap();
             assert_eq!(session.file_format().unwrap().encoding, encoding);
             assert_eq!(session.length(), Some(length));
             let scan_start = Instant::now();
@@ -195,7 +195,7 @@ fn measure_navigation(encodings: &[TextEncoding]) {
             }
             let mut wheels = Vec::new();
             for step in 0..128 {
-                let before = reader.session.as_ref().unwrap().view().unwrap().anchor;
+                let before = reader.documents.display().unwrap().view().unwrap().anchor;
                 let down = step / 32 % 2 == 0;
                 let start = Instant::now();
                 frame(
@@ -205,7 +205,7 @@ fn measure_navigation(encodings: &[TextEncoding]) {
                 );
                 draw_result(&ctx, &mut reader);
                 wheels.push(start.elapsed());
-                let after = reader.session.as_ref().unwrap().view().unwrap().anchor;
+                let after = reader.documents.display().unwrap().view().unwrap().anchor;
                 assert!(if down { after > before } else { after < before });
             }
             wheels.sort_unstable();
@@ -216,11 +216,11 @@ fn measure_navigation(encodings: &[TextEncoding]) {
                 reader.navigate(Navigation::ScrollToByte(at + 1));
                 draw_result(&ctx, &mut reader);
                 jumps.push(start.elapsed());
-                let view = reader.session.as_ref().unwrap().view().unwrap();
+                let view = reader.documents.display().unwrap().view().unwrap();
                 assert_eq!(view.anchor, at);
                 assert!(view.rows[0].text.starts_with(&row_prefix));
             }
-            let session = reader.session.as_mut().unwrap();
+            let session = reader.documents.display_mut().unwrap();
             let full = if sparse {
                 assert!(matches!(
                     session.search_status(),

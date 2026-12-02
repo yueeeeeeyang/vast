@@ -67,7 +67,7 @@ fn choose_close(ctx: &egui::Context, reader: &mut Reader, point: Pos2) {
 }
 
 fn active_text(reader: &Reader) -> String {
-    let session = reader.session.as_ref().unwrap();
+    let session = reader.documents.display().unwrap();
     session.read_text(0..session.length().unwrap()).unwrap()
 }
 
@@ -101,7 +101,10 @@ fn dropped_file_and_nested_menu_across_divider_target_the_correct_document() {
         },
     );
     ready(&ctx, &mut reader);
-    assert_eq!(reader.session.as_ref().unwrap().path(), Some(other.path()));
+    assert_eq!(
+        reader.documents.display().unwrap().path(),
+        Some(other.path())
+    );
     assert_eq!(active_text(&reader), "另一文件");
 
     // 从左上窗格的右边缘展开菜单，让子菜单覆盖右侧文档，再向下新建窗格。
@@ -154,7 +157,7 @@ fn close_split_protects_a_dirty_draft_and_expands_the_surviving_document() {
     click(&ctx, &mut reader, top, PointerButton::Primary);
     assert_eq!(active_text(&reader), "保留");
     assert_eq!(
-        reader.session.as_ref().unwrap().path(),
+        reader.documents.display().unwrap().path(),
         Some(original.path())
     );
     choose_close(&ctx, &mut reader, top);
@@ -217,7 +220,7 @@ fn one_full_width_status_bar_follows_focus_and_is_outside_the_split_area() {
     assert_status(&mut reader, filename);
 }
 
-fn window_close_is_intercepted(ctx: &egui::Context, reader: &mut Reader) -> bool {
+pub(super) fn window_close_is_intercepted(ctx: &egui::Context, reader: &mut Reader) -> bool {
     let mut input = egui::RawInput {
         screen_rect: Some(ctx.content_rect()),
         ..Default::default()
@@ -250,7 +253,10 @@ fn native_close_during_a_pending_open_preserves_the_document_decision() {
     let discard = label_position(&ctx, &mut reader, "Discard Changes");
     click(&ctx, &mut reader, discard, PointerButton::Primary);
     ready(&ctx, &mut reader);
-    assert_eq!(reader.session.as_ref().unwrap().path(), Some(target.path()));
+    assert_eq!(
+        reader.documents.display().unwrap().path(),
+        Some(target.path())
+    );
     assert_eq!(active_text(&reader), "所选文档");
     assert!(!window_close_is_intercepted(&ctx, &mut reader));
 }
@@ -596,8 +602,8 @@ fn terminal_menu_keeps_a_dirty_document_until_confirmed_and_uses_its_directory()
     ready(&ctx, &mut workspace);
     let at = egui::pos2(80.0, 50.0);
     workspace
-        .session
-        .as_mut()
+        .documents
+        .display_mut()
         .unwrap()
         .replace(0..0, "编辑")
         .unwrap();
@@ -675,7 +681,7 @@ fn failed_terminal_start_leaves_the_current_document_available() {
     ready(&ctx, &mut workspace);
     workspace.start_terminal(&ctx, directory.path().join("已移除的目录"));
     assert_eq!(
-        workspace.session.as_ref().unwrap().path(),
+        workspace.documents.display().unwrap().path(),
         Some(path.as_path())
     );
     assert_eq!(active_text(&workspace), "正文");

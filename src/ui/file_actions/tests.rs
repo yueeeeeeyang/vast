@@ -22,8 +22,8 @@ fn opening_in_a_new_window_preserves_the_draft_while_replacing_it_requires_confi
     fs::write(&path, "其他文件").unwrap();
     let mut pane = Reader::default();
     pane.start_untitled(&ctx);
-    pane.session
-        .as_mut()
+    pane.documents
+        .display_mut()
         .unwrap()
         .replace(0..0, "草稿")
         .unwrap();
@@ -41,7 +41,7 @@ fn opening_in_a_new_window_preserves_the_draft_while_replacing_it_requires_confi
         panic!("在当前窗格打开文件时不能启动新窗口")
     });
     assert!(matches!(&pane.files.pending, Some(Departure::Open(next)) if next == &path));
-    let draft = pane.session.as_ref().unwrap();
+    let draft = pane.documents.display().unwrap();
     assert!(draft.path().is_none() && draft.is_dirty());
     assert_eq!(draft.read_text(0..draft.length().unwrap()).unwrap(), "草稿");
 }
@@ -54,7 +54,7 @@ fn cancelling_the_picker_or_failing_to_launch_keeps_the_current_document() {
     for target in [OpenTarget::CurrentWindow, OpenTarget::NewWindow] {
         pane.open_chosen_file(&ctx, target, None, |_| panic!("取消选取后不能启动窗口"));
         assert!(pane.notice.is_none() && !pane.files.has_dialog());
-        assert_eq!(pane.session.as_ref().unwrap().path(), Some(file.path()));
+        assert_eq!(pane.documents.display().unwrap().path(), Some(file.path()));
     }
     let path = Path::new("另一个文档.txt");
     pane.open_chosen_file(&ctx, OpenTarget::NewWindow, Some(path.into()), |_| {
@@ -64,7 +64,7 @@ fn cancelling_the_picker_or_failing_to_launch_keeps_the_current_document() {
         pane.notice.as_deref(),
         Some("无法在新窗口打开 另一个文档.txt：启动失败")
     );
-    assert_eq!(pane.session.as_ref().unwrap().path(), Some(file.path()));
+    assert_eq!(pane.documents.display().unwrap().path(), Some(file.path()));
     assert!(!pane.files.has_dialog());
 }
 
@@ -76,8 +76,8 @@ fn pane_closes_only_after_save_and_encoded_copy_have_finished() {
     let copy = directory.path().join("副本.txt");
     let mut pane = Reader::default();
     pane.start_untitled(&ctx);
-    pane.session
-        .as_mut()
+    pane.documents
+        .display_mut()
         .unwrap()
         .replace(0..0, "正文")
         .unwrap();
@@ -101,8 +101,8 @@ fn failed_save_and_cancelled_path_leave_the_pane_open_with_its_draft() {
     let directory = tempfile::tempdir().unwrap();
     let mut pane = Reader::default();
     pane.start_untitled(&ctx);
-    pane.session
-        .as_mut()
+    pane.documents
+        .display_mut()
         .unwrap()
         .replace(0..0, "草稿")
         .unwrap();
@@ -115,7 +115,7 @@ fn failed_save_and_cancelled_path_leave_the_pane_open_with_its_draft() {
     pane.save_with_dialog(&ctx, || None);
     assert!(!pane.files.has_dialog());
     assert_eq!(pane.files.take_close_decision(), Some(false));
-    let session = pane.session.as_ref().unwrap();
+    let session = pane.documents.display().unwrap();
     assert!(session.is_dirty());
     assert_eq!(
         session.read_text(0..session.length().unwrap()).unwrap(),
@@ -138,10 +138,10 @@ fn terminal_uses_the_source_directory_and_waits_for_saving_an_untitled_draft() {
         pane.pane_command.take(),
         Some(PaneCommand::OpenTerminal)
     ));
-    assert!(pane.session.as_ref().unwrap().path().is_none());
+    assert!(pane.documents.display().unwrap().path().is_none());
 
-    pane.session
-        .as_mut()
+    pane.documents
+        .display_mut()
         .unwrap()
         .replace(0..0, "草稿")
         .unwrap();
@@ -153,7 +153,7 @@ fn terminal_uses_the_source_directory_and_waits_for_saving_an_untitled_draft() {
     assert!(pane.files.failure.is_some() && pane.pane_command.is_none());
     pane.save_with_dialog(&ctx, || None);
     assert!(!pane.files.has_dialog() && pane.pane_command.is_none());
-    assert!(pane.session.as_ref().unwrap().is_dirty());
+    assert!(pane.documents.display().unwrap().is_dirty());
 
     let folder = directory.path().join("带 空格与'引号的目录");
     fs::create_dir(&folder).unwrap();
@@ -181,7 +181,7 @@ fn failed_encoded_copy_keeps_terminal_request_pending_and_the_document_open() {
     // 等工作线程完成再请求离开，稳定覆盖副本写入失败与取消请求相遇的情形。
     pane.copy_job = Some(
         vast::TranscodeTask::start(
-            pane.session.as_ref().unwrap(),
+            pane.documents.display().unwrap(),
             directory.path().join("缺少目录/副本.txt"),
             vast::TextEncoding::Utf16Le,
             true,
@@ -197,5 +197,5 @@ fn failed_encoded_copy_keeps_terminal_request_pending_and_the_document_open() {
     assert!(pane.files.has_dialog() && pane.pane_command.is_none());
     pane.files.cancel_departure();
     assert!(!pane.files.has_dialog() && pane.pane_command.is_none());
-    assert!(pane.session.is_some());
+    assert!(pane.documents.display().is_some());
 }

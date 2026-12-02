@@ -5,15 +5,75 @@ use eframe::egui;
 use std::{mem, path::Path};
 use vast::{JsonFormatTask, Session};
 
-pub(super) struct SourceView {
-    pub(super) session: Session,
-    editor: Editor,
+/// 没有打开文档时两个入口均为空。原文始终由打开的文档持有，不随排版切换而交换会话。
+#[derive(Default)]
+pub(super) struct DocumentSessions {
+    current: Option<OpenDocument>,
+}
+
+struct OpenDocument {
+    source: Session,
+    view: DocumentView,
+}
+
+enum DocumentView {
+    Source,
+    FormattedJson(Box<FormattedJson>),
+}
+
+struct FormattedJson {
+    display: Session,
+    source_editor: Editor,
+}
+
+impl DocumentSessions {
+    pub(super) fn open(&mut self, source: Session) {
+        self.current = Some(OpenDocument {
+            source,
+            view: DocumentView::Source,
+        });
+    }
+
+    pub(super) fn close(&mut self) {
+        self.current = None;
+    }
+
+    /// 文件名、编码和保存都属于原文，即使窗格正在显示排版结果。
+    pub(super) fn source(&self) -> Option<&Session> {
+        self.current.as_ref().map(|document| &document.source)
+    }
+
+    pub(super) fn source_mut(&mut self) -> Option<&mut Session> {
+        self.current.as_mut().map(|document| &mut document.source)
+    }
+
+    /// 绘制、查找与导航使用同一份显示文本的字节坐标。
+    pub(super) fn display(&self) -> Option<&Session> {
+        let document = self.current.as_ref()?;
+        Some(match &document.view {
+            DocumentView::Source => &document.source,
+            DocumentView::FormattedJson(preview) => &preview.display,
+        })
+    }
+
+    pub(super) fn display_mut(&mut self) -> Option<&mut Session> {
+        let document = self.current.as_mut()?;
+        Some(match &mut document.view {
+            DocumentView::Source => &mut document.source,
+            DocumentView::FormattedJson(preview) => &mut preview.display,
+        })
+    }
+
+    pub(super) fn is_formatted_json(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|document| matches!(document.view, DocumentView::FormattedJson(_)))
+    }
 }
 
 pub(super) struct JsonView {
     enabled: bool,
     pub(super) task: Option<JsonFormatTask>,
-    pub(super) source: Option<SourceView>,
 }
 
 impl Default for JsonView {
@@ -21,7 +81,6 @@ impl Default for JsonView {
         Self {
             enabled: true,
             task: None,
-            source: None,
         }
     }
 }
@@ -32,17 +91,8 @@ pub(super) fn has_json_extension(path: Option<&Path>) -> bool {
 }
 
 impl Reader {
-    /// 文件操作与窗口标题使用原文，包括进入预览前尚未保存的编辑。
-    pub(super) fn source_session(&self) -> Option<&Session> {
-        self.json
-            .source
-            .as_ref()
-            .map(|source| &source.session)
-            .or(self.session.as_ref())
-    }
-
     pub(super) fn is_json_file(&self) -> bool {
-        has_json_extension(self.source_session().and_then(Session::path))
+        has_json_extension(self.documents.source().and_then(Session::path))
     }
 
     pub(super) fn json_menu(&mut self, ui: &mut egui::Ui) {
@@ -59,19 +109,26 @@ impl Reader {
     /// 退出预览时恢复原光标、选区和撤销历史，同时保留窗口内刚选的显示设置。
     fn restore_json_source(&mut self, ctx: &egui::Context) {
         self.json.task = None;
-        if let Some(mut source) = self.json.source.take() {
-            self.reset_viewport(ctx);
-            if let Some(preview) = &self.session {
-                source
-                    .session
-                    .set_highlight_enabled(preview.is_highlight_enabled());
-            }
-            source.session.set_word_wrap(self.word_wrap);
-            self.session = Some(source.session);
-            self.editor = source.editor;
-            self.focus_editor_on_load = true;
-            ctx.request_repaint();
-        }
+        let Some(OpenDocument {
+            source,
+            view: DocumentView::FormattedJson(preview),
+        }) = self.documents.current.as_mut()
+        else {
+            return;
+        };
+        source.set_highlight_enabled(preview.display.is_highlight_enabled());
+        source.set_word_wrap(self.word_wrap);
+        let editor = mem::take(&mut preview.source_editor);
+        // 清理查找时显示入口仍指向预览，取消操作不会提交给原文会话。
+        self.reset_viewport(ctx);
+        self.documents
+            .current
+            .as_mut()
+            .expect("重置导航保留当前文档")
+            .view = DocumentView::Source;
+        self.editor = editor;
+        self.focus_editor_on_load = true;
+        ctx.request_repaint();
     }
 
     /// 另存后重新绑定真实文件，首次获得 JSON 文件名时使用默认显示方式。
@@ -94,17 +151,18 @@ impl Reader {
         if !self.json.enabled || self.files.has_dialog() {
             return;
         }
-        let Some(session) = self.session.as_ref() else {
+        let Some(document) = self.documents.current.as_ref() else {
             return;
         };
-        if self.json.source.is_some() {
-            if session.view().is_none()
-                && let Some(error) = session.error().map(str::to_owned)
+        if let DocumentView::FormattedJson(preview) = &document.view {
+            if preview.display.view().is_none()
+                && let Some(error) = preview.display.error().map(str::to_owned)
             {
                 self.json_failed(ctx, error);
             }
             return;
         }
+        let session = &document.source;
         if !has_json_extension(session.path()) || session.length().is_none() {
             return;
         }
@@ -130,14 +188,15 @@ impl Reader {
                     preview.set_highlight_enabled(session.is_highlight_enabled());
                     preview.set_word_wrap(self.word_wrap);
                     self.reset_viewport(ctx);
-                    let source = self
-                        .session
-                        .replace(preview)
-                        .expect("格式化任务有对应源文档");
-                    self.json.source = Some(SourceView {
-                        session: source,
-                        editor: mem::take(&mut self.editor),
-                    });
+                    let document = self
+                        .documents
+                        .current
+                        .as_mut()
+                        .expect("格式化任务持有对应的源文档");
+                    document.view = DocumentView::FormattedJson(Box::new(FormattedJson {
+                        display: preview,
+                        source_editor: mem::take(&mut self.editor),
+                    }));
                     self.focus_editor_on_load = true;
                     ctx.request_repaint();
                 }

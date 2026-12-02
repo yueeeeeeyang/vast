@@ -266,7 +266,7 @@ fn uncovered_edges_select_text_and_the_gutter_keeps_the_column() {
         let selected = reader.editor.cursor.selection();
         assert_ne!(selected, previous);
         assert!(!selected.is_empty(), "滑块以外的正文应可拖选");
-        let view = reader.session.as_ref().unwrap().view().unwrap();
+        let view = reader.documents.display().unwrap().view().unwrap();
         assert_eq!(view.horizontal_offset, 40);
         assert_eq!(view.anchor, 0);
     }
@@ -288,7 +288,7 @@ fn overlapping_thumbs_keep_the_drag_on_the_axis_pressed() {
     );
     let selection = reader.editor.cursor.selection();
     assert!(!selection.is_empty());
-    let session = reader.session.as_ref().unwrap();
+    let session = reader.documents.display().unwrap();
     let last = session.line_count().unwrap();
     let maximum = session.view().unwrap().horizontal_max;
     reader.navigate(Navigation::ScrollToLine(last));
@@ -313,7 +313,7 @@ fn overlapping_thumbs_keep_the_drag_on_the_axis_pressed() {
     let end = horizontal.center() - egui::vec2(100.0, 120.0);
     drag_primary(&ctx, &mut reader, corner, end);
     ready(&ctx, &mut reader);
-    let view = reader.session.as_ref().unwrap().view().unwrap();
+    let view = reader.documents.display().unwrap().view().unwrap();
     assert!(view.first_line_number.unwrap() < last);
     assert_eq!(view.horizontal_offset, maximum);
     assert_eq!(reader.editor.cursor.selection(), selection);
@@ -341,7 +341,7 @@ fn overlapping_thumbs_keep_the_drag_on_the_axis_pressed() {
         vec![egui::Event::PointerMoved(end), button(end, false)],
     );
     ready(&ctx, &mut reader);
-    let view = reader.session.as_ref().unwrap().view().unwrap();
+    let view = reader.documents.display().unwrap().view().unwrap();
     assert!(view.horizontal_offset < maximum);
     assert_eq!(view.first_line_number, Some(last));
     assert_eq!(reader.editor.cursor.selection(), selection);
@@ -363,7 +363,7 @@ fn overlapping_thumbs_keep_the_drag_on_the_axis_pressed() {
     );
     assert_eq!(painted_thumb_areas(&released), [None; 2]);
     ready(&ctx, &mut reader);
-    let view = reader.session.as_ref().unwrap().view().unwrap();
+    let view = reader.documents.display().unwrap().view().unwrap();
     assert!(view.first_line_number.unwrap() < last);
     assert_eq!(view.horizontal_offset, maximum);
     assert_eq!(reader.editor.cursor.selection(), selection);

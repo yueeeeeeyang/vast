@@ -76,14 +76,14 @@ fn markdown_menu_switches_between_source_reading_and_live_split() {
             key_event(Key::Z, Modifiers::COMMAND),
         ],
     );
-    assert!(!reader.session.as_ref().unwrap().is_dirty());
+    assert!(!reader.documents.display().unwrap().is_dirty());
     menu_choice(&ctx, &mut reader, heading, SPLIT);
     let heading = await_label(&ctx, &mut reader, "Before");
     let left = await_label(&ctx, &mut reader, original);
     assert!(left.x < 450.0 && heading.x > 450.0);
     click(&ctx, &mut reader, heading, PointerButton::Primary);
     find_input(&ctx, &mut reader, vec![Event::Paste("忽略".into())]);
-    assert!(!reader.session.as_ref().unwrap().is_dirty());
+    assert!(!reader.documents.display().unwrap().is_dirty());
 
     click(&ctx, &mut reader, left, PointerButton::Primary);
     find_input(
@@ -95,7 +95,7 @@ fn markdown_menu_switches_between_source_reading_and_live_split() {
         ],
     );
     let updated = await_label(&ctx, &mut reader, "After");
-    assert!(updated.x > 450.0 && reader.session.as_ref().unwrap().is_dirty());
+    assert!(updated.x > 450.0 && reader.documents.display().unwrap().is_dirty());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     menu_choice(&ctx, &mut reader, updated, READING);
     let heading = await_label(&ctx, &mut reader, "After");
@@ -121,8 +121,8 @@ fn markdown_modes_are_local_to_the_open_file_and_independent_of_highlighting() {
     reader.open(&ctx, path.clone());
     ready(&ctx, &mut reader);
     reader
-        .session
-        .as_mut()
+        .documents
+        .display_mut()
         .unwrap()
         .set_highlight_enabled(false);
     menu_choice(&ctx, &mut reader, egui::pos2(100.0, 50.0), READING);

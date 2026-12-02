@@ -19,7 +19,8 @@ impl Reader {
         format: Option<FileFormat>,
     ) -> Option<&'static str> {
         let Some(source) = self
-            .source_session()
+            .documents
+            .source()
             .filter(|session| session.path().is_some())
         else {
             return Some("请先保存文件，再选择编码重新打开。");
@@ -46,7 +47,7 @@ impl Reader {
         ui: &mut egui::Ui,
         format: Option<FileFormat>,
     ) {
-        let Some(path) = self.source_session().and_then(Session::path) else {
+        let Some(path) = self.documents.source().and_then(Session::path) else {
             return;
         };
         for encoding in ENCODINGS {
@@ -64,7 +65,7 @@ impl Reader {
     }
 
     pub(in crate::ui) fn encoding_menu(&mut self, ui: &mut egui::Ui) {
-        let Some(session) = self.source_session() else {
+        let Some(session) = self.documents.source() else {
             return;
         };
         let format = session.file_format();
@@ -106,7 +107,8 @@ impl Reader {
         ui.close();
         let mut dialog = rfd::FileDialog::new().set_title("Save Encoded Copy to a New File");
         if let Some(parent) = self
-            .source_session()
+            .documents
+            .source()
             .and_then(Session::path)
             .and_then(Path::parent)
         {
@@ -124,7 +126,7 @@ impl Reader {
         encoding: TextEncoding,
         bom: bool,
     ) {
-        let Some(session) = self.source_session() else {
+        let Some(session) = self.documents.source() else {
             return;
         };
         let repaint = ctx.clone();

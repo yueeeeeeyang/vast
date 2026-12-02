@@ -211,7 +211,16 @@ fn window_menu_toggles_wrapping_without_editing_the_file() {
     let mut reader = Reader::new(&ctx, Some(file.path().into()));
     ready(&ctx, &mut reader);
     assert!(!reader.word_wrap);
-    let rows = |reader: &Reader| reader.session.as_ref().unwrap().view().unwrap().rows.len();
+    let rows = |reader: &Reader| {
+        reader
+            .documents
+            .display()
+            .unwrap()
+            .view()
+            .unwrap()
+            .rows
+            .len()
+    };
     assert_eq!(rows(&reader), 1);
 
     for enabled in [true, false] {
@@ -226,7 +235,7 @@ fn window_menu_toggles_wrapping_without_editing_the_file() {
         let (_, wrap) = menu.iter().find(|(label, _)| label == "Word Wrap").unwrap();
         click(&ctx, &mut reader, *wrap, egui::PointerButton::Primary);
         ready(&ctx, &mut reader);
-        let session = reader.session.as_ref().unwrap();
+        let session = reader.documents.display().unwrap();
         assert_eq!(reader.word_wrap, enabled);
         assert_eq!(session.word_wrap(), enabled);
         assert_eq!(rows(&reader) > 1, enabled);

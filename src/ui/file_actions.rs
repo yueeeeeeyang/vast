@@ -136,13 +136,14 @@ impl Reader {
 
     /// 未写盘的空白文档也允许首次保存，离开未编辑过的空白文档则直接放行。
     pub(super) fn document_needs_save(&self) -> bool {
-        self.source_session()
+        self.documents
+            .source()
             .is_some_and(|session| session.path().is_none() || session.is_dirty())
     }
 
     /// 已打开的只读文件也可以另存；同一文档每次只允许一个保存任务。
     pub(super) fn can_save_as(&self) -> bool {
-        self.files.task.is_none() && self.source_session().and_then(Session::length).is_some()
+        self.files.task.is_none() && self.documents.source().and_then(Session::length).is_some()
     }
 
     /// 请求打开文件时保留当前会话，直到未保存内容得到明确处置。
@@ -157,7 +158,7 @@ impl Reader {
 
     /// 终端使用源文件所在目录，未命名草稿使用用户主目录；无法取得绝对目录时返回错误。
     pub(super) fn terminal_directory(&self) -> io::Result<PathBuf> {
-        let directory = match self.source_session().and_then(Session::path) {
+        let directory = match self.documents.source().and_then(Session::path) {
             Some(path) => path.parent().map(Path::to_owned).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "无法确定文档所在目录")
             })?,
@@ -180,7 +181,7 @@ impl Reader {
     /// 编码副本属于窗格，普通文件切换允许其继续写入；移除窗格则必须先等其结束。
     fn departure_blocked(&self, target: &Departure) -> bool {
         self.files.task.is_some()
-            || self.source_session().is_some_and(Session::is_dirty)
+            || self.documents.source().is_some_and(Session::is_dirty)
             || (target.closes_editor() && self.copy_job.is_some())
     }
 
@@ -223,7 +224,7 @@ impl Reader {
         ctx: &egui::Context,
         choose_path: impl FnOnce() -> Option<PathBuf>,
     ) {
-        let Some(session) = self.source_session() else {
+        let Some(session) = self.documents.source() else {
             return;
         };
         if self.files.task.is_some() {
@@ -240,7 +241,7 @@ impl Reader {
     }
 
     pub(super) fn save_as(&mut self, ctx: &egui::Context) {
-        let path = self.source_session().and_then(suggested_save_path);
+        let path = self.documents.source().and_then(suggested_save_path);
         self.save_as_with_dialog(ctx, || choose_save_path(path.as_deref()));
     }
 
@@ -263,7 +264,7 @@ impl Reader {
 
     /// 原位保存和另存共用完成通知与错误处理；记录旧路径以便成功后刷新依赖文件位置的视图。
     fn start_save(&mut self, ctx: &egui::Context, target: Option<PathBuf>) {
-        let Some(session) = self.source_session() else {
+        let Some(session) = self.documents.source() else {
             return;
         };
         let repaint = ctx.clone();
@@ -299,12 +300,7 @@ impl Reader {
     /// 每个窗格都回收自己的后台结果；文档写入与转码清理均完成后才允许关闭。
     pub(super) fn poll_file_tasks(&mut self, ctx: &egui::Context) {
         self.poll_copy();
-        let source = self
-            .json
-            .source
-            .as_mut()
-            .map(|source| &mut source.session)
-            .or(self.session.as_mut());
+        let source = self.documents.source_mut();
         if let (Some(pending), Some(session)) = (&self.files.task, source)
             && let Some(result) = pending.task.poll(session)
         {
@@ -341,7 +337,7 @@ impl Reader {
 
     /// 打开结果就绪或文档离开、回到已保存版本时，才向原生窗口发送新标题。
     pub(super) fn update_title(&mut self, ctx: &egui::Context) {
-        let Some(session) = self.source_session() else {
+        let Some(session) = self.documents.source() else {
             return;
         };
         let path = session.path();
@@ -376,7 +372,7 @@ impl Reader {
         let busy = self.files.task.is_some() || cancelling_copy;
         // 即使空白草稿的首次保存失败，离开确认也应允许重试该次保存。
         let needs_save = self.document_needs_save();
-        let filename = filename(self.source_session().and_then(Session::path));
+        let filename = filename(self.documents.source().and_then(Session::path));
         let mut save = false;
         let mut discard = false;
         let mut cancel = false;

@@ -52,10 +52,10 @@ fn formatted_json_is_a_display_choice_and_save_as_writes_the_original_bytes() {
     let mut reader = Reader::new(&ctx, Some(path.clone()));
     let row = markdown_modes::await_label(&ctx, &mut reader, r#"  "z": ["#);
     assert!(row.y < markdown_modes::await_label(&ctx, &mut reader, "    2,").y);
-    assert!(!reader.session.as_ref().unwrap().is_editable());
+    assert!(!reader.documents.display().unwrap().is_editable());
     click(&ctx, &mut reader, row, PointerButton::Primary);
     find_input(&ctx, &mut reader, vec![Event::Paste("test".into())]);
-    assert!(!reader.source_session().unwrap().is_dirty());
+    assert!(!reader.documents.source().unwrap().is_dirty());
     let labels = painted_text(&ctx, &mut reader);
     assert!(
         labels
@@ -65,7 +65,7 @@ fn formatted_json_is_a_display_choice_and_save_as_writes_the_original_bytes() {
     assert!(labels.iter().all(|(label, _)| label != original));
     toggle_format(&ctx, &mut reader, true);
     let source = markdown_modes::await_label(&ctx, &mut reader, original);
-    assert!(!reader.session.as_ref().unwrap().is_dirty());
+    assert!(!reader.documents.display().unwrap().is_dirty());
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
 
     let edited = r#"{"b":2,"a":1}"#;
@@ -81,7 +81,7 @@ fn formatted_json_is_a_display_choice_and_save_as_writes_the_original_bytes() {
     markdown_modes::await_label(&ctx, &mut reader, edited);
     toggle_format(&ctx, &mut reader, false);
     markdown_modes::await_label(&ctx, &mut reader, r#"  "b": 2,"#);
-    assert!(reader.source_session().unwrap().is_dirty());
+    assert!(reader.documents.source().unwrap().is_dirty());
     reader.open(&ctx, dir.path().join("其他.txt"));
     let cancel = markdown_modes::await_label(&ctx, &mut reader, "Cancel");
     assert!(reader.files.has_dialog());
@@ -223,8 +223,8 @@ fn saving_from_formatted_utf16_json_keeps_source_encoding_bom_and_crlf() {
     markdown_modes::await_label(&ctx, &mut reader, r#""n":1"#);
     let at = original.split_once('1').unwrap().0.encode_utf16().count() as u64 * 2;
     reader
-        .session
-        .as_mut()
+        .documents
+        .display_mut()
         .unwrap()
         .replace(at..at + 2, "2")
         .unwrap();
@@ -237,7 +237,7 @@ fn saving_from_formatted_utf16_json_keeps_source_encoding_bom_and_crlf() {
         vec![key_event(Key::S, Modifiers::COMMAND)],
     );
     let deadline = Instant::now() + Duration::from_secs(5);
-    while reader.source_session().unwrap().is_dirty() {
+    while reader.documents.source().unwrap().is_dirty() {
         painted_text(&ctx, &mut reader);
         assert!(
             Instant::now() < deadline,
@@ -247,4 +247,114 @@ fn saving_from_formatted_utf16_json_keeps_source_encoding_bom_and_crlf() {
         thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(fs::read(path).unwrap(), utf16(&original.replace('1', "2")));
+}
+
+/// 在源码编辑区产生真实撤销记录，随后由测试切回格式化视图。
+fn replace_json_source(ctx: &egui::Context, window: &mut Reader, original: &str, updated: &str) {
+    markdown_modes::await_label(ctx, window, "JSON 预览");
+    toggle_format(ctx, window, true);
+    let source = markdown_modes::await_label(ctx, window, original);
+    click(ctx, window, source, PointerButton::Primary);
+    find_input(
+        ctx,
+        window,
+        vec![
+            key_event(Key::A, Modifiers::COMMAND),
+            Event::Paste(updated.into()),
+        ],
+    );
+    markdown_modes::await_label(ctx, window, updated);
+}
+
+#[test]
+fn leaving_json_preview_restores_source_selection_direction_undo_and_display_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("selection.json");
+    let original = r#"{"value":"old"}"#;
+    let edited = r#"{"value":"updated"}"#;
+    fs::write(&path, original).unwrap();
+    let ctx = egui::Context::default();
+    let mut window = Reader::new(&ctx, Some(path));
+    replace_json_source(&ctx, &mut window, original, edited);
+    find_input(
+        &ctx,
+        &mut window,
+        vec![key_event(Key::ArrowLeft, Modifiers::SHIFT); 3],
+    );
+    let cursor = window.editor.cursor.clone();
+    assert_eq!(
+        (cursor.anchor, cursor.head),
+        (edited.len() as u64, edited.len() as u64 - 3)
+    );
+
+    toggle_format(&ctx, &mut window, false);
+    let preview = markdown_modes::await_label(&ctx, &mut window, r#"  "value": "updated""#);
+    let cell = ctx.fonts_mut(|fonts| fonts.glyph_width(&editor_font(), '0'));
+    drag_primary(
+        &ctx,
+        &mut window,
+        preview - egui::vec2(cell * 3.0, 0.0),
+        preview + egui::vec2(cell * 2.0, 0.0),
+    );
+    let display_selection = window.editor.cursor.selection();
+    assert!(!display_selection.is_empty());
+    assert_ne!(display_selection, cursor.selection());
+    let previous_highlighting = window.documents.display().unwrap().is_highlight_enabled();
+    for (label, point) in [
+        ("Word Wrap", egui::pos2(330.0, 170.0)),
+        ("Syntax Highlighting", egui::pos2(550.0, 170.0)),
+    ] {
+        click(&ctx, &mut window, point, PointerButton::Secondary);
+        let toggle = markdown_modes::await_label(&ctx, &mut window, label);
+        click(&ctx, &mut window, toggle, PointerButton::Primary);
+        frame(&ctx, &mut window, Default::default());
+    }
+    toggle_format(&ctx, &mut window, true);
+    markdown_modes::await_label(&ctx, &mut window, edited);
+    assert_eq!(
+        (window.editor.cursor.anchor, window.editor.cursor.head),
+        (cursor.anchor, cursor.head)
+    );
+    let source = window.documents.source().unwrap();
+    assert!(source.word_wrap());
+    assert_ne!(source.is_highlight_enabled(), previous_highlighting);
+    find_input(
+        &ctx,
+        &mut window,
+        vec![key_event(Key::Z, Modifiers::COMMAND)],
+    );
+    markdown_modes::await_label(&ctx, &mut window, original);
+    assert!(!window.documents.source().unwrap().is_dirty());
+}
+
+#[test]
+fn native_window_close_saves_unformatted_source_after_cancelled_close_in_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("close.json");
+    let original = r#"{"n":1}"#;
+    let edited = r#"{"n":2,"extra":true}"#;
+    fs::write(&path, original).unwrap();
+    let ctx = egui::Context::default();
+    let mut window = Reader::new(&ctx, Some(path.clone()));
+    replace_json_source(&ctx, &mut window, original, edited);
+    toggle_format(&ctx, &mut window, false);
+    markdown_modes::await_label(&ctx, &mut window, r#"  "extra": true"#);
+    assert!(splits::window_close_is_intercepted(&ctx, &mut window));
+    let cancel = markdown_modes::await_label(&ctx, &mut window, "Cancel");
+    click(&ctx, &mut window, cancel, PointerButton::Primary);
+    assert!(window.documents.is_formatted_json());
+    assert!(window.documents.source().unwrap().is_dirty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+    assert!(splits::window_close_is_intercepted(&ctx, &mut window));
+    let save = markdown_modes::await_label(&ctx, &mut window, "Save");
+    click(&ctx, &mut window, save, PointerButton::Primary);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while window.files.has_dialog() || window.documents.source().unwrap().is_dirty() {
+        assert!(Instant::now() < deadline, "关闭前未完成原文保存");
+        frame(&ctx, &mut window, Default::default());
+        thread::yield_now();
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+    assert!(!splits::window_close_is_intercepted(&ctx, &mut window));
 }

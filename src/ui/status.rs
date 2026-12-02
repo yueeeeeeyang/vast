@@ -202,10 +202,10 @@ pub(super) fn terminal_bar(ui: &mut Ui, bar: Rect, terminal: &super::terminal::T
 impl Reader {
     /// 在窗口底部的公共区域显示活动窗格本帧的光标位置和文件状态。
     pub(super) fn show_status_bar(&mut self, ui: &mut Ui, bar: Rect) {
-        let Some(session) = self.session.as_ref() else {
+        let Some(session) = self.documents.display() else {
             return;
         };
-        let format = self.source_session().and_then(Session::file_format);
+        let format = self.documents.source().and_then(Session::file_format);
         if format.is_some() {
             self.status.update(session, self.caret_byte());
         }
@@ -242,7 +242,7 @@ impl Reader {
             strip
                 .add(status_label("Decompiled · Read-only"))
                 .on_hover_text("当前显示由字节码还原的 Java 源码，可通过 Save As… 另存。");
-        } else if self.json.source.is_some() {
+        } else if self.documents.is_formatted_json() {
             strip
                 .add(status_label("JSON 预览"))
                 .on_hover_text("取消勾选 Format JSON 可编辑原文。");
@@ -262,7 +262,7 @@ impl Reader {
                 mode.on_hover_text(reason);
             }
         }
-        let path = self.source_session().and_then(Session::path);
+        let path = self.documents.source().and_then(Session::path);
         status_path(&mut strip, path);
         if encoding_button.enabled() {
             egui::Popup::menu(&encoding_button)

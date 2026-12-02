@@ -325,7 +325,7 @@ fn save_confirmation_keeps_its_centered_modal_style_in_both_themes() {
             vec![key_event(Key::Escape, Modifiers::NONE)],
         );
         assert!(!reader.files.has_dialog());
-        assert!(reader.session.as_ref().unwrap().is_dirty());
+        assert!(reader.documents.display().unwrap().is_dirty());
         assert_eq!(std::fs::read(file.path()).unwrap(), b"first\nsecond");
     }
 }

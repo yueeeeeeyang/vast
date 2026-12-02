@@ -77,7 +77,7 @@ impl Workspace {
         let Some(reader) = &mut self.opening_terminal_file else {
             return;
         };
-        let session = reader.session.as_mut().expect("文件已交给后台读取");
+        let session = reader.documents.source_mut().expect("文件已交给后台读取");
         session.poll();
         if let Some(error) = session.error() {
             let message = format!(
