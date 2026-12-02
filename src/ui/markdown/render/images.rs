@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeSet, sync::Arc};
 
-use eframe::egui::{Context, Image};
+use eframe::egui::{Context, Id, Image};
 
 pub(super) type ImageUris = BTreeSet<String>;
 
@@ -38,39 +38,53 @@ impl PreviewImages {
             return;
         }
         let next: Vec<_> = pages.cloned().collect();
-        self.release_unused(&next);
-        self.context = (!next.is_empty()).then(|| ctx.clone());
-        self.pages = next;
-    }
-
-    fn release_unused(&self, next: &[Arc<ImageUris>]) {
-        let Some(ctx) = &self.context else { return };
-        for (index, previous) in self.pages.iter().enumerate() {
-            if next.iter().any(|page| Arc::ptr_eq(page, previous)) {
-                continue;
+        fn unique_uris(pages: &[Arc<ImageUris>]) -> BTreeSet<&str> {
+            pages
+                .iter()
+                .flat_map(|page| page.iter().map(String::as_str))
+                .collect()
+        }
+        let previous_uris = unique_uris(&self.pages);
+        let next_uris = unique_uris(&next);
+        // 各窗格共用窗口的加载器。只有最后一个显示该图片的预览离开时，才能释放解码和纹理。
+        let unused = ctx.data_mut(|memory| {
+            let references = |uri: &str| Id::new(("Markdown 图片引用", uri));
+            for uri in next_uris.difference(&previous_uris) {
+                *memory.get_temp_mut_or_default::<usize>(references(uri)) += 1;
             }
-            for uri in previous.iter() {
-                if next.iter().any(|page| page.contains(uri))
-                    || self.pages[..index].iter().any(|page| page.contains(uri))
-                {
-                    continue;
+            let mut unused = Vec::new();
+            for uri in previous_uris.difference(&next_uris) {
+                let id = references(uri);
+                let count = memory.get_temp_mut_or_default::<usize>(id);
+                if *count > 1 {
+                    *count -= 1;
+                } else {
+                    memory.remove::<usize>(id);
+                    unused.push(*uri);
                 }
-                ctx.forget_image(uri);
-                // 当前解码器展示 GIF/WebP 的首帧，egui 为纹理使用带帧号的独立 URI。
-                let image = Image::from_uri(uri);
-                if let Some(frame) = image.source(ctx).uri()
-                    && frame != uri
-                {
-                    ctx.forget_image(frame);
-                }
+            }
+            unused
+        });
+        for uri in unused {
+            ctx.forget_image(uri);
+            // 当前解码器展示 GIF/WebP 的首帧，egui 为纹理使用带帧号的独立 URI。
+            let image = Image::from_uri(uri);
+            if let Some(frame) = image.source(ctx).uri()
+                && frame != uri
+            {
+                ctx.forget_image(frame);
             }
         }
+        self.context = (!next.is_empty()).then(|| ctx.clone());
+        self.pages = next;
     }
 }
 
 impl Drop for PreviewImages {
     fn drop(&mut self) {
-        self.release_unused(&[]);
+        if let Some(ctx) = self.context.take() {
+            self.update(&ctx, std::iter::empty());
+        }
     }
 }
 
@@ -79,6 +93,27 @@ mod tests {
     use super::*;
     use eframe::egui::{self, load::BytesLoader};
     use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+
+    #[test]
+    fn closing_one_preview_preserves_images_referenced_by_another() {
+        let ctx = Context::default();
+        let shared = "bytes://共享.png";
+        let unique = "bytes://单独.png";
+        for uri in [shared, unique] {
+            ctx.include_bytes(uri, b"image".as_slice());
+        }
+        let mut left = PreviewImages::default();
+        let mut right = PreviewImages::default();
+        let first = Arc::new(ImageUris::from([shared.into(), unique.into()]));
+        let second = Arc::new(ImageUris::from([shared.into()]));
+        left.update(&ctx, [&first].into_iter());
+        right.update(&ctx, [&second].into_iter());
+        drop(left);
+        assert!(ctx.try_load_bytes(unique).is_err());
+        assert!(ctx.try_load_bytes(shared).is_ok());
+        drop(right);
+        assert!(ctx.try_load_bytes(shared).is_err());
+    }
 
     #[test]
     fn page_eviction_and_preview_close_release_only_unused_image_caches() {

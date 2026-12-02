@@ -158,19 +158,21 @@ impl FindBar {
         ctx: &egui::Context,
         session: &mut Session,
         current: u64,
+        pane_bounds: egui::Rect,
     ) -> Action {
         // 按下时用户看到的是上一帧的位置，浮层即将避让命中时也按该位置命中测试。
         if self.bounds.is_some_and(|rect| pressed_outside(ctx, rect)) {
             return Action::Close;
         }
         let (anchor, inset) = if self.at_bottom {
-            (Align2::RIGHT_BOTTOM, -20.0 - super::STATUS_BAR_HEIGHT)
+            (Align2::RIGHT_BOTTOM, -20.0)
         } else {
             (Align2::RIGHT_TOP, 10.0)
         };
         let output = egui::Area::new(egui::Id::new(AREA_ID))
             .pivot(anchor)
             .anchor(anchor, Vec2::new(-16.0, inset))
+            .constrain_to(pane_bounds)
             .movable(false)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -190,7 +192,7 @@ impl FindBar {
 
     /// 先处理修改和提交，再领取结果，避免旧命中在用户修改输入的同一帧触发跳转。
     fn controls(&mut self, ui: &mut egui::Ui, session: &mut Session, current: u64) -> Action {
-        ui.set_max_width((ui.ctx().content_rect().width() - 36.0).max(1.0));
+        ui.set_max_width((ui.clip_rect().width() - 36.0).max(1.0));
         let bar = Toolbar::layout(ui, session.length().unwrap_or(0));
         self.focus_field(ui);
         let selection_start = if ui.is_visible() {
@@ -370,6 +372,34 @@ fn count_display(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_bar_stays_inside_its_pane_when_avoiding_a_match() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        let pane = egui::Rect::from_min_size(egui::pos2(100.0, 180.0), egui::vec2(270.0, 240.0));
+        let mut bar = FindBar::default();
+        let mut session = Session::untitled(|| {}).unwrap();
+        for at_bottom in [false, true] {
+            if at_bottom {
+                bar.avoid_covering(&ctx);
+            }
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        bar.show(ctx, &mut session, 0, pane);
+                    },
+                );
+            }
+            let rect = bar.bounds.unwrap();
+            assert!(pane.contains_rect(rect));
+            assert_eq!(rect.center().y > pane.center().y, at_bottom);
+        }
+    }
 
     #[test]
     fn spinner_tracks_background_counting_independently_of_navigation() {

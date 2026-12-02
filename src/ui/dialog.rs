@@ -56,7 +56,7 @@ pub(super) fn paint_field(ui: &Ui, rect: Rect, field_id: Id) {
 
 /// 位置图标单独绘制，让窄窗口中的剩余宽度全部留给目标位置。
 pub(super) fn jump_field(ui: &mut Ui, field_id: Id, target: &mut String) -> Response {
-    let width = (ui.ctx().content_rect().width() - 100.0).clamp(1.0, NAVIGATION_FIELD_WIDTH);
+    let width = (ui.clip_rect().width() - 100.0).clamp(1.0, NAVIGATION_FIELD_WIDTH);
     let (field, _) =
         ui.allocate_exact_size(egui::vec2(width, menu_row_height(ui)), egui::Sense::hover());
     paint_field(ui, field, field_id);

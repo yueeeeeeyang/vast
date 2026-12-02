@@ -33,7 +33,7 @@ impl Toolbar {
             FontId::monospace(COUNT_FONT_SIZE),
             ui.visuals().text_color(),
         );
-        let available = ui.ctx().content_rect().width() - 36.0 - ui.spacing().icon_spacing;
+        let available = ui.clip_rect().width() - 36.0 - ui.spacing().icon_spacing;
         let width = NAVIGATION_FIELD_WIDTH
             .min(available - largest.size().x)
             .max(1.0);

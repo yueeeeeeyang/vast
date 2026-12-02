@@ -1,5 +1,7 @@
-//! 文件替换和退出共用一次性离开请求。成功写入对应版本后才能自动离开。
+//! 文件替换与关闭窗格共用离开确认；由工作区决定何时移除窗格或关闭原生窗口。
 mod encoding;
+#[cfg(test)]
+mod tests;
 
 use std::{
     borrow::Cow,
@@ -47,7 +49,7 @@ pub(super) struct FileActions {
     save_before_leaving: bool,
     task: Option<PendingSave>,
     save_again: bool,
-    allow_close: bool,
+    close_decision: Option<bool>,
     failure: Option<String>,
 }
 
@@ -58,7 +60,7 @@ struct PendingSave {
 
 enum Departure {
     Open(PathBuf),
-    Quit,
+    Close,
 }
 
 impl FileActions {
@@ -66,8 +68,20 @@ impl FileActions {
         self.pending.is_some()
     }
 
+    /// 工作区消费一次关闭决定；没有决定表示仍在等待用户或后台任务。
+    pub(super) fn take_close_decision(&mut self) -> Option<bool> {
+        self.close_decision.take()
+    }
+
+    /// 激活其他窗格后，原生标题已经由其他文档占用，回到此窗格时需要重新提交。
+    pub(super) fn invalidate_title(&mut self) {
+        self.title_has_asterisk = None;
+    }
+
     fn cancel_departure(&mut self) {
-        self.pending = None;
+        if matches!(self.pending.take(), Some(Departure::Close)) {
+            self.close_decision = Some(false);
+        }
         self.save_before_leaving = false;
         self.failure = None;
     }
@@ -90,11 +104,33 @@ impl Reader {
         self.request_departure(ctx, Departure::Open(path));
     }
 
+    /// 原生退出或关闭分割前，工作区须等待该窗格完成的操作或处理未保存内容。
+    pub(super) fn needs_close_confirmation(&self) -> bool {
+        self.files.has_dialog() || self.departure_blocked(&Departure::Close)
+    }
+
+    /// 关闭请求只作用于当前窗格，显式确认后通过工作区交付关闭结果。
+    pub(super) fn request_close(&mut self, ctx: &egui::Context) {
+        self.request_departure(ctx, Departure::Close);
+    }
+
+    /// 编码副本属于窗格，普通文件切换允许其继续写入；移除窗格则必须先等其结束。
+    fn departure_blocked(&self, target: &Departure) -> bool {
+        self.files.task.is_some()
+            || self.source_session().is_some_and(Session::is_dirty)
+            || (matches!(target, Departure::Close) && self.copy_job.is_some())
+    }
+
     fn request_departure(&mut self, ctx: &egui::Context, target: Departure) {
         if self.files.pending.is_some() {
             return;
         }
-        if self.files.task.is_some() || self.source_session().is_some_and(Session::is_dirty) {
+        if matches!(target, Departure::Close)
+            && let Some(task) = &self.copy_job
+        {
+            task.cancel();
+        }
+        if self.departure_blocked(&target) {
             self.editor.suspend_input();
             self.close_find(ctx);
             self.close_jump(ctx);
@@ -108,10 +144,7 @@ impl Reader {
     fn leave(&mut self, ctx: &egui::Context, target: Departure) {
         match target {
             Departure::Open(path) => self.load_file(ctx, path, None),
-            Departure::Quit => {
-                self.files.allow_close = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+            Departure::Close => self.files.close_decision = Some(true),
         }
     }
 
@@ -199,10 +232,9 @@ impl Reader {
         self.files.save_again = false;
     }
 
-    pub(super) fn poll_save_and_close(&mut self, ctx: &egui::Context) {
-        if self.poll_copy(ctx) {
-            return;
-        }
+    /// 每个窗格都回收自己的后台结果；文档写入与转码清理均完成后才允许关闭。
+    pub(super) fn poll_file_tasks(&mut self, ctx: &egui::Context) {
+        self.poll_copy();
         let source = self
             .json
             .source
@@ -214,10 +246,10 @@ impl Reader {
         {
             let dirty = session.is_dirty();
             if pending.previous_path.as_deref() != session.path() {
-                self.files.title_has_asterisk = None;
-                self.markdown.refresh_path(session.is_markdown());
                 let previously_json =
                     super::json::has_json_extension(pending.previous_path.as_deref());
+                self.files.invalidate_title();
+                self.markdown.refresh_path(session.is_markdown());
                 self.json_path_changed(ctx, previously_json);
             }
             self.files.task = None;
@@ -229,19 +261,17 @@ impl Reader {
                     let again = std::mem::take(&mut self.files.save_again);
                     if dirty && (again || self.files.save_before_leaving) {
                         self.save(ctx);
-                    } else if !dirty && let Some(target) = self.files.pending.take() {
-                        self.files.save_before_leaving = false;
-                        self.leave(ctx, target);
                     }
                 }
             }
         }
-        if !self.files.allow_close
-            && ctx.input(|i| i.viewport().close_requested())
-            && (self.files.task.is_some() || self.source_session().is_some_and(Session::is_dirty))
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.request_departure(ctx, Departure::Quit);
+        if let Some(target) = self.files.pending.take() {
+            if self.files.failure.is_some() || self.departure_blocked(&target) {
+                self.files.pending = Some(target);
+            } else {
+                self.files.save_before_leaving = false;
+                self.leave(ctx, target);
+            }
         }
     }
 
@@ -273,7 +303,9 @@ impl Reader {
         if self.files.pending.is_none() {
             return;
         }
-        let busy = self.files.task.is_some();
+        let cancelling_copy =
+            matches!(self.files.pending, Some(Departure::Close)) && self.copy_job.is_some();
+        let busy = self.files.task.is_some() || cancelling_copy;
         // 即使空白草稿的首次保存失败，离开确认也应允许重试该次保存。
         let needs_save = self.document_needs_save();
         let filename = filename(self.source_session().and_then(Session::path));
@@ -298,7 +330,9 @@ impl Reader {
                                 .color(super::ink_color(visuals.dark_mode)),
                         );
                     }
-                    let title = if busy {
+                    let title = if cancelling_copy {
+                        "正在取消编码副本…"
+                    } else if busy {
                         "Saving file…"
                     } else if needs_save {
                         "Save changes?"

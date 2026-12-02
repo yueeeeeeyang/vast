@@ -1,6 +1,6 @@
 //! 状态栏沿用正文的显示格。可见光标取自当前布局，只有离屏或长行片段才需要后台查询。
 
-use super::{Reader, STATUS_BAR_HEIGHT, edit_cursor::row_cursor, editor_font};
+use super::{Reader, edit_cursor::row_cursor, editor_font};
 use eframe::egui::{self, Align, Color32, Label, Layout, Rect, RichText, Ui, UiBuilder};
 use std::path::is_separator;
 use unicode_segmentation::UnicodeSegmentation;
@@ -144,19 +144,8 @@ fn show_path(ui: &mut Ui, path: &str) {
 }
 
 impl Reader {
-    /// 待读取到文档长度后分配状态栏，显示本帧输入产生的位置和文件状态。
-    pub(super) fn document_with_status(&mut self, ui: &mut Ui) {
-        if self.session.as_ref().and_then(Session::length).is_none() {
-            self.document_panes(ui);
-            return;
-        }
-        let bounds = ui.available_rect_before_wrap();
-        let top = (bounds.bottom() - STATUS_BAR_HEIGHT).max(bounds.top());
-        let content = Rect::from_min_max(bounds.min, egui::pos2(bounds.right(), top));
-        let mut document = ui.new_child(UiBuilder::new().max_rect(content));
-        document.shrink_clip_rect(content);
-        self.document_panes(&mut document);
-
+    /// 在窗口底部的公共区域显示活动窗格本帧的光标位置和文件状态。
+    pub(super) fn show_status_bar(&mut self, ui: &mut Ui, bar: Rect) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -164,7 +153,6 @@ impl Reader {
         if format.is_some() {
             self.status.update(session, self.caret_byte());
         }
-        let bar = Rect::from_min_max(egui::pos2(bounds.left(), top), bounds.max);
         let background = if ui.visuals().dark_mode {
             Color32::from_rgb(0x24, 0x56, 0x37)
         } else {
@@ -174,7 +162,7 @@ impl Reader {
         ui.painter().rect_filled(bar, 0, background);
         ui.painter().hline(
             bar.x_range(),
-            top,
+            bar.top(),
             (1.0, background.lerp_to_gamma(ink, 0.22)),
         );
         let mut strip = ui.new_child(

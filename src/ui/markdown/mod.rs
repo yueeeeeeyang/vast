@@ -157,6 +157,8 @@ impl Reader {
                     && !ui.rect_contains_pointer(grip)
                     && ui.input(|i| i.pointer.primary_pressed())
                 {
+                    // 从相邻文档直接点击预览时，不能再把焦点交给刚激活窗格中的源码。
+                    self.focus_editor_on_load = false;
                     ui.memory_mut(|m| m.surrender_focus(source.id().with("正文")));
                 }
                 self.document(&mut source);
@@ -210,6 +212,47 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn activating_a_markdown_pane_from_its_preview_keeps_typing_out_of_the_source() {
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.start_untitled(&ctx);
+        reader.is_active = true;
+        reader.markdown.mode = Mode::Split;
+        let frame = |reader: &mut Reader, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 300.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| reader.document_panes(ui));
+                },
+            );
+        };
+        frame(&mut reader, vec![]);
+        reader.focus_editor_on_load = true;
+        let pos = egui::pos2(480.0, 80.0);
+        frame(
+            &mut reader,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        frame(&mut reader, vec![egui::Event::Text("文本".into())]);
+        assert_eq!(reader.session.as_ref().unwrap().length(), Some(0));
+    }
 
     #[test]
     fn local_anchor_click_cancels_an_older_document_search() {

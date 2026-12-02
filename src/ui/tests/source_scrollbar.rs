@@ -29,10 +29,8 @@ fn released_large_file_thumb_keeps_its_byte_position_when_line_index_finishes() 
         })
         .unwrap();
         let ctx = egui::Context::default();
-        let mut reader = Reader {
-            session: Some(session),
-            ..Default::default()
-        };
+        let mut reader = Reader::default();
+        reader.session = Some(session);
         ready(&ctx, &mut reader);
         let size = egui::vec2(900.0, 600.0);
         let paint = |reader: &mut Reader| {

@@ -52,7 +52,7 @@ fn main() -> eframe::Result {
         "Vast",
         options,
         Box::new(|creation| {
-            Ok(Box::new(ui::Reader::new_window(
+            Ok(Box::new(ui::Workspace::new_window(
                 &creation.egui_ctx,
                 initial_file(),
                 startup,

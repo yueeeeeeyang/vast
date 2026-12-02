@@ -139,33 +139,26 @@ impl Reader {
         }
     }
 
-    /// 关闭窗口时先取消转码并等待临时文件清理，再走原有的未保存确认。
-    pub(super) fn poll_copy(&mut self, ctx: &egui::Context) -> bool {
-        let Some(task) = &self.copy_job else {
-            return false;
+    /// 临时文件已清理后才移除任务；关窗期间的失败留在确认框中供用户处理。
+    pub(super) fn poll_copy(&mut self) {
+        let Some(result) = self.copy_job.as_ref().and_then(TranscodeTask::poll) else {
+            return;
         };
-        if ctx.input(|i| i.viewport().close_requested()) {
-            self.close_after_copy = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            task.cancel();
-        }
-        if let Some(result) = task.poll() {
-            self.copy_job = None;
-            self.copy_status = None;
-            match result {
-                Ok(()) => self.copy_status = Some("Encoded copy saved.".to_owned()),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                    self.copy_status = Some("Encoded copy cancelled.".to_owned());
-                }
-                Err(error) => {
-                    self.notice = Some(format!("Could not save the encoded copy: {error}"))
+        self.copy_job = None;
+        self.copy_status = None;
+        match result {
+            Ok(()) => self.copy_status = Some("Encoded copy saved.".to_owned()),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                self.copy_status = Some("Encoded copy cancelled.".to_owned());
+            }
+            Err(error) => {
+                let message = format!("无法保存编码副本：{error}");
+                if matches!(self.files.pending, Some(Departure::Close)) {
+                    self.files.failure = Some(message);
+                } else {
+                    self.notice = Some(message);
                 }
             }
-            if std::mem::take(&mut self.close_after_copy) {
-                self.request_departure(ctx, Departure::Quit);
-                return true;
-            }
         }
-        self.close_after_copy
     }
 }

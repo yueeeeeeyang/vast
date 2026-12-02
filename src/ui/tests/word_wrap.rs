@@ -4,11 +4,9 @@ fn wrapped_reader(text: &str) -> (tempfile::NamedTempFile, egui::Context, Reader
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), text).unwrap();
     let ctx = egui::Context::default();
-    let mut reader = Reader {
-        word_wrap: true,
-        show_line_numbers: true,
-        ..Reader::default()
-    };
+    let mut reader = Reader::default();
+    reader.word_wrap = true;
+    reader.show_line_numbers = true;
     reader.open(&ctx, file.path().into());
     ready(&ctx, &mut reader);
     (file, ctx, reader)

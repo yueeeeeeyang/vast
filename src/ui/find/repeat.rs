@@ -110,7 +110,7 @@ mod tests {
                     ..Default::default()
                 };
                 let _ = ctx.run(input, |ctx| {
-                    bar.show(ctx, &mut session, 0);
+                    bar.show(ctx, &mut session, 0, ctx.content_rect());
                 });
                 if !session.is_loading()
                     && !matches!(session.search_status(), SearchStatus::Running { .. })

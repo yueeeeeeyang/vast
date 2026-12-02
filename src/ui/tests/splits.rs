@@ -1,0 +1,539 @@
+use super::*;
+use egui::{Event, PointerButton};
+
+fn label_position(ctx: &egui::Context, reader: &mut Reader, label: &str) -> Pos2 {
+    // 新弹层第一帧用于测量，右对齐按钮的位置由字形矩形决定。
+    for _ in 0..2 {
+        let output = scroll_frame(ctx, reader, ctx.content_rect().size(), vec![]);
+        for item in output.shapes {
+            if let egui::Shape::Text(text) = item.shape
+                && text.galley.text() == label
+            {
+                let visible = text
+                    .galley
+                    .rect
+                    .translate(text.pos.to_vec2())
+                    .intersect(item.clip_rect);
+                if visible.is_positive() {
+                    return visible.center();
+                }
+            }
+        }
+    }
+    panic!("未绘制菜单项或按钮 {label}");
+}
+
+fn choose_split(ctx: &egui::Context, reader: &mut Reader, origin: Pos2, direction: &str) -> Pos2 {
+    click(ctx, reader, origin, PointerButton::Secondary);
+    let split = label_position(ctx, reader, "Split");
+    assert!(label_position(ctx, reader, "Close Split").y > split.y);
+    find_input(ctx, reader, vec![Event::PointerMoved(split)]);
+    let items = painted_text(ctx, reader);
+    let directions: Vec<_> = items
+        .iter()
+        .filter(|(label, _)| matches!(label.as_str(), "Right" | "Left" | "Down" | "Up"))
+        .collect();
+    assert_eq!(
+        directions
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .collect::<Vec<_>>(),
+        ["Right", "Left", "Down", "Up"]
+    );
+    let (_, target) = directions
+        .into_iter()
+        .find(|(label, _)| label == direction)
+        .unwrap();
+    click(ctx, reader, *target, PointerButton::Primary);
+    assert!(!egui::Popup::is_any_open(ctx));
+    ready(ctx, reader);
+    *target
+}
+
+fn choose_close(ctx: &egui::Context, reader: &mut Reader, point: Pos2) {
+    click(ctx, reader, point, PointerButton::Secondary);
+    let close = label_position(ctx, reader, "Close Split");
+    click(ctx, reader, close, PointerButton::Primary);
+}
+
+fn active_text(reader: &Reader) -> String {
+    let session = reader.session.as_ref().unwrap();
+    session.read_text(0..session.length().unwrap()).unwrap()
+}
+
+#[test]
+fn dropped_file_and_nested_menu_across_divider_target_the_correct_document() {
+    let original = tempfile::NamedTempFile::new().unwrap();
+    let other = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(original.path(), "原文件").unwrap();
+    std::fs::write(other.path(), "另一文件").unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(original.path().into()));
+    ready(&ctx, &mut reader);
+
+    let left = egui::pos2(80.0, 50.0);
+    let right = egui::pos2(600.0, 50.0);
+    choose_split(&ctx, &mut reader, left, "Left");
+    assert_eq!(active_text(&reader), "");
+    click(&ctx, &mut reader, right, PointerButton::Primary);
+    assert_eq!(active_text(&reader), "原文件");
+    // 拖放前活动窗格在右侧，文件应该交给鼠标下方的左侧窗格。
+    frame(
+        &ctx,
+        &mut reader,
+        egui::RawInput {
+            events: vec![Event::PointerMoved(left)],
+            dropped_files: vec![egui::DroppedFile {
+                path: Some(other.path().into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    ready(&ctx, &mut reader);
+    assert_eq!(reader.session.as_ref().unwrap().path(), Some(other.path()));
+    assert_eq!(active_text(&reader), "另一文件");
+
+    // 从左上窗格的右边缘展开菜单，让子菜单覆盖右侧文档，再向下新建窗格。
+    let middle = ctx.content_rect().center().x;
+    let menu = choose_split(&ctx, &mut reader, egui::pos2(middle - 5.0, 50.0), "Down");
+    assert!(menu.x > middle);
+    find_input(&ctx, &mut reader, vec![Event::Text("下方草稿".into())]);
+    assert_eq!(active_text(&reader), "下方草稿");
+    click(&ctx, &mut reader, left, PointerButton::Primary);
+    assert_eq!(active_text(&reader), "另一文件");
+    click(&ctx, &mut reader, right, PointerButton::Primary);
+    assert_eq!(active_text(&reader), "原文件");
+    let bottom_left = egui::pos2(80.0, 410.0);
+    click(&ctx, &mut reader, bottom_left, PointerButton::Primary);
+    assert_eq!(active_text(&reader), "下方草稿");
+    click(
+        &ctx,
+        &mut reader,
+        egui::pos2(right.x, bottom_left.y),
+        PointerButton::Primary,
+    );
+    assert_eq!(active_text(&reader), "原文件");
+}
+
+#[test]
+fn close_split_protects_a_dirty_draft_and_expands_the_surviving_document() {
+    let original = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(original.path(), "保留").unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(original.path().into()));
+    ready(&ctx, &mut reader);
+    let top = egui::pos2(70.0, 80.0);
+    choose_split(&ctx, &mut reader, top, "Up");
+    find_input(&ctx, &mut reader, vec![Event::Text("草稿".into())]);
+    assert_eq!(active_text(&reader), "草稿");
+
+    choose_close(&ctx, &mut reader, top);
+    assert!(reader.files.has_dialog());
+    let cancel = label_position(&ctx, &mut reader, "Cancel");
+    click(&ctx, &mut reader, cancel, PointerButton::Primary);
+    assert!(!reader.files.has_dialog());
+    frame(&ctx, &mut reader, egui::RawInput::default());
+    assert!(reader.layout.is_split());
+    assert_eq!(active_text(&reader), "草稿");
+    choose_close(&ctx, &mut reader, top);
+    let discard = label_position(&ctx, &mut reader, "Discard Changes");
+    click(&ctx, &mut reader, discard, PointerButton::Primary);
+    ready(&ctx, &mut reader);
+    assert!(!reader.layout.is_split());
+    click(&ctx, &mut reader, top, PointerButton::Primary);
+    assert_eq!(active_text(&reader), "保留");
+    assert_eq!(
+        reader.session.as_ref().unwrap().path(),
+        Some(original.path())
+    );
+    choose_close(&ctx, &mut reader, top);
+    assert!(!reader.files.has_dialog());
+    assert_eq!(active_text(&reader), "保留");
+}
+
+fn assert_status_bar(output: egui::FullOutput, bar: Rect, path: &str) {
+    let mut position_labels = Vec::new();
+    let mut displayed_path = false;
+    let mut full_width_background = false;
+    for item in output.shapes {
+        match item.shape {
+            egui::Shape::Rect(rect) if rect.rect == bar => full_width_background = true,
+            egui::Shape::Text(text) => {
+                let label = text.galley.text();
+                let center = text.galley.rect.translate(text.pos.to_vec2()).center();
+                if item.clip_rect.contains(center) {
+                    if label.starts_with("Ln") && label.contains(" Col") {
+                        position_labels.push(center);
+                    }
+                    displayed_path |= label.ends_with(path) && bar.contains(center);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(full_width_background, "状态栏应横跨整个窗口");
+    assert!(displayed_path, "状态栏缺少当前文件 {path}");
+    assert_eq!(position_labels.len(), 1, "每个窗口应只绘制一组文件状态");
+    assert!(bar.contains(position_labels[0]));
+}
+
+#[test]
+fn one_full_width_status_bar_follows_focus_and_is_outside_the_split_area() {
+    let file = tempfile::Builder::new()
+        .prefix("当前文档")
+        .tempfile()
+        .unwrap();
+    let filename = file.path().file_name().unwrap().to_str().unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(file.path().into()));
+    ready(&ctx, &mut reader);
+    let left = egui::pos2(75.0, 50.0);
+    choose_split(&ctx, &mut reader, left, "Right");
+    let window = ctx.content_rect();
+    let bar = window.with_min_y(window.bottom() - STATUS_BAR_HEIGHT);
+    let assert_status = |reader: &mut Reader, path: &str| {
+        assert_status_bar(scroll_frame(&ctx, reader, window.size(), vec![]), bar, path);
+    };
+    assert_status(&mut reader, file_actions::UNTITLED_NAME);
+    click(
+        &ctx,
+        &mut reader,
+        egui::pos2(left.x, bar.center().y),
+        PointerButton::Primary,
+    );
+    assert_status(&mut reader, file_actions::UNTITLED_NAME);
+    click(&ctx, &mut reader, left, PointerButton::Primary);
+    assert_status(&mut reader, filename);
+}
+
+#[test]
+fn native_close_checks_each_draft_and_cancel_keeps_all_panes() {
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, None);
+    ready(&ctx, &mut reader);
+    find_input(&ctx, &mut reader, vec![Event::Text("左侧草稿".into())]);
+    choose_split(&ctx, &mut reader, egui::pos2(80.0, 50.0), "Right");
+    find_input(&ctx, &mut reader, vec![Event::Text("右侧草稿".into())]);
+
+    let close_window = |reader: &mut Reader| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(ctx.content_rect()),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let frame = ctx.run(input, |ctx| reader.show(ctx));
+        assert!(
+            frame.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::CancelClose)
+        );
+    };
+    close_window(&mut reader);
+    assert_eq!(active_text(&reader), "右侧草稿");
+    let discard = label_position(&ctx, &mut reader, "Discard Changes");
+    click(&ctx, &mut reader, discard, PointerButton::Primary);
+    assert_eq!(active_text(&reader), "左侧草稿");
+    let cancel = label_position(&ctx, &mut reader, "Cancel");
+    click(&ctx, &mut reader, cancel, PointerButton::Primary);
+    assert_eq!(reader.panes.len(), 2);
+    assert!(!reader.files.has_dialog());
+    ready(&ctx, &mut reader);
+    click(
+        &ctx,
+        &mut reader,
+        egui::pos2(600.0, 50.0),
+        PointerButton::Primary,
+    );
+    assert_eq!(active_text(&reader), "右侧草稿");
+
+    close_window(&mut reader);
+    let discard = label_position(&ctx, &mut reader, "Discard Changes");
+    click(&ctx, &mut reader, discard, PointerButton::Primary);
+    let discard = label_position(&ctx, &mut reader, "Discard Changes");
+    let mut press = |pressed| {
+        scroll_frame(
+            &ctx,
+            &mut reader,
+            ctx.content_rect().size(),
+            vec![
+                Event::PointerMoved(discard),
+                Event::PointerButton {
+                    pos: discard,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        )
+    };
+    press(true);
+    let frame = press(false);
+    assert!(
+        frame.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Close)
+    );
+}
+
+fn nested_lines(reader: &Reader, body: Rect) -> (Rect, Rect) {
+    let dividers = reader.layout.rects(body).dividers;
+    assert_eq!(dividers.len(), 2);
+    let outer = dividers
+        .iter()
+        .find(|d| d.line.height() > d.line.width())
+        .unwrap()
+        .line;
+    let inner = dividers
+        .iter()
+        .find(|d| d.line.width() > d.line.height())
+        .unwrap()
+        .line;
+    (outer, inner)
+}
+
+#[test]
+fn nested_divider_drags_resize_only_their_axis_and_keep_the_selected_document() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let filename = file.path().file_name().unwrap().to_str().unwrap();
+    let source = "保留这段选区";
+    std::fs::write(file.path(), source).unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(file.path().into()));
+    ready(&ctx, &mut reader);
+    let left = egui::pos2(80.0, 50.0);
+    choose_split(&ctx, &mut reader, left, "Right");
+    choose_split(&ctx, &mut reader, egui::pos2(650.0, 50.0), "Down");
+    click(&ctx, &mut reader, left, PointerButton::Primary);
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![key_event(Key::A, Modifiers::COMMAND)],
+    );
+    let active = reader.active;
+    let selection = reader.editor.cursor.selection();
+    assert_eq!(selection, 0..source.len() as u64);
+    let source_focus = ctx
+        .memory(|memory| memory.focused())
+        .expect("选中文本的编辑器应持有焦点");
+
+    let window = ctx.content_rect();
+    let bar = window.with_min_y(window.bottom() - STATUS_BAR_HEIGHT);
+    let body = window.with_max_y(bar.top());
+    let lines = |reader: &Reader| nested_lines(reader, body);
+    let hover_handle = |reader: &mut Reader, grab, cursor| {
+        let hover = scroll_frame(&ctx, reader, window.size(), vec![Event::PointerMoved(grab)]);
+        assert_eq!(hover.platform_output.cursor_icon, cursor);
+    };
+    let (outer, inner) = lines(&reader);
+    // 竖线的中点恰好与嵌套横线相交，选上半段测试独立的左右调整。
+    let grab = egui::pos2(outer.center().x, outer.top() + 60.0);
+    let target = grab + egui::vec2(85.0, 0.0);
+    hover_handle(&mut reader, grab, egui::CursorIcon::ResizeHorizontal);
+    drag_primary(&ctx, &mut reader, grab, target);
+    let (adjusted_outer, shifted_inner) = lines(&reader);
+    assert!((adjusted_outer.center().x - target.x).abs() < 1.0);
+    assert_eq!(adjusted_outer.y_range(), outer.y_range());
+    assert_eq!(inner.y_range(), shifted_inner.y_range());
+    assert!(shifted_inner.left() > inner.left());
+    assert_eq!(shifted_inner.right(), inner.right());
+    assert_eq!(reader.active, active);
+    assert_eq!(reader.editor.cursor.selection(), selection);
+    assert_eq!(ctx.memory(|memory| memory.focused()), Some(source_focus));
+
+    // 在非活动文档一侧抓住热区，快速拖动的按下、移动和松开可能合并在同一帧。
+    let grab = shifted_inner.center() + egui::vec2(0.0, 2.0);
+    let target = grab - egui::vec2(0.0, 72.0);
+    hover_handle(&mut reader, grab, egui::CursorIcon::ResizeVertical);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![
+            button(grab, true),
+            Event::PointerMoved(target),
+            button(target, false),
+        ],
+    );
+    let (final_outer, final_inner) = lines(&reader);
+    assert_eq!(final_outer, adjusted_outer);
+    assert_eq!(final_inner.x_range(), shifted_inner.x_range());
+    assert!((final_inner.center().y - (target.y - 2.0)).abs() < 1.0);
+    assert_eq!(reader.active, active);
+    assert_eq!(reader.editor.cursor.selection(), selection);
+    assert_eq!(ctx.memory(|memory| memory.focused()), Some(source_focus));
+    assert_status_bar(
+        scroll_frame(&ctx, &mut reader, window.size(), vec![]),
+        bar,
+        filename,
+    );
+
+    // 拖完分隔线后直接键入应替换原选区。反过来，从正文开始的拖选越过分隔线时仍属于正文。
+    let replacement = "编辑后继续拖选";
+    find_input(&ctx, &mut reader, vec![Event::Text(replacement.into())]);
+    assert_eq!(active_text(&reader), replacement);
+    ready(&ctx, &mut reader);
+    let start = egui::pos2(body.left() + 1.0, body.top() + 8.0);
+    let end = egui::pos2(final_outer.right() + 40.0, start.y);
+    drag_primary(&ctx, &mut reader, start, end);
+    assert_eq!(
+        reader.editor.cursor.selection(),
+        0..replacement.len() as u64
+    );
+    assert_eq!(reader.active, active);
+    assert_eq!(lines(&reader), (final_outer, final_inner));
+}
+
+#[test]
+fn double_click_resets_only_the_target_divider_and_keeps_the_active_document() {
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, None);
+    ready(&ctx, &mut reader);
+    choose_split(&ctx, &mut reader, egui::pos2(80.0, 50.0), "Right");
+    choose_split(&ctx, &mut reader, egui::pos2(650.0, 50.0), "Down");
+    let text = "当前窗格选中的文字";
+    find_input(
+        &ctx,
+        &mut reader,
+        vec![
+            Event::Text(text.into()),
+            key_event(Key::A, Modifiers::COMMAND),
+        ],
+    );
+    let active = reader.active;
+    let focus = ctx
+        .memory(|memory| memory.focused())
+        .expect("正文应持有焦点");
+    let window = ctx.content_rect();
+    let body = window.with_max_y(window.bottom() - STATUS_BAR_HEIGHT);
+    let lines = |reader: &Reader| nested_lines(reader, body);
+    let break_click_sequence = |reader: &mut Reader| {
+        let delay = ctx.options(|options| options.input_options.max_double_click_delay);
+        let time = ctx.input(|input| input.time) + delay * 3.0;
+        frame(
+            &ctx,
+            reader,
+            egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+        );
+    };
+    let (original_outer, original_inner) = lines(&reader);
+    let grab = egui::pos2(original_outer.center().x, 60.0);
+    drag_primary(&ctx, &mut reader, grab, grab + egui::vec2(90.0, 0.0));
+    let grab = lines(&reader).1.center();
+    drag_primary(&ctx, &mut reader, grab, grab - egui::vec2(0.0, 85.0));
+    let (outer, inner) = lines(&reader);
+    assert!((outer.center().x - original_outer.center().x).abs() > 80.0);
+    assert!((inner.center().y - original_inner.center().y).abs() > 80.0);
+
+    // 交界处的两次点击可近到满足双击距离，但来自不同的分隔线。
+    let edge = outer.right() + 2.0 * ctx.style().interaction.resize_grab_radius_side;
+    let on_outer = egui::pos2(edge - 1.0, inner.top() - 1.0);
+    let on_inner = egui::pos2(edge + 1.0, inner.top() + 1.0);
+    break_click_sequence(&mut reader);
+    assert_ne!(ctx.layer_id_at(on_outer), ctx.layer_id_at(on_inner));
+    click(&ctx, &mut reader, on_outer, PointerButton::Primary);
+    assert_eq!(lines(&reader), (outer, inner));
+    click(&ctx, &mut reader, on_inner, PointerButton::Primary);
+    assert_eq!(lines(&reader), (outer, inner));
+
+    break_click_sequence(&mut reader);
+    let on_outer = egui::pos2(outer.center().x, 60.0);
+    for _ in 0..2 {
+        click(&ctx, &mut reader, on_outer, PointerButton::Primary);
+    }
+    let (reset_outer, remaining_inner) = lines(&reader);
+    assert_eq!(reset_outer, original_outer);
+    assert_eq!(remaining_inner.y_range(), inner.y_range());
+    assert_eq!(remaining_inner.x_range(), original_inner.x_range());
+
+    break_click_sequence(&mut reader);
+    // 繁忙帧可能一次收到完整双击，各次按下和松开仍要归属到同一条线。
+    let pos = remaining_inner.center();
+    let mut events = vec![Event::PointerMoved(pos)];
+    events.extend(
+        [true, false, true, false].map(|pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }),
+    );
+    find_input(&ctx, &mut reader, events);
+    assert_eq!(lines(&reader), (original_outer, original_inner));
+    assert_eq!(reader.active, active);
+    assert_eq!(ctx.memory(|memory| memory.focused()), Some(focus));
+    assert_eq!(reader.editor.cursor.selection(), 0..text.len() as u64);
+    assert_eq!(active_text(&reader), text);
+}
+
+#[test]
+fn panes_keep_their_theme_colors_when_focus_changes() {
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, None);
+    let write_marker = |reader: &mut Reader| {
+        find_input(&ctx, reader, vec![Event::Text("pane".into())]);
+        ready(&ctx, reader);
+    };
+    let check = |reader: &mut Reader| {
+        let window = ctx.content_rect();
+        let body = window.with_max_y(window.bottom() - STATUS_BAR_HEIGHT);
+        let panes = reader.layout.rects(body).panes;
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            let frame = scroll_frame(&ctx, reader, window.size(), vec![Event::PointerGone]);
+            let ink = grid::editor_text_color(&ctx.style().visuals);
+            for &(_, pane) in &panes {
+                let marker = frame
+                    .shapes
+                    .iter()
+                    .find_map(|item| match &item.shape {
+                        egui::Shape::Text(text)
+                            if text.galley.text() == "pane" && pane.contains(text.pos) =>
+                        {
+                            Some(text)
+                        }
+                        _ => None,
+                    })
+                    .expect("窗格内应绘制文档文字");
+                assert_eq!(
+                    marker
+                        .override_text_color
+                        .unwrap_or(marker.galley.job.sections[0].format.color),
+                    ink
+                );
+                assert!(
+                    !frame.shapes.iter().any(|item| matches!(&item.shape,
+                        egui::Shape::Rect(shape) if (1..255).contains(&shape.fill.a())
+                            && shape.fill == egui::Color32::from_black_alpha(shape.fill.a())
+                            && shape.rect.intersect(item.clip_rect).contains_rect(pane)
+                    )),
+                    "编辑窗格应直接显示主题配色"
+                );
+            }
+        }
+    };
+    write_marker(&mut reader);
+    check(&mut reader);
+    let left = egui::pos2(80.0, 50.0);
+    choose_split(&ctx, &mut reader, left, "Right");
+    write_marker(&mut reader);
+    choose_split(&ctx, &mut reader, egui::pos2(650.0, 50.0), "Down");
+    write_marker(&mut reader);
+    check(&mut reader);
+    click(&ctx, &mut reader, left, PointerButton::Primary);
+    assert_eq!(reader.active, split::PaneId::ROOT);
+    check(&mut reader);
+}
