@@ -5,11 +5,12 @@
 @interface VastDocumentEvents : NSObject
 @property(nonatomic, copy) NSString *initialPath;
 @property(nonatomic) BOOL windowCreated;
+@property(nonatomic) BOOL isTerminal;
 @end
 
-// 空参数启动独立草稿；已有文件作为单个绝对路径传入，以保留空格和换行。
-static void launchEditorWindow(NSBundle *bundle, NSString *path, NSString *placement) {
-    NSArray<NSString *> *arguments = path ? @[[NSURL fileURLWithPath:path].absoluteURL.path] : @[];
+// 在应用包与开发模式下使用同一参数序列，目录和文件名都保留为单个参数。
+static void launchEditorWindow(NSBundle *bundle, NSArray<NSString *> *arguments, NSString *placement) {
+    NSString *path = arguments.lastObject;
     void (^reportFailure)(NSError *) = ^(NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             NSAlert *alert = [[NSAlert alloc] init];
@@ -46,7 +47,7 @@ static void launchEditorWindow(NSBundle *bundle, NSString *path, NSString *place
 }
 
 // 以主屏左上为全局原点传递原窗口和可用桌面，保留副屏的负坐标并避开菜单栏与 Dock。
-static void launchCascadedWindow(NSBundle *bundle, NSString *path, NSRect sourceFrame, NSScreen *screen) {
+static void launchCascadedWindow(NSBundle *bundle, NSArray<NSString *> *arguments, NSRect sourceFrame, NSScreen *screen) {
     NSString *placement = nil;
     if (screen) {
         CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
@@ -56,18 +57,20 @@ static void launchCascadedWindow(NSBundle *bundle, NSString *path, NSRect source
                      NSWidth(screen.frame), NSHeight(screen.frame),
                      NSMinX(work), top - NSMaxY(work), NSMaxX(work), top - NSMinY(work)];
     }
-    launchEditorWindow(bundle, path, placement);
+    launchEditorWindow(bundle, arguments, placement);
 }
 
 // 菜单和 Finder 共用同一启动方式，确保新增窗口也使用当前应用包的身份。
-bool vast_open_new_window(const char *filePath) {
-    NSString *path = nil;
-    if (filePath != NULL) {
-        path = [NSFileManager.defaultManager stringWithFileSystemRepresentation:filePath length:strlen(filePath)];
-        if (!path) return false;
+bool vast_open_new_window(size_t count, const char *const *rawArguments) {
+    NSMutableArray<NSString *> *arguments = [NSMutableArray arrayWithCapacity:count];
+    for (size_t i = 0; i < count; i++) {
+        const char *raw = rawArguments[i];
+        NSString *argument = [NSFileManager.defaultManager stringWithFileSystemRepresentation:raw length:strlen(raw)];
+        if (!argument) return false;
+        [arguments addObject:argument];
     }
     NSWindow *source = NSApp.keyWindow ?: NSApp.mainWindow;
-    launchCascadedWindow(NSBundle.mainBundle, path, source.frame, source.screen);
+    launchCascadedWindow(NSBundle.mainBundle, arguments, source.frame, source.screen);
     return true;
 }
 
@@ -75,10 +78,10 @@ bool vast_open_new_window(const char *filePath) {
 
 // Finder 首个文档在主窗口创建时交付，后续文档使用独立窗口。
 - (void)openPath:(NSString *)path {
-    if (!self.windowCreated && !self.initialPath) {
+    if (!self.isTerminal && !self.windowCreated && !self.initialPath) {
         self.initialPath = path;
     } else {
-        launchEditorWindow(NSBundle.mainBundle, path, nil);
+        launchEditorWindow(NSBundle.mainBundle, @[[NSURL fileURLWithPath:path].absoluteURL.path], nil);
     }
 }
 
@@ -109,6 +112,8 @@ bool vast_open_new_window(const char *filePath) {
 - (void)willFinishLaunching:(NSNotification *)notification {
     [NSAppleEventManager.sharedAppleEventManager setEventHandler:self andSelector:@selector(openDocuments:reply:)
                                                     forEventClass:kCoreEventClass andEventID:kAEOpenDocuments];
+    // Rust 已消费终端启动参数；此窗口收到 Finder 文件时仍按文档事件另开窗口。
+    if (self.isTerminal) return;
     NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
     for (NSUInteger index = 1; index < arguments.count; index++) {
         [self openPath:arguments[index]];
@@ -118,9 +123,10 @@ bool vast_open_new_window(const char *filePath) {
 @end
 
 // Rust 主线程在事件循环启动前持有处理器，确保启动期间的 Finder 文件不会丢失。
-void *vast_watch_documents(void) {
+void *vast_watch_documents(bool isTerminal) {
     @autoreleasepool {
         VastDocumentEvents *events = [[VastDocumentEvents alloc] init];
+        events.isTerminal = isTerminal;
         [NSNotificationCenter.defaultCenter addObserver:events selector:@selector(willFinishLaunching:)
                                                    name:NSApplicationWillFinishLaunchingNotification object:nil];
         return (__bridge_retained void *)events;

@@ -143,6 +143,60 @@ fn show_path(ui: &mut Ui, path: &str) {
         .on_hover_text(path);
 }
 
+/// 不同类型的活动窗格共用底部状态栏的背景、字体和可用宽度。
+fn status_strip(ui: &mut Ui, bar: Rect) -> Ui {
+    let background = if ui.visuals().dark_mode {
+        Color32::from_rgb(0x24, 0x56, 0x37)
+    } else {
+        Color32::from_rgb(0x17, 0x5a, 0x68)
+    };
+    let ink = Color32::from_rgb(0xf0, 0xfa, 0xfb);
+    ui.painter().rect_filled(bar, 0, background);
+    ui.painter().hline(
+        bar.x_range(),
+        bar.top(),
+        (1.0, background.lerp_to_gamma(ink, 0.22)),
+    );
+    let mut strip = ui.new_child(
+        UiBuilder::new()
+            .max_rect(bar.shrink2(egui::vec2(10.0, 0.0)))
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    strip.shrink_clip_rect(bar);
+    strip.spacing_mut().item_spacing.x = 14.0;
+    // 通过栏内控件的前景色绘制，省略路径的悬浮提示可继续使用弹层自己的文字颜色。
+    let visuals = strip.visuals_mut();
+    visuals.disabled_alpha = 0.75;
+    visuals.widgets.noninteractive.fg_stroke.color = ink;
+    visuals.widgets.inactive.fg_stroke.color = ink;
+    visuals.widgets.hovered.fg_stroke.color = Color32::WHITE;
+    visuals.widgets.active.fg_stroke.color = Color32::WHITE;
+    strip
+}
+
+fn status_path(strip: &mut Ui, path: Option<&std::path::Path>) {
+    let bounds = strip.available_rect_before_wrap();
+    if bounds.is_positive() {
+        let mut left = strip.new_child(
+            UiBuilder::new()
+                .max_rect(bounds)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        left.shrink_clip_rect(bounds);
+        if let Some(path) = path {
+            show_path(&mut left, &path.to_string_lossy());
+        } else {
+            left.add(status_label(super::file_actions::UNTITLED_NAME));
+        }
+    }
+}
+
+pub(super) fn terminal_bar(ui: &mut Ui, bar: Rect, terminal: &super::terminal::TerminalPane) {
+    let mut strip = status_strip(ui, bar);
+    strip.add(status_label(terminal.status()));
+    status_path(&mut strip, Some(terminal.directory()));
+}
+
 impl Reader {
     /// 在窗口底部的公共区域显示活动窗格本帧的光标位置和文件状态。
     pub(super) fn show_status_bar(&mut self, ui: &mut Ui, bar: Rect) {
@@ -153,32 +207,7 @@ impl Reader {
         if format.is_some() {
             self.status.update(session, self.caret_byte());
         }
-        let background = if ui.visuals().dark_mode {
-            Color32::from_rgb(0x24, 0x56, 0x37)
-        } else {
-            Color32::from_rgb(0x17, 0x5a, 0x68)
-        };
-        let ink = Color32::from_rgb(0xf0, 0xfa, 0xfb);
-        ui.painter().rect_filled(bar, 0, background);
-        ui.painter().hline(
-            bar.x_range(),
-            bar.top(),
-            (1.0, background.lerp_to_gamma(ink, 0.22)),
-        );
-        let mut strip = ui.new_child(
-            UiBuilder::new()
-                .max_rect(bar.shrink2(egui::vec2(10.0, 0.0)))
-                .layout(Layout::right_to_left(Align::Center)),
-        );
-        strip.shrink_clip_rect(bar);
-        strip.spacing_mut().item_spacing.x = 14.0;
-        // 通过栏内控件的前景色绘制，省略路径的悬浮提示可继续使用弹层自己的文字颜色。
-        let visuals = strip.visuals_mut();
-        visuals.disabled_alpha = 0.75;
-        visuals.widgets.noninteractive.fg_stroke.color = ink;
-        visuals.widgets.inactive.fg_stroke.color = ink;
-        visuals.widgets.hovered.fg_stroke.color = Color32::WHITE;
-        visuals.widgets.active.fg_stroke.color = Color32::WHITE;
+        let mut strip = status_strip(ui, bar);
         let position = if format.is_some() {
             self.status.label()
         } else {
@@ -231,20 +260,8 @@ impl Reader {
                 mode.on_hover_text(reason);
             }
         }
-        let path_box = strip.available_rect_before_wrap();
-        if path_box.is_positive() {
-            let mut left = strip.new_child(
-                UiBuilder::new()
-                    .max_rect(path_box)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            left.shrink_clip_rect(path_box);
-            if let Some(path) = self.source_session().and_then(Session::path) {
-                show_path(&mut left, &path.to_string_lossy());
-            } else {
-                left.add(status_label(super::file_actions::UNTITLED_NAME));
-            }
-        }
+        let path = self.source_session().and_then(Session::path);
+        status_path(&mut strip, path);
         if encoding_button.enabled() {
             egui::Popup::menu(&encoding_button)
                 .align(egui::RectAlign::TOP_START)

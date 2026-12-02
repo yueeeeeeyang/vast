@@ -1,23 +1,29 @@
-//! 文件替换与关闭窗格共用离开确认；由工作区决定何时移除窗格或关闭原生窗口。
+//! 文档切换、打开终端和关闭窗格共用离开确认，由工作区交付窗格变更。
 mod encoding;
 #[cfg(test)]
 mod tests;
 
 use std::{
     borrow::Cow,
+    io,
     path::{Path, PathBuf},
 };
 
 use eframe::egui;
 use vast::{SaveTask, Session};
 
-use super::{Reader, dialog};
+use super::{PaneCommand, Reader, dialog};
 
 pub(super) const UNTITLED_NAME: &str = "Untitled";
 
 pub(super) enum OpenTarget {
     CurrentWindow,
     NewWindow,
+}
+
+/// 文档和终端的打开入口共用选择器，取消时返回空值并保留当前窗格。
+pub(super) fn choose_open_path() -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title("Open File").pick_file()
 }
 
 fn filename(path: Option<&Path>) -> Cow<'_, str> {
@@ -65,7 +71,15 @@ struct PendingSave {
 
 enum Departure {
     Open(PathBuf),
+    Terminal,
     Close,
+}
+
+impl Departure {
+    /// 关闭窗格和改为终端都会释放编辑器，须先等待后台副本清理完成。
+    fn closes_editor(&self) -> bool {
+        matches!(self, Self::Terminal | Self::Close)
+    }
 }
 
 impl FileActions {
@@ -95,7 +109,7 @@ impl FileActions {
 impl Reader {
     /// 两个打开入口使用同一个系统选择器，只有选定文件后才替换文档或启动窗口。
     pub(super) fn choose_file(&mut self, ctx: &egui::Context, target: OpenTarget) {
-        let path = rfd::FileDialog::new().set_title("Open File").pick_file();
+        let path = choose_open_path();
         self.open_chosen_file(ctx, target, path, |path| {
             crate::window::open_new_window(ctx, Some(path))
         });
@@ -136,6 +150,23 @@ impl Reader {
         self.request_departure(ctx, Departure::Open(path));
     }
 
+    /// 工作区启动终端前保留当前文档；保存、放弃修改和取消均沿用打开文件的流程。
+    pub(super) fn request_terminal(&mut self, ctx: &egui::Context) {
+        self.request_departure(ctx, Departure::Terminal);
+    }
+
+    /// 终端使用源文件所在目录，未命名草稿使用用户主目录；无法取得绝对目录时返回错误。
+    pub(super) fn terminal_directory(&self) -> io::Result<PathBuf> {
+        let directory = match self.source_session().and_then(Session::path) {
+            Some(path) => path.parent().map(Path::to_owned).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "无法确定文档所在目录")
+            })?,
+            None => std::env::home_dir()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法确定用户主目录"))?,
+        };
+        std::path::absolute(directory)
+    }
+
     /// 原生退出或关闭分割前，工作区须等待该窗格完成的操作或处理未保存内容。
     pub(super) fn needs_close_confirmation(&self) -> bool {
         self.files.has_dialog() || self.departure_blocked(&Departure::Close)
@@ -150,14 +181,14 @@ impl Reader {
     fn departure_blocked(&self, target: &Departure) -> bool {
         self.files.task.is_some()
             || self.source_session().is_some_and(Session::is_dirty)
-            || (matches!(target, Departure::Close) && self.copy_job.is_some())
+            || (target.closes_editor() && self.copy_job.is_some())
     }
 
     fn request_departure(&mut self, ctx: &egui::Context, target: Departure) {
         if self.files.pending.is_some() {
             return;
         }
-        if matches!(target, Departure::Close)
+        if target.closes_editor()
             && let Some(task) = &self.copy_job
         {
             task.cancel();
@@ -176,6 +207,7 @@ impl Reader {
     fn leave(&mut self, ctx: &egui::Context, target: Departure) {
         match target {
             Departure::Open(path) => self.load_file(ctx, path, None),
+            Departure::Terminal => self.pane_command = Some(PaneCommand::OpenTerminal),
             Departure::Close => self.files.close_decision = Some(true),
         }
     }
@@ -335,8 +367,12 @@ impl Reader {
         if self.files.pending.is_none() {
             return;
         }
-        let cancelling_copy =
-            matches!(self.files.pending, Some(Departure::Close)) && self.copy_job.is_some();
+        let cancelling_copy = self
+            .files
+            .pending
+            .as_ref()
+            .is_some_and(Departure::closes_editor)
+            && self.copy_job.is_some();
         let busy = self.files.task.is_some() || cancelling_copy;
         // 即使空白草稿的首次保存失败，离开确认也应允许重试该次保存。
         let needs_save = self.document_needs_save();

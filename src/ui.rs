@@ -11,6 +11,7 @@ mod navigation;
 mod scrollbar;
 mod split;
 mod status;
+mod terminal;
 mod workspace;
 
 use workspace::PaneCommand;
@@ -242,12 +243,7 @@ impl Reader {
 
     /// 正文右键菜单只在用户请求时出现，打开后沿用与快捷键相同的入口。
     fn document_menu(&mut self, ui: &mut egui::Ui) {
-        // 小窗口也要能滚动到菜单底部，预留弹层自身的上下边距。
-        let height = ui.ctx().content_rect().height()
-            - egui::Frame::popup(ui.style()).total_margin().sum().y;
-        egui::ScrollArea::vertical()
-            .max_height(height.max(0.0))
-            .show(ui, |ui| self.document_menu_items(ui));
+        workspace::scroll_menu(ui, |ui| self.document_menu_items(ui));
     }
 
     fn document_menu_items(&mut self, ui: &mut egui::Ui) {
@@ -261,41 +257,12 @@ impl Reader {
         let source_visible = self.markdown.mode != markdown::Mode::Reading;
         let can_navigate =
             source_visible && self.session.as_ref().and_then(Session::length).is_some();
-        ui.menu_button("Open File", |ui| {
-            for (label, target) in [
-                ("Current", OpenTarget::CurrentWindow),
-                ("New Window", OpenTarget::NewWindow),
-            ] {
-                if ui.button(label).clicked() {
-                    egui::Popup::close_all(ui.ctx());
-                    ui.close();
-                    self.choose_file(ui.ctx(), target);
-                }
+        if let Some(command) = workspace::window_menu(ui, self.can_close_split) {
+            match command {
+                PaneCommand::OpenTerminal => self.request_terminal(ui.ctx()),
+                PaneCommand::OpenFile(target) => self.choose_file(ui.ctx(), target),
+                other => self.pane_command = Some(other),
             }
-        });
-        if ui.button("New Window").clicked() {
-            ui.close();
-            if let Err(error) = crate::window::open_new_window(ui.ctx(), None) {
-                self.notice = Some(format!("无法打开新窗口：{error}"));
-            }
-        }
-        ui.menu_button("Split", |ui| {
-            use split::Direction::{Down, Left, Right, Up};
-            for (label, direction) in [("Right", Right), ("Left", Left), ("Down", Down), ("Up", Up)]
-            {
-                if ui.button(label).clicked() {
-                    self.pane_command = Some(PaneCommand::Split(direction));
-                    egui::Popup::close_all(ui.ctx());
-                    ui.close();
-                }
-            }
-        });
-        if ui
-            .add_enabled(self.can_close_split, egui::Button::new("Close Split"))
-            .clicked()
-        {
-            self.pane_command = Some(PaneCommand::Close);
-            ui.close();
         }
         let can_save =
             self.source_session().is_some_and(Session::is_editable) && self.document_needs_save();
@@ -358,6 +325,10 @@ impl Reader {
             }
         });
         self.encoding_menu(ui);
+        Self::theme_menu(ui);
+    }
+
+    fn theme_menu(ui: &mut egui::Ui) {
         ui.menu_button("Theme", |ui| {
             use egui::ThemePreference::{Dark, Light, System};
             let current = ui.ctx().options(|options| options.theme_preference);

@@ -1,6 +1,10 @@
 use super::*;
 use egui::{Event, PointerButton};
 
+#[cfg(unix)]
+#[path = "terminal_scrollbar.rs"]
+mod terminal_scrollbar;
+
 fn label_position(ctx: &egui::Context, reader: &mut Reader, label: &str) -> Pos2 {
     // 新弹层第一帧用于测量，右对齐按钮的位置由字形矩形决定。
     for _ in 0..2 {
@@ -536,4 +540,165 @@ fn panes_keep_their_theme_colors_when_focus_changes() {
     click(&ctx, &mut reader, left, PointerButton::Primary);
     assert_eq!(reader.active, split::PaneId::ROOT);
     check(&mut reader);
+}
+
+/// 操作真实子菜单，区分终端子菜单与顶级的新窗口操作。
+fn choose_current_terminal(ctx: &egui::Context, workspace: &mut Workspace, point: Pos2) {
+    click(ctx, workspace, point, PointerButton::Secondary);
+    let open = label_position(ctx, workspace, "Open Terminal");
+    assert!(label_position(ctx, workspace, "Open File").y < open.y);
+    assert!(open.y < label_position(ctx, workspace, "New Window").y);
+    find_input(ctx, workspace, vec![Event::PointerMoved(open)]);
+    let current = label_position(ctx, workspace, "Current");
+    let layer = ctx.layer_id_at(current).unwrap();
+    let choices: Vec<_> = painted_text(ctx, workspace)
+        .into_iter()
+        .filter(|(_, pos)| ctx.layer_id_at(*pos) == Some(layer))
+        .map(|(label, _)| label)
+        .collect();
+    assert_eq!(choices, ["Current", "New Window"]);
+    click(ctx, workspace, current, PointerButton::Primary);
+}
+
+#[test]
+fn terminal_menu_keeps_a_dirty_document_until_confirmed_and_uses_its_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("原文 档.txt");
+    std::fs::write(&path, "原文").unwrap();
+    let ctx = egui::Context::default();
+    let mut workspace = Workspace::new(&ctx, Some(path.clone()));
+    ready(&ctx, &mut workspace);
+    let at = egui::pos2(80.0, 50.0);
+    workspace
+        .session
+        .as_mut()
+        .unwrap()
+        .replace(0..0, "编辑")
+        .unwrap();
+    choose_current_terminal(&ctx, &mut workspace, at);
+    assert!(workspace.files.has_dialog());
+    let cancel = label_position(&ctx, &mut workspace, "Cancel");
+    click(&ctx, &mut workspace, cancel, PointerButton::Primary);
+    assert_eq!(active_text(&workspace), "编辑原文");
+    ready(&ctx, &mut workspace);
+    choose_current_terminal(&ctx, &mut workspace, at);
+    let discard = label_position(&ctx, &mut workspace, "Discard Changes");
+    click(&ctx, &mut workspace, discard, PointerButton::Primary);
+    frame(&ctx, &mut workspace, egui::RawInput::default());
+    let labels = painted_text(&ctx, &mut workspace);
+    let workspace::Pane::Terminal(terminal) = &workspace.panes[&workspace.active] else {
+        panic!("确认替换后活动窗格应显示终端");
+    };
+    assert_eq!(terminal.directory(), directory.path());
+    assert!(labels.iter().all(|(label, _)| label != "Editable"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "原文");
+}
+
+#[test]
+fn terminal_and_document_share_splits_and_cancelling_native_close_preserves_the_shell() {
+    let ctx = egui::Context::default();
+    let directory = tempfile::tempdir().unwrap();
+    let mut workspace =
+        Workspace::new_terminal_window(&ctx, directory.path().into(), Default::default());
+    let terminal_id = workspace.active;
+    let left = egui::pos2(80.0, 50.0);
+    let right = egui::pos2(600.0, 50.0);
+    scroll_frame(&ctx, &mut workspace, egui::vec2(900.0, 600.0), vec![]);
+    choose_split(&ctx, &mut workspace, left, "Right");
+    find_input(&ctx, &mut workspace, vec![Event::Text("待保存".into())]);
+    click(&ctx, &mut workspace, left, PointerButton::Primary);
+    assert_eq!(workspace.active, terminal_id);
+    let labels = painted_text(&ctx, &mut workspace);
+    assert!(
+        labels
+            .iter()
+            .any(|(label, _)| label == directory.path().to_str().unwrap())
+    );
+    let mut close = egui::RawInput::default();
+    close
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    frame(&ctx, &mut workspace, close);
+    let cancel = label_position(&ctx, &mut workspace, "Cancel");
+    click(&ctx, &mut workspace, cancel, PointerButton::Primary);
+    assert_eq!(active_text(&workspace), "待保存");
+    assert!(matches!(
+        &workspace.panes[&terminal_id],
+        workspace::Pane::Terminal(_)
+    ));
+    ready(&ctx, &mut workspace);
+    choose_close(&ctx, &mut workspace, left);
+    assert_eq!(workspace.panes.len(), 1);
+    click(&ctx, &mut workspace, right, PointerButton::Primary);
+    assert_eq!(active_text(&workspace), "待保存");
+}
+
+#[test]
+fn failed_terminal_start_leaves_the_current_document_available() {
+    let ctx = egui::Context::default();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("文档.txt");
+    std::fs::write(&path, "正文").unwrap();
+    let mut workspace = Workspace::new(&ctx, Some(path.clone()));
+    ready(&ctx, &mut workspace);
+    workspace.start_terminal(&ctx, directory.path().join("已移除的目录"));
+    assert_eq!(
+        workspace.session.as_ref().unwrap().path(),
+        Some(path.as_path())
+    );
+    assert_eq!(active_text(&workspace), "正文");
+    assert!(workspace.notice.as_deref().unwrap().contains("终端"));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn status_bar_tracks_cd_in_each_terminal_split() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let child = root.join("工作 目录");
+    std::fs::create_dir(&child).unwrap();
+    let ctx = egui::Context::default();
+    let mut workspace = Workspace::new_terminal_window(&ctx, root.clone(), Default::default());
+    let size = egui::vec2(1600.0, 500.0);
+    let left = Pos2::new(70.0, 50.0);
+    let await_path = |workspace: &mut Workspace, expected: &std::path::Path| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        loop {
+            let frame = scroll_frame(&ctx, workspace, size, vec![]);
+            if frame.shapes.iter().any(|item| {
+                matches!(&item.shape, egui::Shape::Text(text)
+                    if text.pos.y >= size.y - STATUS_BAR_HEIGHT
+                    && text.galley.text() == expected.to_str().unwrap())
+            }) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "状态栏未显示 {}",
+                expected.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    await_path(&mut workspace, &root);
+    scroll_frame(
+        &ctx,
+        &mut workspace,
+        size,
+        vec![
+            Event::Text("cd '工作 目录'".into()),
+            key_event(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    await_path(&mut workspace, &child);
+    choose_split(&ctx, &mut workspace, left, "Right");
+    workspace.start_terminal(&ctx, root.clone());
+    await_path(&mut workspace, &root);
+    click(&ctx, &mut workspace, left, PointerButton::Primary);
+    await_path(&mut workspace, &child);
+    choose_current_terminal(&ctx, &mut workspace, left);
+    await_path(&mut workspace, &child);
 }

@@ -1,6 +1,6 @@
 [package]
 name = "vast"
-version = "0.1.6"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
@@ -11,6 +11,7 @@ cc = "1"
 ab_glyph = "0.2"
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui_commonmark = { version = "0.22", features = ["embedded_image", "fetch", "svg"] }
+egui_term = { path = "vendor/egui_term" }
 htmd = "0.7"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jcdc-classfile = "=0.1.1"
@@ -37,7 +38,10 @@ async-process = "2"
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
 
 [patch.crates-io]
 # 基于上游 0.1.1 修正类体、字段和静态初始化块的缩进。升级时用 decompiled_class 回归测试核对。

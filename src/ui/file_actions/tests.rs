@@ -122,3 +122,80 @@ fn failed_save_and_cancelled_path_leave_the_pane_open_with_its_draft() {
         "草稿"
     );
 }
+
+#[test]
+fn terminal_uses_the_source_directory_and_waits_for_saving_an_untitled_draft() {
+    let ctx = egui::Context::default();
+    let mut pane = Reader::default();
+    pane.start_untitled(&ctx);
+    let home = std::env::home_dir().unwrap();
+    assert_eq!(
+        pane.terminal_directory().unwrap(),
+        std::path::absolute(home).unwrap()
+    );
+    pane.request_terminal(&ctx);
+    assert!(matches!(
+        pane.pane_command.take(),
+        Some(PaneCommand::OpenTerminal)
+    ));
+    assert!(pane.session.as_ref().unwrap().path().is_none());
+
+    pane.session
+        .as_mut()
+        .unwrap()
+        .replace(0..0, "草稿")
+        .unwrap();
+    pane.request_terminal(&ctx);
+    assert!(pane.files.has_dialog() && pane.pane_command.is_none());
+    let directory = tempfile::tempdir().unwrap();
+    pane.save_with_dialog(&ctx, || Some(directory.path().join("尚未创建/文档.txt")));
+    finish_tasks(&ctx, &mut pane);
+    assert!(pane.files.failure.is_some() && pane.pane_command.is_none());
+    pane.save_with_dialog(&ctx, || None);
+    assert!(!pane.files.has_dialog() && pane.pane_command.is_none());
+    assert!(pane.session.as_ref().unwrap().is_dirty());
+
+    let folder = directory.path().join("带 空格与'引号的目录");
+    fs::create_dir(&folder).unwrap();
+    let saved = folder.join("已保存.txt");
+    pane.request_terminal(&ctx);
+    pane.save_with_dialog(&ctx, || Some(saved.clone()));
+    assert!(pane.pane_command.is_none());
+    finish_tasks(&ctx, &mut pane);
+    assert_eq!(fs::read_to_string(saved).unwrap(), "草稿");
+    assert_eq!(pane.terminal_directory().unwrap(), folder);
+    assert!(matches!(
+        pane.pane_command.take(),
+        Some(PaneCommand::OpenTerminal)
+    ));
+    assert_eq!(pane.files.take_close_decision(), None);
+}
+
+#[test]
+fn failed_encoded_copy_keeps_terminal_request_pending_and_the_document_open() {
+    let ctx = egui::Context::default();
+    let directory = tempfile::tempdir().unwrap();
+    let mut pane = Reader::default();
+    pane.start_untitled(&ctx);
+    let (done, completed) = std::sync::mpsc::channel();
+    // 等工作线程完成再请求离开，稳定覆盖副本写入失败与取消请求相遇的情形。
+    pane.copy_job = Some(
+        vast::TranscodeTask::start(
+            pane.session.as_ref().unwrap(),
+            directory.path().join("缺少目录/副本.txt"),
+            vast::TextEncoding::Utf16Le,
+            true,
+            move || done.send(()).unwrap(),
+        )
+        .unwrap(),
+    );
+    completed.recv_timeout(Duration::from_secs(5)).unwrap();
+    pane.request_terminal(&ctx);
+    assert!(pane.files.has_dialog() && pane.pane_command.is_none());
+    finish_tasks(&ctx, &mut pane);
+    assert!(pane.files.failure.is_some());
+    assert!(pane.files.has_dialog() && pane.pane_command.is_none());
+    pane.files.cancel_departure();
+    assert!(!pane.files.has_dialog() && pane.pane_command.is_none());
+    assert!(pane.session.is_some());
+}

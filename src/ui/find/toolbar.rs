@@ -54,7 +54,7 @@ impl Toolbar {
     /// 输入框和模式开关共享一个轮廓。输入区单独接受键盘输入，按钮保持可独立聚焦。
     pub(super) fn text_edit(&self, ui: &mut Ui, query: &mut String) -> Response {
         let field_id = egui::Id::new(FIELD_ID);
-        paint_field(ui, self.field, field_id);
+        paint_field(ui, self.field);
         let icon_space = field_icon_space(ui);
         let lens = pos2(
             self.field.left() + icon_space / 2.0,

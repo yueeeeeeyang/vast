@@ -47,19 +47,22 @@ class WindowsInstallerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_icon(icon)
 
-    def test_sarasa_and_jcdc_licenses_are_required_and_must_match(self):
+    def test_third_party_licenses_are_required_and_must_match(self):
         with tempfile.TemporaryDirectory() as directory:
             extracted = Path(directory)
-            (extracted / "FiraCode-OFL.txt").write_bytes((ROOT / "assets/fonts/OFL.txt").read_bytes())
-            for installed, source in [("Sarasa-OFL.txt", "fonts/Sarasa-OFL.txt"),
-                                      ("jcdc-MIT.txt", "licenses/jcdc-MIT.txt")]:
+            for installed, source in [("FiraCode-OFL.txt", "assets/fonts/OFL.txt"),
+                                      ("Sarasa-OFL.txt", "assets/fonts/Sarasa-OFL.txt"),
+                                      ("jcdc-MIT.txt", "assets/licenses/jcdc-MIT.txt"),
+                                      ("egui_term-MIT.txt", "vendor/egui_term/LICENSE"),
+                                      ("alacritty_terminal-Apache-2.0.txt",
+                                       "assets/licenses/alacritty_terminal-Apache-2.0.txt")]:
                 with self.subTest(license=installed):
                     with self.assertRaisesRegex(ValueError, installed):
                         check_licenses(extracted)
                     (extracted / installed).write_bytes(b"")
                     with self.assertRaisesRegex(ValueError, installed):
                         check_licenses(extracted)
-                    (extracted / installed).write_bytes((ROOT / "assets" / source).read_bytes())
+                    (extracted / installed).write_bytes((ROOT / source).read_bytes())
             check_licenses(extracted)
 
     def test_package_round_trip_and_failed_rebuild(self):

@@ -114,7 +114,7 @@ impl Workspace {
         let rects = self.layout.rects(bounds);
         if rects.dividers.is_empty()
             || self.remaining_on_quit.is_some()
-            || self.panes[&self.active].files.has_dialog()
+            || self.panes[&self.active].has_dialog()
             || ctx.input(|i| !i.focused || i.key_pressed(egui::Key::Escape))
         {
             self.divider_drag = None;

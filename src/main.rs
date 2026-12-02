@@ -21,7 +21,7 @@ fn application_viewport(icon_png: &[u8]) -> Result<egui::ViewportBuilder, image:
         .with_icon(icon))
 }
 
-/// 启动桌面窗口。首个命令行参数可指定初始文件，图标或图形后端初始化失败时返回错误。
+/// 启动文档或终端窗口。参数无效、图标或图形后端初始化失败时返回错误。
 fn main() -> eframe::Result {
     if let Some(result) = vast::run_class_worker(std::env::args_os().skip(1)) {
         if let Err(error) = result {
@@ -30,8 +30,10 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    let terminal = window::terminal_directory(std::env::args_os().skip(1))
+        .map_err(|error| eframe::Error::AppCreation(error.into()))?;
     #[cfg(target_os = "macos")]
-    let documents = macos_documents::Documents::watch()?;
+    let documents = macos_documents::Documents::watch(terminal.is_some())?;
     #[cfg(target_os = "macos")]
     let initial_file = || documents.initial_file();
     #[cfg(not(target_os = "macos"))]
@@ -52,11 +54,13 @@ fn main() -> eframe::Result {
         "Vast",
         options,
         Box::new(|creation| {
-            Ok(Box::new(ui::Workspace::new_window(
-                &creation.egui_ctx,
-                initial_file(),
-                startup,
-            )))
+            let workspace = match terminal {
+                Some(directory) => {
+                    ui::Workspace::new_terminal_window(&creation.egui_ctx, directory, startup)
+                }
+                None => ui::Workspace::new_window(&creation.egui_ctx, initial_file(), startup),
+            };
+            Ok(Box::new(workspace))
         }),
     )
 }

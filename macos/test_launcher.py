@@ -25,7 +25,7 @@ PROBE = r"""
 #import "launcher.m"
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc != 4 && argc != 5) return 1;
+        if (argc < 4 || argc > 6) return 1;
         NSString *identifier = @(argv[1]), *path = @(argv[2]), *action = @(argv[3]);
         NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
             kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
@@ -54,8 +54,8 @@ int main(int argc, const char *argv[]) {
                 rect.origin.y = NSMaxY(NSScreen.screens.firstObject.frame) - NSMaxY(rect);
                 for (NSScreen *screen in NSScreen.screens) {
                     if (NSPointInRect(NSMakePoint(NSMidX(rect), NSMidY(rect)), screen.frame)) {
-                        NSString *document = argc == 5 ? @(argv[4]) : nil;
-                        launchCascadedWindow([NSBundle bundleWithURL:app.bundleURL], document, rect, screen);
+                        NSArray *arguments = [NSProcessInfo.processInfo.arguments subarrayWithRange:NSMakeRange(4, argc - 4)];
+                        launchCascadedWindow([NSBundle bundleWithURL:app.bundleURL], arguments, rect, screen);
                         // 保持异步启动请求的事件循环，直至测试端确认新窗口已出现。
                         [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:25]];
                         return 5;
@@ -205,7 +205,42 @@ class LauncherTests(unittest.TestCase):
         selected, = self.files("新文档 '中文'\n记录.txt")
         self.check_new_window(selected)
 
-    def check_new_window(self, selected=None):
+    def assert_shell_directory(self, process, directory):
+        """向系统查询独立窗口的子进程，确认 Shell 已取得指定的工作目录。"""
+        def shell_has_working_directory():
+            children = subprocess.run(["/usr/bin/pgrep", "-P", str(process)],
+                                      capture_output=True, text=True, timeout=5)
+            if children.returncode == 1:
+                return False
+            children.check_returncode()
+            result = subprocess.run(["/usr/sbin/lsof", "-t", "-a", "-p",
+                                     ",".join(children.stdout.split()), "-d", "cwd", "--",
+                                     directory], capture_output=True, text=True, timeout=10)
+            if result.returncode == 1 and not result.stderr:
+                return False
+            result.check_returncode()
+            return bool(result.stdout.strip())
+
+        self.wait_for(shell_has_working_directory, "独立终端的 Shell 未在指定目录启动")
+
+    def test_finder_document_after_terminal_launch_opens_in_another_window(self):
+        directory = self.root / "初始终端目录"
+        directory.mkdir()
+        self.open("--args", "--vast-terminal", directory)
+        terminal, = self.windows(1)
+        self.assert_shell_directory(terminal, directory)
+        selected, = self.files("Finder 文档.txt")
+        self.open(selected)
+        windows = self.windows(2)
+        self.assertIn(terminal, windows)
+        self.assert_documents([selected], windows - {terminal})
+
+    def test_terminal_opens_in_its_own_cascaded_window_and_directory(self):
+        directory = self.root / "工作 '目录'\n含换行"
+        directory.mkdir()
+        self.check_new_window(terminal_directory=directory)
+
+    def check_new_window(self, selected=None, terminal_directory=None):
         document, = self.files("已有的文档.txt")
         self.open(document)
         original = self.windows(1)
@@ -213,6 +248,8 @@ class LauncherTests(unittest.TestCase):
         command = [self.probe, self.identifier, self.bundle, "new-window"]
         if selected:
             command.append(selected)
+        if terminal_directory:
+            command.extend(["--vast-terminal", terminal_directory])
         with subprocess.Popen(command) as request:
             try:
                 both = self.windows(2)
@@ -224,6 +261,9 @@ class LauncherTests(unittest.TestCase):
         self.assert_documents([document], original)
         if selected:
             self.assert_documents([selected], both - original)
+        if terminal_directory:
+            child_window, = both - original
+            self.assert_shell_directory(child_window, terminal_directory)
 
         def staggered():
             bounds = [app["bounds"] for app in self.inspect() if app["windows"] == 1]

@@ -11,9 +11,11 @@ from build_installer import ICON_SIZES, ROOT, check_windows_executable
 
 
 LICENSES = {
-    "FiraCode-OFL.txt": "fonts/OFL.txt",
-    "Sarasa-OFL.txt": "fonts/Sarasa-OFL.txt",
-    "jcdc-MIT.txt": "licenses/jcdc-MIT.txt",
+    "FiraCode-OFL.txt": "assets/fonts/OFL.txt",
+    "Sarasa-OFL.txt": "assets/fonts/Sarasa-OFL.txt",
+    "jcdc-MIT.txt": "assets/licenses/jcdc-MIT.txt",
+    "egui_term-MIT.txt": "vendor/egui_term/LICENSE",
+    "alacritty_terminal-Apache-2.0.txt": "assets/licenses/alacritty_terminal-Apache-2.0.txt",
 }
 
 
@@ -21,7 +23,7 @@ def check_licenses(extracted: Path) -> None:
     """逐字节核对随包分发的第三方许可证，缺失或内容变化时指出文件名。"""
     for installed, source in LICENSES.items():
         path = extracted / installed
-        if not path.is_file() or not filecmp.cmp(path, ROOT / "assets" / source, shallow=False):
+        if not path.is_file() or not filecmp.cmp(path, ROOT / source, shallow=False):
             raise ValueError(f"安装包中的许可证缺失或与原文不一致：{installed}")
 
 

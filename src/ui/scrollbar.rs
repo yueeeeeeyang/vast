@@ -551,8 +551,15 @@ struct VerticalDrag {
     drag: Drag,
 }
 
-/// 返回纵向导航请求、按住状态及待绘制的滑块。拖动期间固定坐标单位与行程，
-/// 避免索引恰好完成时将旧的字节比例误解为行号，或被晚到的视口结果拉回。
+#[derive(Default)]
+struct VerticalInteraction {
+    target: Option<VerticalDrag>,
+    held: bool,
+    released: bool,
+    thumb: Option<Thumb>,
+}
+
+/// 文档拖动期间固定坐标单位，避免索引完成后将先前的字节位置误解为行号。
 pub(super) fn vertical_bar(
     ui: &mut Ui,
     rect: Rect,
@@ -560,9 +567,58 @@ pub(super) fn vertical_bar(
     editor_hovered: bool,
 ) -> (Option<Navigation>, bool, Option<Thumb>) {
     let id = ui.id().with("文档位置");
+    let bar = vertical_thumb(ui, id, rect, position, editor_hovered);
+    let navigation = bar
+        .target
+        .map(|target| target.unit.navigation(target.drag.offset));
+    (navigation, bar.held, bar.thumb)
+}
+
+/// 终端的滚动偏移从底部计数，滑块则从历史首行向下定位。
+pub(super) fn terminal_bar(
+    ui: &mut Ui,
+    bounds: Rect,
+    scrollback: egui_term::Scrollback,
+) -> (Option<usize>, bool, Option<Thumb>) {
+    let history = scrollback.history_rows;
+    let visible = scrollback.visible_rows as f64;
+    let position = (history > 0).then(|| VerticalPosition {
+        unit: VerticalUnit::Line,
+        offset: history.saturating_sub(scrollback.display_offset) as u64,
+        maximum: history as u64,
+        row_fraction: 0.0,
+        visible_fraction: visible / (history as f64 + visible),
+    });
+    let [_, track] = tracks(bounds);
+    let bar = vertical_thumb(
+        ui,
+        ui.id().with("终端历史"),
+        track,
+        position,
+        pane_hovered(ui, bounds),
+    );
+    let offset = bar.target.map(|target| {
+        // 拖动过程中可能有新输出。拉到最底端时应恢复跟随最新输出。
+        if target.drag.offset == target.drag.maximum {
+            0
+        } else {
+            history.saturating_sub(target.drag.offset as usize)
+        }
+    });
+    (offset, bar.held || bar.released, bar.thumb)
+}
+
+/// 两种窗格共享纵向滑块的绘制和鼠标捕获，仅滑块自身接收拖动。
+fn vertical_thumb(
+    ui: &mut Ui,
+    id: egui::Id,
+    rect: Rect,
+    position: Option<VerticalPosition>,
+    editor_hovered: bool,
+) -> VerticalInteraction {
     let Some(position) = position.filter(|pos| rect.is_positive() && pos.maximum > 0) else {
         ui.data_mut(|d| d.remove::<VerticalDrag>(id));
-        return (None, false, None);
+        return VerticalInteraction::default();
     };
     let (offset, maximum, fraction) = (position.offset, position.maximum, position.row_fraction);
     let track = Track::new(rect, Axis::Vertical, position.visible_fraction);
@@ -589,8 +645,8 @@ pub(super) fn vertical_bar(
                     maximum,
                 ),
             });
-            if let Some(value) = held.drag.move_to(point.y, held.drag.maximum) {
-                target = Some(held.unit.navigation(value));
+            if held.drag.move_to(point.y, held.drag.maximum).is_some() {
+                target = Some(*held);
             }
         }
         if let Some(held) = drag {
@@ -614,7 +670,12 @@ pub(super) fn vertical_bar(
         bounds: rect,
         visible_state: pointer.visible_state(editor_hovered),
     };
-    (target, pointer.held, Some(thumb))
+    VerticalInteraction {
+        target,
+        held: pointer.held,
+        released: pointer.released,
+        thumb: Some(thumb),
+    }
 }
 
 #[cfg(test)]

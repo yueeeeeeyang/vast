@@ -1,38 +1,77 @@
 use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand};
-use std::{io, path::Path};
+use std::{
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+};
 
 pub(crate) const COMPACT_WINDOW: Vec2 = Vec2::new(540.0, 280.0);
 const MAX_INITIAL_SIZE: Vec2 = Vec2::new(1200.0, 800.0);
 const SCREEN_FRACTION: f32 = 2.0 / 3.0;
 const CASCADE_OFFSET: f32 = 28.0;
 const NEW_WINDOW_ENV: &str = "VAST_NEW_WINDOW";
+const TERMINAL_FLAG: &str = "--vast-terminal";
+
+/// 文件参数由原有文档入口接管；终端标志必须只携带一个完整的目录参数。
+pub(crate) fn terminal_directory(
+    mut arguments: impl Iterator<Item = OsString>,
+) -> io::Result<Option<PathBuf>> {
+    if arguments.next().as_deref() != Some(std::ffi::OsStr::new(TERMINAL_FLAG)) {
+        return Ok(None);
+    }
+    match (arguments.next(), arguments.next()) {
+        (Some(directory), None) if !directory.is_empty() => Ok(Some(directory.into())),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "终端启动请求需要一个工作目录",
+        )),
+    }
+}
 
 /// 从当前安装位置启动独立窗口。传入文件时在新窗口打开，省略路径时创建草稿。
 /// 路径和启动错误交给原窗口，macOS 的异步启动错误由 AppKit 显示。
-pub(crate) fn open_new_window(_ctx: &egui::Context, path: Option<&Path>) -> io::Result<()> {
-    // 应用包可从不同工作目录启动；绝对路径也避免文件名与内部命令行参数冲突。
-    let path = path.map(std::path::absolute).transpose()?;
+pub(crate) fn open_new_window(ctx: &egui::Context, path: Option<&Path>) -> io::Result<()> {
+    let path = path
+        .map(std::path::absolute)
+        .transpose()?
+        .map(PathBuf::into_os_string);
+    launch_window(ctx, path.as_slice())
+}
+
+/// 在独立的 Vast 窗口启动终端，目录作为单独的系统参数传递，支持空格及换行。
+pub(crate) fn open_terminal_window(ctx: &egui::Context, directory: &Path) -> io::Result<()> {
+    launch_window(
+        ctx,
+        &[
+            TERMINAL_FLAG.into(),
+            std::path::absolute(directory)?.into_os_string(),
+        ],
+    )
+}
+
+fn launch_window(_ctx: &egui::Context, arguments: &[OsString]) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::{
             ffi::{CString, c_char},
             os::unix::ffi::OsStrExt,
-            ptr,
         };
         unsafe extern "C" {
-            fn vast_open_new_window(path: *const c_char) -> bool;
+            fn vast_open_new_window(count: usize, arguments: *const *const c_char) -> bool;
         }
-        let path = path
-            .map(|p| CString::new(p.as_os_str().as_bytes()))
-            .transpose()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "文件路径含有空字符"))?;
-        // 菜单在主线程调用；AppKit 在函数返回前将路径复制到独立窗口的启动参数。
-        if unsafe { vast_open_new_window(path.as_ref().map_or(ptr::null(), |p| p.as_ptr())) } {
+        let encoded: Vec<_> = arguments
+            .iter()
+            .map(|argument| CString::new(argument.as_bytes()))
+            .collect::<Result<_, _>>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "窗口启动参数含有空字符"))?;
+        let pointers: Vec<_> = encoded.iter().map(|argument| argument.as_ptr()).collect();
+        // AppKit 在函数返回前复制所有参数，之后的异步启动无需借用 Rust 内存。
+        if unsafe { vast_open_new_window(pointers.len(), pointers.as_ptr()) } {
             Ok(())
         } else {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "无法转换所选文件的 macOS 路径",
+                "无法转换 macOS 窗口启动参数",
             ))
         }
     }
@@ -46,11 +85,7 @@ pub(crate) fn open_new_window(_ctx: &egui::Context, path: Option<&Path>) -> io::
             let origin = outer.min * _ctx.pixels_per_point();
             format!("{},{}", origin.x, origin.y)
         });
-        launch_editor(
-            &std::env::current_exe()?,
-            path.as_deref(),
-            geometry.as_deref(),
-        )
+        launch_editor(&std::env::current_exe()?, arguments, geometry.as_deref())
     }
 }
 
@@ -107,13 +142,11 @@ fn parent_geometry(ctx: &egui::Context) -> io::Result<Option<String>> {
 #[cfg(any(not(target_os = "macos"), test))]
 fn editor_command(
     executable: &Path,
-    path: Option<&Path>,
+    arguments: &[OsString],
     geometry: Option<&str>,
 ) -> std::process::Command {
     let mut child = std::process::Command::new(executable);
-    if let Some(path) = path {
-        child.arg(path);
-    }
+    child.args(arguments);
     if let Some(geometry) = geometry {
         child.env(NEW_WINDOW_ENV, geometry);
     } else {
@@ -123,8 +156,12 @@ fn editor_command(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn launch_editor(executable: &Path, path: Option<&Path>, geometry: Option<&str>) -> io::Result<()> {
-    let command = editor_command(executable, path, geometry);
+fn launch_editor(
+    executable: &Path,
+    arguments: &[OsString],
+    geometry: Option<&str>,
+) -> io::Result<()> {
+    let command = editor_command(executable, arguments, geometry);
     // Linux 需要回收退出的子进程，异步回收允许任一窗口先关闭。
     #[cfg(target_os = "linux")]
     let mut command = async_process::Command::from(command);
@@ -328,27 +365,50 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let missing = directory.path().join("不存在的 Vast");
         assert_eq!(
-            launch_editor(&missing, None, None).unwrap_err().kind(),
+            launch_editor(&missing, &[], None).unwrap_err().kind(),
             std::io::ErrorKind::NotFound
         );
     }
 
     #[test]
-    fn new_windows_pass_only_the_selected_file_and_the_current_parent_geometry() {
+    fn new_windows_keep_terminal_and_file_arguments_separate_from_geometry() {
         use std::ffi::OsStr;
         let executable = std::env::current_exe().unwrap();
         let selected = Path::new("中文 空格 '引号'\n日志.txt");
         let placement = "-1400,120,1800,1200,1,-1800,24,0,1160";
-        for file in [None, Some(selected)] {
+        for arguments in [
+            vec![],
+            vec![selected.into()],
+            vec![TERMINAL_FLAG.into(), selected.into()],
+        ] {
             for geometry in [None, Some(placement)] {
-                let command = editor_command(&executable, file, geometry);
+                let command = editor_command(&executable, &arguments, geometry);
                 assert_eq!(command.get_program(), executable.as_os_str());
-                assert!(command.get_args().eq(file.into_iter().map(Path::as_os_str)));
+                assert!(command.get_args().eq(&arguments));
                 assert_eq!(
                     command.get_envs().collect::<Vec<_>>(),
                     [(OsStr::new(NEW_WINDOW_ENV), geometry.map(OsStr::new))]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn terminal_flag_requires_one_directory_and_leaves_document_arguments_alone() {
+        let directory = "工作 目录\n带换行";
+        let parse = |args: &[&str]| terminal_directory(args.iter().map(OsString::from));
+        assert_eq!(
+            parse(&[TERMINAL_FLAG, directory]).unwrap(),
+            Some(directory.into())
+        );
+        assert_eq!(parse(&[]).unwrap(), None);
+        assert_eq!(parse(&["文件", "另一份文件"]).unwrap(), None);
+        for args in [
+            &[TERMINAL_FLAG][..],
+            &[TERMINAL_FLAG, ""],
+            &[TERMINAL_FLAG, directory, "多余参数"],
+        ] {
+            assert_eq!(parse(args).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         }
     }
 

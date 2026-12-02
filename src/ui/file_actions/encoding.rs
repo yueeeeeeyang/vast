@@ -153,7 +153,12 @@ impl Reader {
             }
             Err(error) => {
                 let message = format!("无法保存编码副本：{error}");
-                if matches!(self.files.pending, Some(Departure::Close)) {
+                if self
+                    .files
+                    .pending
+                    .as_ref()
+                    .is_some_and(Departure::closes_editor)
+                {
                     self.files.failure = Some(message);
                 } else {
                     self.notice = Some(message);

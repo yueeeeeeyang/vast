@@ -50,21 +50,15 @@ pub(super) fn surface(visuals: &Visuals) -> Frame {
         })
 }
 
-/// 多个控件共用输入区轮廓时，仅文本输入焦点点亮边线。
-pub(super) fn paint_field(ui: &Ui, rect: Rect, field_id: Id) {
+/// 查找与跳转的输入框始终使用主题的普通边框，键盘焦点由文本光标指示。
+pub(super) fn paint_field(ui: &Ui, rect: Rect) {
     let visuals = ui.visuals();
-    let focused = ui.memory(|memory| memory.has_focus(field_id));
-    let (widget, stroke) = if focused {
-        (&visuals.widgets.active, visuals.selection.stroke)
-    } else {
-        let idle = &visuals.widgets.inactive;
-        (idle, idle.bg_stroke)
-    };
+    let widget = &visuals.widgets.inactive;
     ui.painter().rect(
         rect,
         widget.corner_radius,
         visuals.text_edit_bg_color(),
-        stroke,
+        widget.bg_stroke,
         StrokeKind::Inside,
     );
 }
@@ -73,7 +67,7 @@ pub(super) fn paint_field(ui: &Ui, rect: Rect, field_id: Id) {
 pub(super) fn jump_field(ui: &mut Ui, field_id: Id, target: &mut String) -> Response {
     let size = navigation_field_size(ui, ui.spacing().interact_size.x);
     let (field, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    paint_field(ui, field, field_id);
+    paint_field(ui, field);
     let icon_space = field_icon_space(ui);
     let center = field.left_center() + egui::vec2(icon_space / 2.0, 0.0);
     let stroke = Stroke::new(1.4_f32, ui.visuals().weak_text_color());

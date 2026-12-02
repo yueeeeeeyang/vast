@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::ptr::NonNull;
 
 unsafe extern "C" {
-    fn vast_watch_documents() -> *mut c_void;
+    fn vast_watch_documents(is_terminal: bool) -> *mut c_void;
     fn vast_initial_document(
         events: *mut c_void,
         accept: extern "C" fn(*mut c_void, *const c_char),
@@ -17,10 +17,10 @@ unsafe extern "C" {
 pub(crate) struct Documents(NonNull<c_void>);
 
 impl Documents {
-    /// 在原生事件循环启动前订阅通知；无法创建处理器时返回启动错误。
-    pub(crate) fn watch() -> eframe::Result<Self> {
+    /// 在原生事件循环启动前订阅 Finder 通知，终端窗口收到的文档会交给独立窗口。
+    pub(crate) fn watch(is_terminal: bool) -> eframe::Result<Self> {
         // 原生函数返回一个已由 ARC 保留的对象，Drop 负责归还所有权。
-        NonNull::new(unsafe { vast_watch_documents() })
+        NonNull::new(unsafe { vast_watch_documents(is_terminal) })
             .map(Self)
             .ok_or_else(|| eframe::Error::AppCreation("无法注册 macOS 文档处理器".into()))
     }

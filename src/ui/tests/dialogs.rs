@@ -34,20 +34,24 @@ fn painted_panel<'a>(
         .unwrap_or_else(|| panic!("缺少 {label} 浮层的背景和阴影"))
 }
 
-/// 从带焦点的输入框边线读取实际尺寸，避免把面板内边距或操作按钮算作输入区域。
-fn painted_field(output: &egui::FullOutput, panel: Rect, stroke: egui::Stroke) -> Rect {
-    output
-        .shapes
-        .iter()
-        .find_map(|item| match &item.shape {
-            egui::Shape::Rect(field)
-                if field.stroke == stroke && panel.contains_rect(field.rect) =>
-            {
-                Some(field.rect)
-            }
-            _ => None,
-        })
-        .expect("浮层应完整绘制获得焦点的输入框")
+/// 用提示文字的起始位置定位外框，窄窗格即使裁掉后半段也能检查是否叠画额外的高亮。
+fn painted_field<'a>(
+    output: &'a egui::FullOutput,
+    panel: Rect,
+    hint: &str,
+) -> &'a egui::epaint::RectShape {
+    let position = painted_label(output, hint).left_center() + egui::vec2(1.0, 0.0);
+    let mut fields = output.shapes.iter().filter_map(|item| match &item.shape {
+        egui::Shape::Rect(field)
+            if panel.contains_rect(field.rect) && field.rect.contains(position) =>
+        {
+            Some(field)
+        }
+        _ => None,
+    });
+    let field = fields.next().expect("浮层应完整绘制输入框");
+    assert!(fields.next().is_none(), "输入框只应绘制一次边框");
+    field
 }
 
 fn open_dialog_document(
@@ -101,9 +105,11 @@ fn find_and_jump_share_menu_styling_and_roomy_fields_in_both_themes() {
         let row_height = painted_label(&output, "Go to…").center().y
             - painted_label(&output, "Find…").center().y
             - ctx.style().spacing.item_spacing.y;
-        let dialog_bounds = |output: &egui::FullOutput, label: &str| {
+        let dialog_bounds = |output: &egui::FullOutput, label: &str, hint: &str| {
             let panel = menu_bounds(output, label);
-            let field = painted_field(output, panel, ctx.style().visuals.selection.stroke);
+            let field = painted_field(output, panel, hint);
+            assert_eq!(field.stroke, ctx.style().visuals.widgets.inactive.bg_stroke);
+            let field = field.rect;
             assert!(
                 (field.width() - 240.0).abs() <= 1.0,
                 "{label} 输入框实际宽度为 {}",
@@ -127,7 +133,7 @@ fn find_and_jump_share_menu_styling_and_roomy_fields_in_both_themes() {
         reader.open_find(&ctx);
         scroll_frame(&ctx, &mut reader, size, vec![]);
         let output = scroll_frame(&ctx, &mut reader, size, vec![]);
-        let find = dialog_bounds(&output, "Find");
+        let find = dialog_bounds(&output, "Find", "Find");
         let fields = ["Find", "Aa", ".*", "— / —"].map(|label| painted_label(&output, label));
         assert!(fields.iter().all(|field| find.contains_rect(*field)));
         assert!(
@@ -138,7 +144,8 @@ fn find_and_jump_share_menu_styling_and_roomy_fields_in_both_themes() {
         reader.open_jump(&ctx);
         scroll_frame(&ctx, &mut reader, size, vec![]);
         let output = scroll_frame(&ctx, &mut reader, size, vec![]);
-        let jump = dialog_bounds(&output, "Go");
+        let jump_hint = "Byte offset, %, or :line";
+        let jump = dialog_bounds(&output, "Go", jump_hint);
         let anchor = Pos2::new(size.x - 16.0, 10.0);
         assert!((find.right_top() - anchor).length() <= 0.5 / ctx.pixels_per_point());
         assert!(
@@ -149,10 +156,12 @@ fn find_and_jump_share_menu_styling_and_roomy_fields_in_both_themes() {
             (find.height() - jump.height()).abs() < 1.0,
             "{find:?} {jump:?}"
         );
-        let hint = painted_label(&output, "Byte offset, %, or :line");
+        let hint = painted_label(&output, jump_hint);
         let go = painted_label(&output, "Go");
         assert!(
-            painted_field(&output, jump, ctx.style().visuals.selection.stroke).contains_rect(hint)
+            painted_field(&output, jump, jump_hint)
+                .rect
+                .contains_rect(hint)
         );
         assert!(jump.contains_rect(hint) && jump.contains_rect(go) && hint.right() < go.left());
         find_input(
@@ -182,6 +191,51 @@ fn find_and_jump_share_menu_styling_and_roomy_fields_in_both_themes() {
             egui::PointerButton::Primary,
         );
         assert!(!reader.jump_open);
+    }
+}
+
+#[test]
+fn hovering_over_unfocused_find_and_jump_fields_keeps_their_normal_border() {
+    for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
+        let (ctx, mut reader, _file) = open_dialog_document(visuals);
+        let size = egui::vec2(700.0, 400.0);
+        for (label, hint, id) in [
+            ("Find", "Find", egui::Id::new("查找文字")),
+            (
+                "Go",
+                "Byte offset, %, or :line",
+                egui::Id::new(JUMP_FIELD_ID),
+            ),
+        ] {
+            if label == "Find" {
+                reader.open_find(&ctx);
+            } else {
+                reader.open_jump(&ctx);
+            }
+            scroll_frame(&ctx, &mut reader, size, vec![]);
+            let output = scroll_frame(&ctx, &mut reader, size, vec![]);
+            let position = painted_label(&output, hint).center();
+            assert!(
+                ctx.memory(|memory| memory.has_focus(id)),
+                "{label} 应有键盘焦点"
+            );
+            let output = scroll_frame(
+                &ctx,
+                &mut reader,
+                size,
+                vec![
+                    key_event(Key::Tab, Modifiers::NONE),
+                    egui::Event::PointerMoved(position),
+                ],
+            );
+            let input = ctx.read_response(id).unwrap();
+            assert!(
+                input.hovered() && !input.has_focus(),
+                "{label} 此时应仅有悬停状态"
+            );
+            let field = painted_field(&output, painted_panel(&output, label).0.rect, hint);
+            assert_eq!(field.stroke, ctx.style().visuals.widgets.inactive.bg_stroke);
+        }
     }
 }
 
@@ -218,7 +272,12 @@ fn resizing_a_split_pane_keeps_find_and_jump_controls_visible() {
                 pane.expand(0.5).contains_rect(panel),
                 "{label} 调整大小后超出活动窗格 {pane:?}"
             );
-            let field = painted_field(&output, panel, ctx.style().visuals.selection.stroke);
+            let hint = if is_find {
+                "Find"
+            } else {
+                "Byte offset, %, or :line"
+            };
+            let field = painted_field(&output, panel, hint).rect;
             assert!(field.height() >= 26.0);
             if width == 440.0 {
                 assert!(field.width() > field.height() && field.width() < pane.width());

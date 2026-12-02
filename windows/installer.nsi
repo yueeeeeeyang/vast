@@ -59,6 +59,8 @@ Section "Vast"
   File /oname=FiraCode-OFL.txt "../assets/fonts/OFL.txt"
   File "../assets/fonts/Sarasa-OFL.txt"
   File "../assets/licenses/jcdc-MIT.txt"
+  File /oname=egui_term-MIT.txt "../vendor/egui_term/LICENSE"
+  File "../assets/licenses/alacritty_terminal-Apache-2.0.txt"
   ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "Vast"
@@ -114,6 +116,8 @@ Section "Uninstall"
   Delete "$INSTDIR\FiraCode-OFL.txt"
   Delete "$INSTDIR\Sarasa-OFL.txt"
   Delete "$INSTDIR\jcdc-MIT.txt"
+  Delete "$INSTDIR\egui_term-MIT.txt"
+  Delete "$INSTDIR\alacritty_terminal-Apache-2.0.txt"
   Delete "$SMPROGRAMS\Vast.lnk"
   IfErrors 0 remove_menu
   removal_failed:
