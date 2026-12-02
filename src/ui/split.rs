@@ -236,6 +236,33 @@ pub(super) struct PaneRects {
 }
 
 impl PaneRects {
+    /// 选择指定方向上边缘最近、且侧边有交集的窗格；相邻多个分区时优先靠近当前中心。
+    pub(super) fn neighbor(&self, from: PaneId, direction: Direction) -> Option<PaneId> {
+        let (_, source) = self.panes.iter().find(|(id, _)| *id == from)?;
+        let (axis, positive) = match direction {
+            Direction::Right => (0, true),
+            Direction::Left => (0, false),
+            Direction::Down => (1, true),
+            Direction::Up => (1, false),
+        };
+        let across = 1 - axis;
+        self.panes
+            .iter()
+            .filter_map(|(id, rect)| {
+                let gap = if positive {
+                    rect.min[axis] - source.max[axis]
+                } else {
+                    source.min[axis] - rect.max[axis]
+                };
+                let overlap = rect.max[across].min(source.max[across])
+                    - rect.min[across].max(source.min[across]);
+                let offset = (rect.center()[across] - source.center()[across]).abs();
+                (gap >= 0.0 && overlap > 0.0 && *id != from).then_some((*id, gap, offset))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)))
+            .map(|(id, _, _)| id)
+    }
+
     /// 点击按左闭右开、上闭下开归属，分隔线上的按压不会误激活两侧的文档。
     pub(super) fn pane_at(&self, pos: Pos2) -> Option<PaneId> {
         self.panes.iter().find_map(|(id, rect)| {

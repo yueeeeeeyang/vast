@@ -52,7 +52,11 @@ pub(in crate::ui) fn window_menu(ui: &mut egui::Ui, can_close_split: bool) -> Op
     ui.menu_button("Split", |ui| {
         use Direction::{Down, Left, Right, Up};
         for (label, direction) in [("Right", Right), ("Left", Left), ("Down", Down), ("Up", Up)] {
-            if ui.button(label).clicked() {
+            let mut button = egui::Button::new(label);
+            if let Some(keys) = super::keyboard::split_keys(direction) {
+                button = button.shortcut_text(ui.ctx().format_shortcut(&keys));
+            }
+            if ui.add(button).clicked() {
                 command = Some(PaneCommand::Split(direction));
                 egui::Popup::close_all(ui.ctx());
                 ui.close();

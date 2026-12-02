@@ -60,7 +60,7 @@ pub(super) fn observe<T>(
 
 /// 查询 Shell 在内核中的当前目录，保留原始文件名；进程已退出或权限不足时返回系统错误。
 #[cfg(target_os = "macos")]
-fn shell_directory(pid: u32, default_shell: bool) -> io::Result<Option<PathBuf>> {
+pub(super) fn shell_directory(pid: u32, default_shell: bool) -> io::Result<Option<PathBuf>> {
     use std::{
         ffi::OsString,
         mem::{size_of, MaybeUninit},
@@ -70,23 +70,10 @@ fn shell_directory(pid: u32, default_shell: bool) -> io::Result<Option<PathBuf>>
     let mut pid = libc::pid_t::try_from(pid)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Shell 进程号无效"))?;
     if default_shell {
-        // Alacritty 通过 login 启动账户默认 Shell。只查看 login 的直接子进程，
-        // 初始化结束前先等候，避免把前台命令或登录期间的辅助进程当作 Shell。
-        let mut children: [libc::pid_t; 2] = [0; 2];
-        let count = unsafe {
-            libc::proc_listchildpids(
-                pid,
-                children.as_mut_ptr().cast(),
-                size_of_val(&children) as i32,
-            )
-        };
-        if count < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if count != 1 {
+        let Some(shell) = login_shell_pid(pid)? else {
             return Ok(None);
-        }
-        pid = children[0];
+        };
+        pid = shell;
     }
     let mut info = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
     let size = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
@@ -131,8 +118,25 @@ fn shell_directory(pid: u32, default_shell: bool) -> io::Result<Option<PathBuf>>
     ))
 }
 
+/// login 的直接子进程才是交互 Shell；启动或退出期间可能暂时没有唯一子进程。
+#[cfg(target_os = "macos")]
+pub(super) fn login_shell_pid(pid: libc::pid_t) -> io::Result<Option<libc::pid_t>> {
+    let mut children: [libc::pid_t; 2] = [0; 2];
+    let count = unsafe {
+        libc::proc_listchildpids(
+            pid,
+            children.as_mut_ptr().cast(),
+            size_of_val(&children) as i32,
+        )
+    };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((count == 1).then_some(children[0]))
+}
+
 /// procfs 的 cwd 链接随 Shell 的 chdir 更新，进程退出后读取会返回系统错误。
 #[cfg(target_os = "linux")]
-fn shell_directory(pid: u32, _default_shell: bool) -> io::Result<Option<PathBuf>> {
+pub(super) fn shell_directory(pid: u32, _default_shell: bool) -> io::Result<Option<PathBuf>> {
     std::fs::read_link(format!("/proc/{pid}/cwd")).map(Some)
 }

@@ -1,7 +1,7 @@
 //! 非模态查找。每次提交绑定查询文字和匹配模式，输入停顿后自动更新。
 
 mod repeat;
-mod toolbar;
+pub(super) mod toolbar;
 
 use std::{ops::Range, time::Duration};
 
@@ -201,7 +201,7 @@ impl FindBar {
         } else {
             None
         };
-        let field = bar.text_edit(ui, &mut self.query);
+        let field = bar.text_edit(ui, &mut self.query, egui::Id::new(FIELD_ID));
         let selection_start = selection_start.filter(|_| !field.changed());
         if field.changed() {
             self.selection_read = None;
@@ -212,6 +212,7 @@ impl FindBar {
             "Aa",
             "Match case",
             self.options.case_sensitive,
+            AREA_ID,
         )
         .clicked();
         let regex_clicked = mode_button(
@@ -220,6 +221,7 @@ impl FindBar {
             ".*",
             "Use regular expression",
             self.options.regex,
+            AREA_ID,
         )
         .clicked();
         let mode_changed = case_clicked || regex_clicked;

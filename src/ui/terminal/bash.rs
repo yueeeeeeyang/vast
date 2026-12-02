@@ -118,6 +118,7 @@ __vast_report_command"#,
             format!(
                 r#"
 PS1='$(printf "ready\n" >> "$HOME/prompts.ready")> '
+bind '"@":"led"'
 __test_vast_prompt=$PROMPT_COMMAND
 PROMPT_COMMAND=$VAST_TEST_ORIGINAL
 if (( BASH_VERSINFO[0] > 4 || BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4 )); then
@@ -163,27 +164,44 @@ fi"#
             },
         )
         .unwrap();
-        let mut send =
-            |bytes: &[u8]| backend.process_command(BackendCommand::Write(bytes.to_vec()));
+        fn send(backend: &mut TerminalBackend, bytes: &[u8]) {
+            backend.process_command(BackendCommand::Write(bytes.to_vec()));
+        }
         wait_for_prompt(&prompts, 1);
-        send(b"false | true\r");
+        send(&mut backend, b"false | true\r");
         let reference = wait_for_prompt(&prompts, 2);
         let pipeline_status = reference.lines().last().unwrap();
-        send(b"PROMPT_COMMAND=$__test_vast_prompt\r");
+        send(&mut backend, b"PROMPT_COMMAND=$__test_vast_prompt\r");
         wait_for_prompt(&prompts, 3);
         let accepted = "printf '%s;%3B&' 中文 >/dev/null";
-        send(format!("{accepted}\r").as_bytes());
+        send(&mut backend, format!("{accepted}\r").as_bytes());
         wait_for_prompt(&prompts, 4);
-        send(b" : private\r");
+        send(&mut backend, b" : private\r");
         wait_for_prompt(&prompts, 5);
-        send(b": skip-title\r");
+        send(&mut backend, b": skip-title\r");
         wait_for_prompt(&prompts, 6);
-        send(b"\r");
+        send(&mut backend, b"\r");
         wait_for_prompt(&prompts, 7);
-        send(b": cancelled");
-        send(&[3]);
+        // 只有 Readline 真正开始读取后才会展开该绑定；单看 PS1 的文件标记会提前发出 Ctrl+C。
+        send(&mut backend, b": cancel@");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let screen = backend.sync();
+            let text: String = screen.cells.iter().map(|cell| cell.c).collect();
+            if text.contains(": cancelled") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Readline 尚未接收草稿，网格 {:?}，屏幕 {}",
+                screen.terminal_size,
+                text.trim()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        send(&mut backend, &[3]);
         wait_for_prompt(&prompts, 8);
-        send(b"false\r");
+        send(&mut backend, b"false\r");
         let records = wait_for_prompt(&prompts, 9);
         assert_eq!(
             records.lines().last(),
@@ -191,7 +209,7 @@ fi"#
             "用户提示符应看到 false 的退出码"
         );
         let check_status = r#"printf %s "$?" > exit-status"#;
-        send(format!("{check_status}\r").as_bytes());
+        send(&mut backend, format!("{check_status}\r").as_bytes());
         wait_for_prompt(&prompts, 10);
         assert_eq!(
             fs::read_to_string(root.path().join("exit-status")).unwrap(),
@@ -203,14 +221,14 @@ fi"#
         let mut history_file = fs::OpenOptions::new().append(true).open(&history).unwrap();
         writeln!(history_file, "{foreign_command}").unwrap();
         fs::write(root.path().join("import"), "").unwrap();
-        send(b"false | true\r");
+        send(&mut backend, b"false | true\r");
         let records = wait_for_prompt(&prompts, 11);
         assert_eq!(
             records.lines().last(),
             Some(pipeline_status),
             "DEBUG={user_debug_trap}"
         );
-        send(b" : private after import\r");
+        send(&mut backend, b" : private after import\r");
         wait_for_prompt(&prompts, 12);
         let imported = fs::read_to_string(root.path().join("imported")).unwrap();
         assert!(
@@ -218,7 +236,7 @@ fi"#
             "{imported:?}"
         );
         let blocked = r#"printf ready | cat > ready; read -r answer"#;
-        send(format!("{blocked}\r").as_bytes());
+        send(&mut backend, format!("{blocked}\r").as_bytes());
         let deadline = Instant::now() + Duration::from_secs(5);
         while !root.path().join("ready").exists() {
             assert!(Instant::now() < deadline, "Bash 未开始执行读取命令");
@@ -239,9 +257,15 @@ fi"#
                 }
             }
         }
-        send(b"input for read\r");
+        if reports_before_execution {
+            assert!(
+                backend.has_foreground_job().unwrap(),
+                "在 Shell 本进程中阻塞的 read 也须受保护"
+            );
+        }
+        send(&mut backend, b"input for read\r");
         wait_for_prompt(&prompts, 13);
-        send(b"exit 0\r");
+        send(&mut backend, b"exit 0\r");
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match events

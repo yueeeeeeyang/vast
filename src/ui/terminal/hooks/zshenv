@@ -11,6 +11,7 @@ fi
 
 function __vast_command_preexec {
     builtin emulate -L zsh
+    builtin printf '\033]2;vast-shell:busy\007' >&2
     local line="${1:-$3}"
     line="${line[1,1024]}"
     line="${line//[[:cntrl:]]/ }"
@@ -18,3 +19,7 @@ function __vast_command_preexec {
     builtin printf '\033]2;vast-command:%s\007' "${line//;/%3B}" >&2
 }
 preexec_functions+=(__vast_command_preexec)
+function __vast_command_precmd {
+    builtin printf '\033]2;vast-shell:ready\007' >&2
+}
+precmd_functions+=(__vast_command_precmd)

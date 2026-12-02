@@ -1,5 +1,8 @@
 //! 工作区按窗格隔离文档与终端，统一协调布局、焦点、状态栏和原生窗口操作。
+mod departure;
 mod divider;
+use departure::{TerminalAction, TerminalConfirmation};
+mod keyboard;
 mod menu;
 pub(super) use menu::{PaneCommand, scroll_menu, window_menu};
 
@@ -72,6 +75,14 @@ impl Pane {
                 response.context_menu(|ui| {
                     scroll_menu(ui, |ui| {
                         command = window_menu(ui, is_split);
+                        let keys = ctx.format_shortcut(&TerminalPane::find_shortcut());
+                        if ui
+                            .add(egui::Button::new("Find…").shortcut_text(keys))
+                            .clicked()
+                        {
+                            terminal.open_find(ctx);
+                            ui.close();
+                        }
                         Reader::theme_menu(ui);
                     });
                 });
@@ -83,7 +94,7 @@ impl Pane {
     fn terminal_directory(&self) -> std::io::Result<PathBuf> {
         match self {
             Self::Document(reader) => reader.terminal_directory(),
-            Self::Terminal(terminal) => Ok(terminal.directory().to_owned()),
+            Self::Terminal(terminal) => terminal.launch_directory(),
         }
     }
 }
@@ -99,6 +110,8 @@ pub(crate) struct Workspace {
     last_divider_click: Option<divider::DividerClick>,
     quit_confirmed: bool,
     terminal_notice: Option<String>,
+    terminal_confirmation: Option<TerminalConfirmation>,
+    opening_terminal_file: Option<Box<Reader>>,
     displayed_terminal_title: Option<String>,
 }
 
@@ -142,6 +155,8 @@ impl Workspace {
             last_divider_click: None,
             quit_confirmed: false,
             terminal_notice: None,
+            terminal_confirmation: None,
+            opening_terminal_file: None,
             displayed_terminal_title: None,
         }
     }
@@ -161,6 +176,9 @@ impl Workspace {
             previous.editor.suspend_input();
             previous.editor.cancel_clipboard_read();
         }
+        if let Pane::Terminal(previous) = self.active_pane() {
+            previous.close_find(ctx);
+        }
         egui::Popup::close_all(ctx);
         self.active = id;
         if let Some(reader) = self.active_pane().reader_mut() {
@@ -171,19 +189,33 @@ impl Workspace {
     }
 
     fn split(&mut self, ctx: &egui::Context, direction: Direction) {
-        let mut reader = Reader::default();
-        reader.start_untitled(ctx);
-        if reader.session.is_none() {
-            if let Some(error) = reader.notice {
-                self.report_error(ctx, error);
+        let pane = match &self.panes[&self.active] {
+            Pane::Document(_) => {
+                let mut reader = Reader::default();
+                reader.start_untitled(ctx);
+                if let Some(error) = reader.notice.take() {
+                    self.report_error(ctx, error);
+                    return;
+                }
+                Pane::Document(Box::new(reader))
             }
-            return;
-        }
+            Pane::Terminal(terminal) => match terminal
+                .launch_directory()
+                .and_then(|directory| TerminalPane::start(ctx, &directory))
+            {
+                Ok(terminal) => Pane::Terminal(Box::new(terminal)),
+                Err(error) => {
+                    self.report_error(ctx, format!("无法拆分终端：{error}"));
+                    return;
+                }
+            },
+        };
+        // 先创建内容，再调整布局；目录已删除或启动 Shell 失败时保留原来的分区和焦点。
         let id = self
             .layout
             .split(self.active, direction)
             .expect("活动窗格必须可拆分");
-        self.panes.insert(id, Pane::Document(Box::new(reader)));
+        self.panes.insert(id, pane);
         self.activate(ctx, id);
     }
 
@@ -197,6 +229,10 @@ impl Workspace {
 
     /// 先建立新会话，只有成功后才释放原文档或原终端。
     pub(super) fn start_terminal(&mut self, ctx: &egui::Context, directory: PathBuf) {
+        self.request_terminal_action(ctx, TerminalAction::OpenTerminal(directory));
+    }
+
+    fn replace_with_terminal(&mut self, ctx: &egui::Context, directory: PathBuf) {
         match TerminalPane::start(ctx, &directory) {
             Ok(terminal) => {
                 *self.active_pane() = Pane::Terminal(Box::new(terminal));
@@ -224,7 +260,7 @@ impl Workspace {
                 if let Some(reader) = self.active_pane().reader_mut() {
                     reader.request_close(ctx);
                 } else {
-                    self.close_split(ctx);
+                    self.request_terminal_action(ctx, TerminalAction::CloseSplit);
                 }
             }
             PaneCommand::OpenTerminal | PaneCommand::NewTerminalWindow => {
@@ -246,28 +282,27 @@ impl Workspace {
                 }
             }
             PaneCommand::OpenFile(target) => {
-                let Some(path) = file_actions::choose_open_path() else {
-                    return;
-                };
-                match target {
-                    OpenTarget::CurrentWindow => {
-                        let mut reader = Reader::default();
-                        reader.load_file(ctx, path, None);
-                        if let Some(error) = reader.notice.take() {
-                            self.report_error(ctx, error);
-                        } else {
-                            *self.active_pane() = Pane::Document(Box::new(reader));
-                            ctx.request_repaint();
-                        }
-                    }
-                    OpenTarget::NewWindow => {
-                        if let Err(error) = crate::window::open_new_window(ctx, Some(&path)) {
-                            self.report_error(
-                                ctx,
-                                format!("无法在新窗口打开 {}：{error}", path.display()),
-                            );
-                        }
-                    }
+                if let Some(path) = file_actions::choose_open_path() {
+                    self.open_selected_file(ctx, target, path);
+                }
+            }
+        }
+    }
+
+    /// 文件选择器返回路径后，只有替换当前窗格才需要原终端授权。
+    pub(super) fn open_selected_file(
+        &mut self,
+        ctx: &egui::Context,
+        target: OpenTarget,
+        path: PathBuf,
+    ) {
+        match target {
+            OpenTarget::CurrentWindow => {
+                self.request_terminal_action(ctx, TerminalAction::OpenFile(path));
+            }
+            OpenTarget::NewWindow => {
+                if let Err(error) = crate::window::open_new_window(ctx, Some(&path)) {
+                    self.report_error(ctx, format!("无法在新窗口打开 {}：{error}", path.display()));
                 }
             }
         }
@@ -278,17 +313,16 @@ impl Workspace {
         if self.quit_confirmed || !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        if self.remaining_on_quit.is_some() || self.panes[&self.active].has_dialog() {
+        if self.has_modal() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             return;
         }
-        // 先询问活动文档，再按创建顺序处理其余文档。
+        // 先询问活动窗格；一处取消即可保留全部窗格及已经获准关闭的终端任务。
         let pending: VecDeque<_> = std::iter::once(self.active)
             .chain(self.panes.keys().copied().filter(|&id| id != self.active))
-            .filter(|id| {
-                self.panes[id]
-                    .reader()
-                    .is_some_and(Reader::needs_close_confirmation)
+            .filter(|id| match &self.panes[id] {
+                Pane::Document(reader) => reader.needs_close_confirmation(),
+                Pane::Terminal(terminal) => !matches!(terminal.has_running_task(), Ok(false)),
             })
             .collect();
         if !pending.is_empty() {
@@ -315,27 +349,37 @@ impl Workspace {
     }
 
     fn confirm_next_pane(&mut self, ctx: &egui::Context) {
-        if let Some(next) = self
+        while let Some(next) = self
             .remaining_on_quit
             .as_mut()
             .and_then(VecDeque::pop_front)
         {
+            let warning = match &self.panes[&next] {
+                Pane::Terminal(terminal) => match TerminalConfirmation::warning(terminal) {
+                    Some(message) => Some(TerminalConfirmation {
+                        action: TerminalAction::Quit,
+                        message,
+                    }),
+                    None => continue,
+                },
+                Pane::Document(_) => None,
+            };
             self.activate(ctx, next);
-            self.active_pane()
-                .reader_mut()
-                .expect("退出队列只包含待确认文档")
-                .request_close(ctx);
+            self.terminal_confirmation = warning;
+            if let Some(reader) = self.active_pane().reader_mut() {
+                reader.request_close(ctx);
+            }
             ctx.request_repaint();
-        } else {
-            self.remaining_on_quit = None;
-            self.quit_confirmed = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
+        self.remaining_on_quit = None;
+        self.quit_confirmed = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     /// 弹出菜单可能横跨几个窗格，只有编辑区本层的按压或文件拖放才切换文档。
     fn activation_point(&self, ui: &egui::Ui) -> Option<Pos2> {
-        if self.remaining_on_quit.is_some() || self.panes[&self.active].has_dialog() {
+        if self.has_modal() {
             return None;
         }
         let point = ui.input(|i| {
@@ -354,6 +398,7 @@ impl Workspace {
     }
 
     pub(super) fn show(&mut self, ctx: &egui::Context) {
+        self.poll_terminal_file(ctx);
         for reader in self.panes.values_mut().filter_map(Pane::reader_mut) {
             reader.poll_document(ctx);
         }
@@ -388,12 +433,29 @@ impl Workspace {
                 if let Some(id) = self.activation_point(ui).and_then(|p| rects.pane_at(p)) {
                     self.activate(ctx, id);
                 }
+                if !self.has_modal() && !egui::Popup::is_any_open(ctx) {
+                    match keyboard::shortcut(ctx, is_split) {
+                        Some(keyboard::Action::Split(direction)) => {
+                            command = Some(PaneCommand::Split(direction));
+                        }
+                        Some(keyboard::Action::Focus(direction)) => {
+                            if let Some(id) = rects.neighbor(self.active, direction) {
+                                self.activate(ctx, id);
+                            }
+                        }
+                        None => {}
+                    }
+                }
                 for (id, rect) in rects.panes {
                     let content = self.panes.get_mut(&id).expect("布局窗格必须存在");
                     let active = id == self.active;
                     let mut pane = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect));
                     pane.shrink_clip_rect(rect);
-                    if self.remaining_on_quit.is_some() || self.terminal_notice.is_some() {
+                    if self.remaining_on_quit.is_some()
+                        || self.terminal_notice.is_some()
+                        || self.terminal_confirmation.is_some()
+                        || self.opening_terminal_file.is_some()
+                    {
                         pane.disable();
                     }
                     if let Some(selected) = content.show(ctx, &mut pane, id, active, is_split) {
@@ -432,6 +494,7 @@ impl Workspace {
             }
         }
         self.finish_close(ctx);
+        self.confirm_terminal_action(ctx);
         // 正文与状态栏均已绘制，再切换到本帧就绪的预览。
         for reader in self.panes.values_mut().filter_map(Pane::reader_mut) {
             reader.poll_json(ctx);

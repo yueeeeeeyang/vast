@@ -5,7 +5,6 @@ use eframe::egui::{
     WidgetType, pos2, vec2,
 };
 
-use super::FIELD_ID;
 use crate::ui::dialog::{field_icon_space, navigation_field_size, paint_field};
 
 const COUNT_FONT_SIZE: f32 = 12.0;
@@ -18,10 +17,10 @@ pub(super) struct Counter {
     pub(super) loading: bool,
 }
 
-pub(super) struct Toolbar {
+pub(in crate::ui) struct Toolbar {
     field: Rect,
-    pub(super) case_button: Rect,
-    pub(super) regex_button: Rect,
+    pub(in crate::ui) case_button: Rect,
+    pub(in crate::ui) regex_button: Rect,
 }
 
 impl Toolbar {
@@ -35,6 +34,10 @@ impl Toolbar {
         );
         let size = navigation_field_size(ui, largest.size().x);
         let (field, _) = ui.allocate_exact_size(size, Sense::hover());
+        Self::from_rect(ui, field)
+    }
+
+    pub(in crate::ui) fn from_rect(ui: &Ui, field: Rect) -> Self {
         let slot_width = field_icon_space(ui);
         let slot = |right: f32| {
             Rect::from_min_max(
@@ -52,8 +55,12 @@ impl Toolbar {
     }
 
     /// 输入框和模式开关共享一个轮廓。输入区单独接受键盘输入，按钮保持可独立聚焦。
-    pub(super) fn text_edit(&self, ui: &mut Ui, query: &mut String) -> Response {
-        let field_id = egui::Id::new(FIELD_ID);
+    pub(in crate::ui) fn text_edit(
+        &self,
+        ui: &mut Ui,
+        query: &mut String,
+        field_id: egui::Id,
+    ) -> Response {
         paint_field(ui, self.field);
         let icon_space = field_icon_space(ui);
         let lens = pos2(
@@ -121,14 +128,15 @@ impl Toolbar {
 }
 
 /// 两个模式开关始终可用。切换时可保留键盘焦点和屏幕阅读器的选中语义。
-pub(super) fn mode_button(
+pub(in crate::ui) fn mode_button(
     ui: &mut Ui,
     rect: Rect,
     symbol: &str,
     label: &str,
     active: bool,
+    scope: impl std::hash::Hash,
 ) -> Response {
-    let response = ui.interact(rect, egui::Id::new((super::AREA_ID, label)), Sense::click());
+    let response = ui.interact(rect, egui::Id::new((scope, label)), Sense::click());
     response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, active, label));
     let visuals = ui.style().interact_selectable(&response, active);
     let surface = rect.shrink(1.0);

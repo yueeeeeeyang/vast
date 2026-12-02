@@ -1,6 +1,7 @@
 //! 终端窗格独占本机 Shell 与 PTY；会话退出后保留最后的终端画面。
 #[cfg(unix)]
 mod bash;
+mod find;
 #[cfg(windows)]
 mod powershell;
 #[cfg(unix)]
@@ -17,6 +18,7 @@ use egui_term::{BackendSettings, PtyEvent, TerminalBackend, TerminalView};
 
 pub(super) struct TerminalPane {
     backend: TerminalBackend,
+    find: Option<find::TerminalFind>,
     // Shell 异步读取启动钩子，临时文件的生命周期需覆盖会话。
     _startup_files: Option<tempfile::TempDir>,
     events: Receiver<PtyEvent>,
@@ -82,6 +84,7 @@ impl TerminalPane {
         let backend = TerminalBackend::new(ctx.clone(), sender, settings)?;
         Ok(Self {
             backend,
+            find: None,
             _startup_files: files,
             events,
             directory,
@@ -107,7 +110,19 @@ impl TerminalPane {
                 PtyEvent::Error(message) => self.status = Some(message),
             }
         }
-        let view = TerminalView::new(ui, &mut self.backend).set_focus(active);
+        if active && find::take_shortcut(ui) {
+            self.open_find(ui.ctx());
+        }
+        let searching = self.find.is_some();
+        if let Some(find) = self.find.as_mut() {
+            let close = ui
+                .add_enabled_ui(active, |ui| find.show(ui, &mut self.backend))
+                .inner;
+            if close {
+                self.close_find(ui.ctx());
+            }
+        }
+        let view = TerminalView::new(ui, &mut self.backend).set_focus(active && !searching);
         let mut thumb = None;
         let response = view.show_with_scrollbar(ui, |ui, bounds, scrollback| {
             let (offset, captured, overlay) =
@@ -115,6 +130,9 @@ impl TerminalPane {
             thumb = overlay;
             (offset, captured)
         });
+        if searching && active && response.clicked_by(egui::PointerButton::Primary) {
+            self.close_find(ui.ctx());
+        }
         if let Some(thumb) = thumb {
             thumb.paint(ui);
         }
@@ -126,9 +144,44 @@ impl TerminalPane {
         &self.directory
     }
 
+    /// 新 Shell 继承此会话的目录；同一目录保留状态栏上的符号链接拼写。
+    pub(super) fn launch_directory(&self) -> io::Result<PathBuf> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(path) = self.backend.shell_directory()?
+            && path != self.directory
+        {
+            match same_file::is_same_file(&path, &self.directory) {
+                Ok(true) => {}
+                Ok(false) => return Ok(path),
+                // 之前显示的路径可能已随目录改名而消失，此时直接使用内核给出的新路径。
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(path),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(self.directory.clone())
+    }
+
     /// 首条命令执行前显示终端名称，之后沿用该会话最近执行的命令。
     pub(super) fn title(&self) -> &str {
         &self.title
+    }
+
+    /// 查询该会话正在执行的任务，系统查询失败时让调用方保留终端并请求确认。
+    pub(super) fn has_running_task(&self) -> io::Result<bool> {
+        #[cfg(unix)]
+        {
+            self.backend.has_foreground_job()
+        }
+        #[cfg(windows)]
+        {
+            if self.backend.exited() {
+                return Ok(false);
+            }
+            match self.backend.shell_is_busy() {
+                Some(busy) => Ok(busy),
+                None => powershell::has_child_process(self.backend.pty_id()),
+            }
+        }
     }
 
     /// 返回状态栏右侧的退出或错误提示，正常运行时目录使用整行宽度。
@@ -203,6 +256,9 @@ mod tests;
 
 #[cfg(all(test, unix))]
 mod vim_test;
+
+#[cfg(all(test, unix))]
+mod tui_test;
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod locale_test;

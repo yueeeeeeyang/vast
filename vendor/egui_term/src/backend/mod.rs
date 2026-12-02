@@ -2,10 +2,11 @@
 mod directory_report;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod locale;
-#[cfg(windows)]
 mod reporting_pty;
 mod scrollback;
+mod search;
 pub mod settings;
+mod shell_activity;
 pub use scrollback::Scrollback;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix_directory;
@@ -151,7 +152,10 @@ impl From<TerminalSize> for WindowSize {
 
 pub struct TerminalBackend {
     pty_id: u32,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    default_shell: bool,
     url_regex: RegexSearch,
+    search: Option<search::GridSearch>,
     term: Arc<FairMutex<Term<EventProxy>>>,
     size: TerminalSize,
     events: EventProxy,
@@ -210,17 +214,19 @@ impl TerminalBackend {
             ))?
             .into();
         let event_proxy = EventProxy {
+            modified_return: Arc::default(),
+            search_dirty: Arc::default(),
             context: app_context,
             events: pty_event_proxy_sender,
             commands: Arc::default(),
             exited: Arc::default(),
+            shell_activity: Arc::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             directory_observer: Arc::default(),
         };
         let term = Term::new(config, &terminal_size, event_proxy.clone());
         let initial_content = RenderableContent::default();
         let term = Arc::new(FairMutex::new(term));
-        #[cfg(windows)]
         let pty = reporting_pty::ReportingPty::new(pty, event_proxy.clone());
         let pty_event_loop = EventLoop::new(term.clone(), event_proxy.clone(), pty, true, false)?;
         event_proxy
@@ -231,6 +237,8 @@ impl TerminalBackend {
         let url_regex = RegexSearch::new(r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file://|git://|ssh:|ftp://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{-}\^⟨⟩`]+"#).unwrap();
         // 让回收线程持有事件循环返回的 PTY，避免等待子进程退出时阻塞界面。
         let observer = event_proxy.clone();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let default_shell = pty_config.shell.is_none();
         std::thread::Builder::new()
             .name(format!("vast-pty-{pty_id}"))
             .spawn(move || {
@@ -239,7 +247,7 @@ impl TerminalBackend {
                 unix_directory::observe(
                     pty_id,
                     pty_config.working_directory,
-                    pty_config.shell.is_none(),
+                    default_shell,
                     &observer,
                     &event_loop,
                 );
@@ -252,7 +260,10 @@ impl TerminalBackend {
 
         Ok(Self {
             pty_id,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            default_shell,
             url_regex,
+            search: None,
             term: term.clone(),
             size: terminal_size,
             events: event_proxy,
@@ -262,12 +273,27 @@ impl TerminalBackend {
         })
     }
 
+    /// 新开窗格时查询 Shell 的实际目录，避免用户刚执行 cd 而目录观察线程尚未刷新。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn shell_directory(&self) -> std::io::Result<Option<std::path::PathBuf>> {
+        if self.events.exited.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        match unix_directory::shell_directory(self.pty_id, self.default_shell) {
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) => {
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
     pub fn process_command(&mut self, cmd: BackendCommand) {
         let term = self.term.clone();
         let mut term = term.lock();
         match cmd {
             BackendCommand::Write(input) => {
                 if !input.is_empty() && !self.exited() {
+                    self.events.shell_activity.submitted_input(&input);
                     self.write(input);
                     term.scroll_display(Scroll::Bottom);
                 }
@@ -325,6 +351,16 @@ impl TerminalBackend {
     pub fn sync(&mut self) -> &RenderableContent {
         let term = self.term.clone();
         let mut terminal = term.lock();
+        self.last_content.search_current = if let Some(search) = &mut self.search {
+            let dirty = self.events.search_dirty.swap(false, Ordering::AcqRel);
+            if search.refresh(&mut terminal, dirty) {
+                self.events.context.request_repaint();
+            }
+            search.visible(&terminal, dirty, &mut self.last_content.search_matches)
+        } else {
+            self.last_content.search_matches.clear();
+            None
+        };
         let selectable_range = match &terminal.selection {
             Some(s) => s.to_range(&terminal),
             None => None,
@@ -352,8 +388,51 @@ impl TerminalBackend {
         &self.last_content
     }
 
+    pub(crate) fn modified_return(&self) -> bool {
+        self.events.modified_return.load(Ordering::Relaxed)
+    }
+
     pub fn exited(&self) -> bool {
         self.events.exited.load(Ordering::Acquire)
+    }
+
+    /// 已接入的 Shell 在执行和返回提示符时显式报告状态，其他 Shell 返回未知。
+    pub fn shell_is_busy(&self) -> Option<bool> {
+        self.events.shell_activity.is_busy()
+    }
+
+    /// 在离开窗格时读取内核的前台组；即使用户移除了提示符钩子，外部作业仍受保护。
+    #[cfg(unix)]
+    pub fn has_foreground_job(&self) -> Result<bool> {
+        use std::os::fd::AsRawFd;
+        if self.exited() {
+            return Ok(false);
+        }
+        if self.shell_is_busy() == Some(true) {
+            return Ok(true);
+        }
+        let foreground = unsafe { libc::tcgetpgrp(self.controller.as_raw_fd()) };
+        if foreground < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let shell = self.pty_id as libc::pid_t;
+        if foreground == 0 || foreground == shell {
+            return Ok(false);
+        }
+        #[cfg(target_os = "macos")]
+        let shell = if self.default_shell {
+            match unix_directory::login_shell_pid(shell)? {
+                Some(child) => child,
+                None => return Ok(true),
+            }
+        } else {
+            shell
+        };
+        let shell_group = unsafe { libc::getpgid(shell) };
+        if shell_group < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(foreground != shell_group)
     }
 
     pub fn id(&self) -> u64 {
@@ -408,7 +487,7 @@ impl TerminalBackend {
         if modifiers.contains(Modifiers::ALT) {
             mods += 8;
         }
-        if modifiers.contains(Modifiers::COMMAND) {
+        if modifiers.ctrl {
             mods += 16;
         }
 
@@ -594,6 +673,8 @@ pub struct RenderableContent {
     pub cursor_position: Point,
     pub hovered_hyperlink: Option<RangeInclusive<Point>>,
     pub selectable_range: Option<SelectionRange>,
+    pub(crate) search_matches: Vec<Match>,
+    pub(crate) search_current: Option<Match>,
     pub cursor: Cell,
     pub terminal_mode: TermMode,
     pub terminal_size: TerminalSize,
@@ -607,6 +688,8 @@ impl Default for RenderableContent {
             cursor_position: Point::default(),
             hovered_hyperlink: None,
             selectable_range: None,
+            search_matches: Vec::new(),
+            search_current: None,
             cursor: Cell::default(),
             terminal_mode: TermMode::empty(),
             terminal_size: TerminalSize::default(),
@@ -646,10 +729,13 @@ impl Drop for TerminalBackend {
 
 #[derive(Clone)]
 pub struct EventProxy {
+    modified_return: Arc<AtomicBool>,
+    search_dirty: Arc<AtomicBool>,
     context: egui::Context,
     events: Sender<PtyEvent>,
     commands: Arc<OnceLock<EventLoopSender>>,
     exited: Arc<AtomicBool>,
+    shell_activity: Arc<shell_activity::ShellActivity>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     directory_observer: Arc<OnceLock<std::thread::Thread>>,
 }
@@ -691,6 +777,9 @@ impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
         match event {
             Event::Title(title) => {
+                if self.shell_activity.report(&title) {
+                    return;
+                }
                 // 提示符及全屏程序也会设置普通标题，只有 Shell 命令通知参与窗口标题更新。
                 if let Some(command) = title.strip_prefix("vast-command:") {
                     // OSC 用分号切分参数且有数量上限，Shell 在发送时转义了分号和百分号。
@@ -714,7 +803,10 @@ impl EventListener for EventProxy {
                 self.publish(PtyEvent::Exit);
             }
             Event::PtyWrite(text) => self.send(Msg::Input(text.into_bytes().into())),
-            Event::Wakeup => self.context.request_repaint(),
+            Event::Wakeup => {
+                self.search_dirty.store(true, Ordering::Release);
+                self.context.request_repaint();
+            }
             _ => {}
         }
     }

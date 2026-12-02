@@ -15,7 +15,10 @@ if ($global:__VastHasCommandReader) {
     $global:__VastOriginalReadLine = $function:PSConsoleHostReadLine
     function global:PSConsoleHostReadLine {
         $line = & $global:__VastOriginalReadLine
-        if ($line -is [string]) { __VastReportCommand $line }
+        if ($line -is [string] -and -not [string]::IsNullOrWhiteSpace($line)) {
+            $Host.UI.Write(('{0}]2;vast-shell:busy{1}' -f [char]27, [char]7))
+            __VastReportCommand $line
+        }
         $line
     }
 }
@@ -23,7 +26,10 @@ $global:__VastHistoryId = -1
 $global:__VastOriginalPrompt = $function:prompt
 function global:prompt {
     $promptText = & $global:__VastOriginalPrompt
-    if (-not $global:__VastHasCommandReader) {
+    if ($global:__VastHasCommandReader) {
+        $Host.UI.Write(('{0}]2;vast-shell:ready{1}' -f [char]27, [char]7))
+    } else {
+        $Host.UI.Write(('{0}]2;vast-shell:native-prompt{1}' -f [char]27, [char]7))
         $entry = Microsoft.PowerShell.Core\Get-History -Count 1
         $id = if ($entry) { $entry.Id } else { 0 }
         if ($id -and $global:__VastHistoryId -ge 0 -and $id -ne $global:__VastHistoryId) {
@@ -42,6 +48,44 @@ pub(super) fn interactive_args() -> Vec<String> {
     ["-NoExit", "-Command", SHELL_INTEGRATION]
         .map(str::to_owned)
         .into()
+}
+
+/// 没有读行钩子的 PowerShell 无法报告执行前状态；在关闭时检查它启动的子进程。
+pub(super) fn has_child_process(shell: u32) -> std::io::Result<bool> {
+    use std::{
+        io,
+        mem::size_of,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
+    };
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+    while found != 0 {
+        if entry.th32ParentProcessID == shell {
+            return Ok(true);
+        }
+        found = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
 }
 
 #[cfg(test)]
@@ -152,6 +196,14 @@ mod tests {
                     && term.title() == command
             });
         }
+        // 原生读行没有执行前回调，Read-Host 也不启动子进程；提交时仍须保护该命令。
+        let command = "Read-Host '确认' | Out-Null";
+        write(&mut terminal, command);
+        assert!(terminal.has_running_task().unwrap());
+        write(&mut terminal, "完成");
+        wait_for(&ctx, &mut terminal, |term| {
+            term.title() == command && !term.has_running_task().unwrap()
+        });
     }
 
     #[test]
@@ -171,6 +223,7 @@ mod tests {
         );
         let mut terminal = start(&ctx, root.path(), &setup);
         assert_eq!(terminal.title(), "Terminal");
+        assert!(!terminal.has_running_task().unwrap());
         write(&mut terminal, "cancel");
         wait_for(&ctx, &mut terminal, |term| {
             term.backend
@@ -186,9 +239,12 @@ mod tests {
         assert_eq!(terminal.title(), "Terminal");
         write(&mut terminal, "run");
         wait_for(&ctx, &mut terminal, |term| term.title() == title);
+        assert!(terminal.has_running_task().unwrap());
         assert!(!root.path().join("done").exists());
         write(&mut terminal, "回答");
-        wait_for(&ctx, &mut terminal, |_| root.path().join("done").is_file());
+        wait_for(&ctx, &mut terminal, |term| {
+            root.path().join("done").is_file() && !term.has_running_task().unwrap()
+        });
         assert_eq!(terminal.title(), title);
     }
 }

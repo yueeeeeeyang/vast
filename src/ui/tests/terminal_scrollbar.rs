@@ -132,7 +132,6 @@ fn terminal_splits_scroll_only_the_target_pane() {
     let right = egui::pos2(700.0, 60.0);
     history(&ctx, &mut workspace, left);
     choose_split(&ctx, &mut workspace, left, "Right");
-    workspace.start_terminal(&ctx, directory.path().into());
     let other = history(&ctx, &mut workspace, right);
     assert_eq!(vertical_thumb(&other).0.right(), WINDOW.x);
 

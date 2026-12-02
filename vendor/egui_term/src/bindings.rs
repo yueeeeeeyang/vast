@@ -128,6 +128,15 @@ impl BindingsLayout {
             };
         }
 
+        if let InputKind::KeyCode(key) = input {
+            let name = key.name();
+            if modifiers.matches_exact(Modifiers::ALT)
+                && name.len() == 1
+                && name.as_bytes()[0].is_ascii_alphabetic()
+            {
+                return BindingAction::Esc(format!("\x1b{}", name.to_ascii_lowercase()));
+            }
+        }
         BindingAction::Ignore
     }
 }
@@ -179,10 +188,10 @@ fn default_keyboard_bindings() -> Vec<(Binding<InputKind>, BindingAction)> {
         ArrowLeft,  +TerminalMode::APP_CURSOR; BindingAction::Esc("\x1bOD".into());
         ArrowRight, +TerminalMode::APP_CURSOR; BindingAction::Esc("\x1bOC".into());
         // CTRL
-        ArrowUp,    Modifiers::COMMAND; BindingAction::Esc("\x1b[1;5A".into());
-        ArrowDown,  Modifiers::COMMAND; BindingAction::Esc("\x1b[1;5B".into());
-        ArrowLeft,  Modifiers::COMMAND; BindingAction::Esc("\x1b[1;5D".into());
-        ArrowRight, Modifiers::COMMAND; BindingAction::Esc("\x1b[1;5C".into());
+        ArrowUp,    Modifiers::CTRL; BindingAction::Esc("\x1b[1;5A".into());
+        ArrowDown,  Modifiers::CTRL; BindingAction::Esc("\x1b[1;5B".into());
+        ArrowLeft,  Modifiers::CTRL; BindingAction::Esc("\x1b[1;5D".into());
+        ArrowRight, Modifiers::CTRL; BindingAction::Esc("\x1b[1;5C".into());
         End,          Modifiers::CTRL; BindingAction::Esc("\x1b[1;5F".into());
         Home,         Modifiers::CTRL; BindingAction::Esc("\x1b[1;5H".into());
         Delete,       Modifiers::CTRL; BindingAction::Esc("\x1b[3;5~".into());
@@ -322,6 +331,10 @@ fn platform_keyboard_bindings() -> Vec<(Binding<InputKind>, BindingAction)> {
         KeyboardBinding;
         C, Modifiers::MAC_CMD; BindingAction::Copy;
         V, Modifiers::MAC_CMD; BindingAction::Paste;
+        ArrowUp,    Modifiers::COMMAND; BindingAction::Esc("\x1b[1;5A".into());
+        ArrowDown,  Modifiers::COMMAND; BindingAction::Esc("\x1b[1;5B".into());
+        ArrowLeft,  Modifiers::COMMAND; BindingAction::Esc("\x1b[1;5D".into());
+        ArrowRight, Modifiers::COMMAND; BindingAction::Esc("\x1b[1;5C".into());
     )
 }
 

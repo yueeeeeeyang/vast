@@ -113,8 +113,7 @@ impl Workspace {
     pub(super) fn resize_panes(&mut self, ctx: &egui::Context, bounds: Rect) -> (PaneRects, bool) {
         let rects = self.layout.rects(bounds);
         if rects.dividers.is_empty()
-            || self.remaining_on_quit.is_some()
-            || self.panes[&self.active].has_dialog()
+            || self.has_modal()
             || ctx.input(|i| !i.focused || i.key_pressed(egui::Key::Escape))
         {
             self.divider_drag = None;

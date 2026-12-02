@@ -2,6 +2,10 @@ use super::*;
 use egui::{Event, PointerButton};
 
 #[cfg(unix)]
+#[path = "terminal_departures.rs"]
+mod terminal_departures;
+
+#[cfg(unix)]
 #[path = "terminal_scrollbar.rs"]
 mod terminal_scrollbar;
 
@@ -50,7 +54,9 @@ fn choose_split(ctx: &egui::Context, reader: &mut Reader, origin: Pos2, directio
         .unwrap();
     click(ctx, reader, *target, PointerButton::Primary);
     assert!(!egui::Popup::is_any_open(ctx));
-    ready(ctx, reader);
+    if matches!(reader.panes[&reader.active], workspace::Pane::Document(_)) {
+        ready(ctx, reader);
+    }
     *target
 }
 
@@ -598,8 +604,10 @@ fn terminal_menu_keeps_a_dirty_document_until_confirmed_and_uses_its_directory()
 fn terminal_and_document_share_splits_and_cancelling_native_close_preserves_the_shell() {
     let ctx = egui::Context::default();
     let directory = tempfile::tempdir().unwrap();
-    let mut workspace =
-        Workspace::new_terminal_window(&ctx, directory.path().into(), Default::default());
+    let path = directory.path().join("左侧文档.txt");
+    std::fs::write(&path, "原文").unwrap();
+    let mut workspace = Workspace::new(&ctx, Some(path));
+    ready(&ctx, &mut workspace);
     let terminal_id = workspace.active;
     let left = egui::pos2(80.0, 50.0);
     let right = egui::pos2(600.0, 50.0);
@@ -607,6 +615,7 @@ fn terminal_and_document_share_splits_and_cancelling_native_close_preserves_the_
     choose_split(&ctx, &mut workspace, left, "Right");
     find_input(&ctx, &mut workspace, vec![Event::Text("待保存".into())]);
     click(&ctx, &mut workspace, left, PointerButton::Primary);
+    choose_current_terminal(&ctx, &mut workspace, left);
     assert_eq!(workspace.active, terminal_id);
     let labels = painted_text(&ctx, &mut workspace);
     assert!(
@@ -653,6 +662,132 @@ fn failed_terminal_start_leaves_the_current_document_available() {
     assert!(workspace.notice.as_deref().unwrap().contains("终端"));
 }
 
+#[test]
+fn keyboard_shortcuts_split_like_the_active_pane_and_move_between_neighbors() {
+    let ctx = egui::Context::default();
+    let mut workspace = Workspace::new(&ctx, None);
+    ready(&ctx, &mut workspace);
+    let size = egui::vec2(900.0, 600.0);
+    let split_right = if cfg!(target_os = "macos") {
+        Modifiers::COMMAND
+    } else {
+        Modifiers::COMMAND | Modifiers::SHIFT
+    };
+    let split_down = if cfg!(target_os = "macos") {
+        Key::D
+    } else {
+        Key::E
+    };
+    let right = key_event(Key::D, split_right);
+    scroll_frame(&ctx, &mut workspace, size, vec![right.clone()]);
+    assert_eq!(workspace.panes.len(), 2);
+    assert_eq!(active_text(&workspace), "");
+    let mut held = right;
+    if let Event::Key { repeat, .. } = &mut held {
+        *repeat = true;
+    }
+    let mut release = held.clone();
+    if let Event::Key {
+        pressed, repeat, ..
+    } = &mut release
+    {
+        *pressed = false;
+        *repeat = false;
+    }
+    scroll_frame(&ctx, &mut workspace, size, vec![held, release]);
+    assert_eq!(workspace.panes.len(), 2);
+
+    let directory = tempfile::tempdir().unwrap();
+    workspace.start_terminal(&ctx, directory.path().into());
+    let upper = workspace.active;
+    scroll_frame(
+        &ctx,
+        &mut workspace,
+        size,
+        vec![key_event(split_down, Modifiers::COMMAND | Modifiers::SHIFT)],
+    );
+    let lower = workspace.active;
+    assert_ne!(upper, lower);
+    assert!(
+        matches!(&workspace.panes[&lower], workspace::Pane::Terminal(t) if t.directory() == directory.path())
+    );
+    let switch = |workspace: &mut Workspace, key| {
+        scroll_frame(
+            &ctx,
+            workspace,
+            size,
+            vec![key_event(key, Modifiers::COMMAND | Modifiers::ALT)],
+        );
+        workspace.active
+    };
+    assert_eq!(switch(&mut workspace, Key::ArrowUp), upper);
+    assert_eq!(switch(&mut workspace, Key::ArrowUp), upper);
+    assert_eq!(switch(&mut workspace, Key::ArrowDown), lower);
+    assert_eq!(switch(&mut workspace, Key::ArrowLeft), split::PaneId::ROOT);
+    assert_eq!(active_text(&workspace), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn splitting_an_exited_terminal_with_a_removed_directory_preserves_its_pane() {
+    let ctx = egui::Context::default();
+    let directory = tempfile::tempdir().unwrap();
+    let pane = terminal::TerminalPane::start_shell(
+        &ctx,
+        directory.path(),
+        Some("/bin/sh".into()),
+        vec!["-c".into(), "exit 0".into()],
+    )
+    .unwrap();
+    let mut workspace = Workspace::new(&ctx, None);
+    let id = workspace.active;
+    workspace
+        .panes
+        .insert(id, workspace::Pane::Terminal(Box::new(pane)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(&workspace.panes[&id], workspace::Pane::Terminal(pane) if pane.status().is_some())
+    {
+        frame(&ctx, &mut workspace, egui::RawInput::default());
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    directory.close().unwrap();
+    choose_split(&ctx, &mut workspace, egui::pos2(80.0, 50.0), "Down");
+    assert_eq!(workspace.panes.len(), 1);
+    assert_eq!(workspace.active, id);
+    assert!(
+        painted_text(&ctx, &mut workspace)
+            .iter()
+            .any(|(label, _)| label.contains("无法拆分终端"))
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_new_terminal_uses_the_live_shell_directory_before_the_next_ui_frame() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let child = root.join("刚切换的目录");
+    std::fs::create_dir(&child).unwrap();
+    let pane = terminal::TerminalPane::start_shell(
+        &egui::Context::default(),
+        &root,
+        Some("/bin/sh".into()),
+        vec![
+            "-c".into(),
+            "cd '刚切换的目录' && : > ready && read -r done".into(),
+        ],
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !child.join("ready").exists() {
+        assert!(Instant::now() < deadline, "测试 Shell 尚未切换目录");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(pane.directory(), root);
+    assert_eq!(pane.launch_directory().unwrap(), child);
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn status_bar_tracks_cd_in_each_terminal_split() {
@@ -695,7 +830,31 @@ fn status_bar_tracks_cd_in_each_terminal_split() {
     );
     await_path(&mut workspace, &child);
     choose_split(&ctx, &mut workspace, left, "Right");
-    workspace.start_terminal(&ctx, root.clone());
+    await_path(&mut workspace, &child);
+    scroll_frame(
+        &ctx,
+        &mut workspace,
+        size,
+        vec![
+            Event::Text("cd ..".into()),
+            key_event(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    await_path(&mut workspace, &root);
+    let parent = workspace.active;
+    let split_down = if cfg!(target_os = "macos") {
+        Key::D
+    } else {
+        Key::E
+    };
+    scroll_frame(
+        &ctx,
+        &mut workspace,
+        size,
+        vec![key_event(split_down, Modifiers::COMMAND | Modifiers::SHIFT)],
+    );
+    assert_ne!(workspace.active, parent);
+    assert_eq!(workspace.panes.len(), 3);
     await_path(&mut workspace, &root);
     click(&ctx, &mut workspace, left, PointerButton::Primary);
     await_path(&mut workspace, &child);

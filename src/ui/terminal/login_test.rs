@@ -44,10 +44,8 @@ fn login_without_shell_env_tracks_cd_and_ignores_foreground_program_directory() 
     let nested = target.join("nested");
     std::fs::create_dir_all(&nested).unwrap();
     let mut terminal = TerminalPane::start(&egui::Context::default(), &root).unwrap();
-    let mut send = |command: &[u8]| {
-        terminal
-            .backend
-            .process_command(egui_term::BackendCommand::Write(command.to_vec()));
+    let send = |backend: &mut TerminalBackend, command: &[u8]| {
+        backend.process_command(egui_term::BackendCommand::Write(command.to_vec()));
     };
     // 命令标题和目录独立发布；只跳过标题，整个等待仍共用同一期限。
     let saw_cd_title = std::cell::Cell::new(false);
@@ -67,7 +65,7 @@ fn login_without_shell_env_tracks_cd_and_ignores_foreground_program_directory() 
             }
         }
     };
-    send(b"cd changed\n");
+    send(&mut terminal.backend, b"cd changed\n");
     let timeout = Duration::from_secs(5);
     let event = next_session_event(timeout).unwrap();
     assert!(
@@ -75,12 +73,27 @@ fn login_without_shell_env_tracks_cd_and_ignores_foreground_program_directory() 
         "{event:?}"
     );
 
-    send(b"/bin/sh -c 'cd nested && : > started && read -r finish'\n");
+    let deadline = Instant::now() + timeout;
+    while terminal.backend.has_foreground_job().unwrap() {
+        assert!(
+            Instant::now() < deadline,
+            "login 与空闲账户 Shell 不应触发关闭确认"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    send(
+        &mut terminal.backend,
+        b"/bin/sh -c 'cd nested && : > started && read -r finish'\n",
+    );
     let deadline = Instant::now() + timeout;
     while !nested.join("started").exists() {
         assert!(Instant::now() < deadline, "前台程序未进入自己的目录");
         thread::sleep(Duration::from_millis(5));
     }
+    assert!(
+        terminal.backend.has_foreground_job().unwrap(),
+        "login 下的前台作业必须受到保护"
+    );
     assert!(
         matches!(
             next_session_event(Duration::from_millis(500)),
@@ -88,7 +101,7 @@ fn login_without_shell_env_tracks_cd_and_ignores_foreground_program_directory() 
         ),
         "前台程序的目录不应覆盖 Shell 目录"
     );
-    send(b"finish\nexit\n");
+    send(&mut terminal.backend, b"finish\nexit\n");
     let event = next_session_event(timeout).unwrap();
     assert!(matches!(event, PtyEvent::ChildExit(0)), "{event:?}");
     assert!(matches!(

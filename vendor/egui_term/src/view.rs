@@ -33,6 +33,7 @@ enum InputAction {
 #[derive(Clone, Default)]
 pub struct TerminalViewState {
     is_dragged: bool,
+    reported_button: Option<PointerButton>,
     scroll_pixels: f32,
     preedit: Option<String>,
     current_mouse_position_on_grid: TerminalGridPoint,
@@ -76,7 +77,21 @@ impl<'a> TerminalView<'a> {
         let events = ui.input(|input| (focused && input.focused).then(|| input.events.clone()));
         if ui.rect_contains_pointer(layout.rect) {
             for event in events.iter().flatten() {
-                if let egui::Event::MouseWheel { unit, delta, .. } = event {
+                if let egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                } = event
+                {
+                    if view
+                        .backend
+                        .last_content()
+                        .terminal_mode
+                        .intersects(TermMode::MOUSE_MODE)
+                        && !modifiers.shift
+                    {
+                        continue;
+                    }
                     let rows = wheel_rows(&mut state, view.font.font_type().size, *unit, *delta);
                     if rows != 0 {
                         view.backend.process_command(BackendCommand::Scroll(rows));
@@ -171,15 +186,18 @@ impl<'a> TerminalView<'a> {
         let Some(events) = events else {
             state.preedit = None;
             state.is_dragged = false;
+            state.reported_button = None;
             return self;
         };
         if pointer_captured {
             state.is_dragged = false;
+            state.reported_button = None;
         }
         let hovered = layout.contains_pointer();
 
         let modifiers = layout.ctx.input(|i| i.modifiers);
-        for event in events {
+        let mut events = events.into_iter().peekable();
+        while let Some(event) = events.next() {
             let mut input_actions = vec![];
 
             match event {
@@ -193,6 +211,30 @@ impl<'a> TerminalView<'a> {
                     )));
                 }
                 egui::Event::Text(_) | egui::Event::Key { .. } if state.preedit.is_some() => {}
+                egui::Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    ..
+                } if modifiers.matches_exact(Modifiers::ALT)
+                    && key.name().len() == 1
+                    && key.name().as_bytes()[0].is_ascii_alphabetic() =>
+                {
+                    // winit 紧接着交付同一次按键的文本。Option 组合生成的实际字符优先于 Meta。
+                    if let Some(egui::Event::Text(text)) = events.peek() {
+                        if !text.eq_ignore_ascii_case(key.name()) {
+                            continue;
+                        }
+                        events.next();
+                    }
+                    input_actions.push(process_keyboard_key(
+                        self.backend,
+                        &self.bindings_layout,
+                        key,
+                        modifiers,
+                        true,
+                    ));
+                }
                 egui::Event::Text(_)
                 | egui::Event::Key { .. }
                 | egui::Event::Cut
@@ -211,7 +253,8 @@ impl<'a> TerminalView<'a> {
                     ..
                 } if !pointer_captured
                     && ((hovered && layout.rect.contains(pos))
-                        || (!pressed && state.is_dragged)) =>
+                        || (!pressed
+                            && (state.is_dragged || state.reported_button == Some(button)))) =>
                 {
                     input_actions.push(process_button_click(
                         state,
@@ -225,9 +268,41 @@ impl<'a> TerminalView<'a> {
                     ))
                 }
                 egui::Event::PointerMoved(pos)
-                    if !pointer_captured && (hovered || state.is_dragged) =>
+                    if !pointer_captured
+                        && (hovered || state.is_dragged || state.reported_button.is_some()) =>
                 {
                     input_actions = process_mouse_move(state, layout, self.backend, pos, &modifiers)
+                }
+                egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                } if hovered
+                    && !pointer_captured
+                    && !modifiers.shift
+                    && self
+                        .backend
+                        .last_content()
+                        .terminal_mode
+                        .intersects(TermMode::MOUSE_MODE) =>
+                {
+                    let rows = wheel_rows(state, self.font.font_type().size, unit, delta);
+                    let button = if rows > 0 {
+                        MouseButton::ScrollUp
+                    } else {
+                        MouseButton::ScrollDown
+                    };
+                    // 极大的触控板增量最多报告一屏，避免一次输入挤满 PTY 写入队列。
+                    for _ in 0..(rows.unsigned_abs() as usize)
+                        .min(self.backend.scrollback().visible_rows)
+                    {
+                        self.backend.process_command(BackendCommand::MouseReport(
+                            button.clone(),
+                            modifiers,
+                            state.current_mouse_position_on_grid,
+                            true,
+                        ));
+                    }
                 }
                 _ => {}
             };
@@ -264,6 +339,7 @@ impl<'a> TerminalView<'a> {
         ))];
 
         let mut ime_rect = None;
+        let mut matches = content.search_matches.iter().peekable();
         for indexed in &content.cells {
             let flags = indexed.cell.flags;
             let is_wide_char_spacer = flags.contains(cell::Flags::WIDE_CHAR_SPACER);
@@ -273,7 +349,7 @@ impl<'a> TerminalView<'a> {
 
             let is_wide_char = flags.contains(cell::Flags::WIDE_CHAR);
             let is_inverse = flags.contains(cell::Flags::INVERSE);
-            let is_dim = flags.intersects(cell::Flags::DIM | cell::Flags::DIM_BOLD);
+            let is_dim = flags.contains(cell::Flags::DIM);
             let is_selected = content
                 .selectable_range
                 .is_some_and(|r| r.contains(indexed.point));
@@ -301,6 +377,25 @@ impl<'a> TerminalView<'a> {
                 std::mem::swap(&mut fg, &mut bg);
             }
 
+            // 网格和命中均按阅读顺序排列，遍历只随可见单元格与命中数线性增长。
+            while matches.peek().is_some_and(|hit| *hit.end() < indexed.point) {
+                matches.next();
+            }
+            if content
+                .search_current
+                .as_ref()
+                .is_some_and(|hit| hit.contains(&indexed.point))
+            {
+                bg = egui::Color32::from_rgb(245, 192, 83);
+                fg = egui::Color32::BLACK;
+            } else if matches
+                .peek()
+                .is_some_and(|hit| hit.contains(&indexed.point))
+            {
+                bg = egui::Color32::from_rgb(110, 84, 40);
+                fg = egui::Color32::WHITE;
+            }
+
             if global_bg != bg {
                 shapes.push(Shape::Rect(RectShape::filled(
                     Rect::from_min_size(
@@ -311,18 +406,6 @@ impl<'a> TerminalView<'a> {
                     CornerRadius::ZERO,
                     bg,
                 )));
-            }
-
-            // Handle hovered hyperlink underline
-            if is_hovered_hyperling {
-                let underline_height = y + cell_height;
-                shapes.push(Shape::LineSegment {
-                    points: [
-                        Pos2::new(x, underline_height),
-                        Pos2::new(x + cell_width, underline_height),
-                    ],
-                    stroke: Stroke::new(cell_height * 0.15, fg),
-                });
             }
 
             // Handle cursor rendering
@@ -343,31 +426,70 @@ impl<'a> TerminalView<'a> {
                 )));
             }
 
-            // Draw text content
+            if flags.contains(cell::Flags::HIDDEN) {
+                continue;
+            }
+            if is_hovered_hyperling || flags.intersects(cell::Flags::ALL_UNDERLINES) {
+                let color = indexed
+                    .underline_color()
+                    .map_or(fg, |c| self.theme.get_color(c));
+                let baseline = y + cell_height - 1.0;
+                shapes.push(Shape::hline(
+                    x..=x + cell_width,
+                    baseline,
+                    Stroke::new(1.0_f32, color),
+                ));
+                if flags.contains(cell::Flags::DOUBLE_UNDERLINE) {
+                    shapes.push(Shape::hline(
+                        x..=x + cell_width,
+                        baseline - 2.0,
+                        Stroke::new(1.0_f32, color),
+                    ));
+                }
+            }
+            if flags.contains(cell::Flags::STRIKEOUT) {
+                shapes.push(Shape::hline(
+                    x..=x + cell_width,
+                    y + cell_height * 0.5,
+                    Stroke::new(1.0_f32, fg),
+                ));
+            }
             if indexed.c != ' ' && indexed.c != '\t' {
                 if show_cursor {
                     fg = bg;
                 }
 
-                shapes.push(painter.fonts_mut(|c| {
-                    Shape::text(
-                        c,
-                        Pos2 {
-                            x: x + (cell_width / 2.0),
-                            y,
+                let text: String = std::iter::once(indexed.c)
+                    .chain(indexed.zerowidth().unwrap_or_default().iter().copied())
+                    .collect();
+                let galley = if flags.contains(cell::Flags::ITALIC) {
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(
+                        &text,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: self.font.font_type(),
+                            italics: true,
+                            color: fg,
+                            ..Default::default()
                         },
-                        Align2::CENTER_TOP,
-                        if let Some(combining) = indexed.zerowidth() {
-                            std::iter::once(indexed.c)
-                                .chain(combining.iter().copied())
-                                .collect::<String>()
-                        } else {
-                            indexed.c.to_string()
-                        },
-                        self.font.font_type(),
+                    );
+                    painter.layout_job(job)
+                } else {
+                    painter.layout_no_wrap(text, self.font.font_type(), fg)
+                };
+                let pos = Align2::CENTER_TOP
+                    .anchor_size(Pos2::new(x + cell_width * 0.5, y), galley.size())
+                    .min;
+                if flags.contains(cell::Flags::BOLD) {
+                    // 等宽字体及其回退字体共享同一列宽；水平描重保留中英文混排对齐。
+                    shapes.push(Shape::galley(
+                        pos + Vec2::new(0.65, 0.0),
+                        galley.clone(),
                         fg,
-                    )
-                }));
+                    ));
+                }
+                shapes.push(Shape::galley(pos, galley, fg));
             }
         }
 
@@ -474,6 +596,9 @@ fn process_keyboard_key(
     if !pressed {
         return InputAction::Ignore;
     }
+    if key == Key::Enter && backend.modified_return() && modifiers.matches_exact(Modifiers::SHIFT) {
+        return InputAction::BackendCall(BackendCommand::Write(b"\x1b[27;2;13~".to_vec()));
+    }
 
     let terminal_mode = backend.last_content().terminal_mode;
     let binding_action =
@@ -523,6 +648,26 @@ fn process_button_click(
     modifiers: &Modifiers,
     pressed: bool,
 ) -> InputAction {
+    let mode = backend.last_content().terminal_mode;
+    if mode.intersects(TermMode::MOUSE_MODE)
+        && !state.is_dragged
+        && (!modifiers.shift || state.reported_button == Some(button))
+    {
+        // 右键仍由 Vast 窗格菜单使用，Shift 配合左键保留本地选区。
+        let report = match button {
+            PointerButton::Primary => MouseButton::LeftButton,
+            PointerButton::Middle => MouseButton::MiddleButton,
+            _ => return InputAction::Ignore,
+        };
+        state.reported_button = pressed.then_some(button);
+        state.current_mouse_position_on_grid = grid_point(layout, backend, position);
+        return InputAction::BackendCall(BackendCommand::MouseReport(
+            report,
+            *modifiers,
+            state.current_mouse_position_on_grid,
+            pressed,
+        ));
+    }
     match button {
         PointerButton::Primary => process_left_button(
             state,
@@ -546,15 +691,7 @@ fn process_left_button(
     modifiers: &Modifiers,
     pressed: bool,
 ) -> InputAction {
-    let terminal_mode = backend.last_content().terminal_mode;
-    if terminal_mode.intersects(TermMode::MOUSE_MODE) {
-        InputAction::BackendCall(BackendCommand::MouseReport(
-            MouseButton::LeftButton,
-            *modifiers,
-            state.current_mouse_position_on_grid,
-            pressed,
-        ))
-    } else if pressed {
+    if pressed {
         process_left_button_pressed(state, layout, position)
     } else {
         process_left_button_released(state, layout, backend, bindings_layout, position, modifiers)
@@ -626,29 +763,36 @@ fn process_mouse_move(
     let terminal_content = backend.last_content();
     let cursor_x = position.x - layout.rect.min.x;
     let cursor_y = position.y - layout.rect.min.y;
-    state.current_mouse_position_on_grid = TerminalBackend::selection_point(
-        cursor_x,
-        cursor_y,
-        &terminal_content.terminal_size,
-        terminal_content.display_offset,
-    );
+    let previous = state.current_mouse_position_on_grid;
+    state.current_mouse_position_on_grid = grid_point(layout, backend, position);
 
     let mut actions = vec![];
     // Handle command or selection update based on terminal mode and modifiers
     if state.is_dragged {
-        let terminal_mode = terminal_content.terminal_mode;
-        let cmd = if terminal_mode.contains(TermMode::MOUSE_MOTION) && modifiers.is_none() {
-            InputAction::BackendCall(BackendCommand::MouseReport(
-                MouseButton::LeftMove,
-                *modifiers,
-                state.current_mouse_position_on_grid,
-                true,
-            ))
-        } else {
-            InputAction::BackendCall(BackendCommand::SelectUpdate(cursor_x, cursor_y))
+        actions.push(InputAction::BackendCall(BackendCommand::SelectUpdate(
+            cursor_x, cursor_y,
+        )));
+    } else if previous != state.current_mouse_position_on_grid
+        && (terminal_content
+            .terminal_mode
+            .contains(TermMode::MOUSE_MOTION)
+            || (state.reported_button.is_some()
+                && terminal_content
+                    .terminal_mode
+                    .contains(TermMode::MOUSE_DRAG)))
+        && (!modifiers.shift || state.reported_button.is_some())
+    {
+        let button = match state.reported_button {
+            Some(PointerButton::Primary) => MouseButton::LeftMove,
+            Some(PointerButton::Middle) => MouseButton::MiddleMove,
+            _ => MouseButton::NoneMove,
         };
-
-        actions.push(cmd);
+        actions.push(InputAction::BackendCall(BackendCommand::MouseReport(
+            button,
+            *modifiers,
+            state.current_mouse_position_on_grid,
+            true,
+        )));
     }
 
     // Handle link hover if applicable
@@ -660,4 +804,20 @@ fn process_mouse_move(
     }
 
     actions
+}
+
+fn grid_point(layout: &Response, backend: &TerminalBackend, position: Pos2) -> TerminalGridPoint {
+    let content = backend.last_content();
+    // 鼠标协议使用可见屏幕坐标；本地链接、选区则使用带历史偏移的坐标。
+    let offset = if content.terminal_mode.intersects(TermMode::MOUSE_MODE) {
+        0
+    } else {
+        content.display_offset
+    };
+    TerminalBackend::selection_point(
+        position.x - layout.rect.min.x,
+        position.y - layout.rect.min.y,
+        &content.terminal_size,
+        offset,
+    )
 }
