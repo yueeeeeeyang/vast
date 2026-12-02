@@ -1,6 +1,10 @@
 //! 终端窗格独占本机 Shell 与 PTY；会话退出后保留最后的终端画面。
+#[cfg(unix)]
+mod bash;
 #[cfg(windows)]
 mod powershell;
+#[cfg(unix)]
+mod unix_shell;
 
 use std::{
     io,
@@ -13,9 +17,12 @@ use egui_term::{BackendSettings, PtyEvent, TerminalBackend, TerminalView};
 
 pub(super) struct TerminalPane {
     backend: TerminalBackend,
+    // Shell 异步读取启动钩子，临时文件的生命周期需覆盖会话。
+    _startup_files: Option<tempfile::TempDir>,
     events: Receiver<PtyEvent>,
     directory: PathBuf,
-    status: String,
+    title: String,
+    status: Option<String>,
     exit_code: Option<i32>,
 }
 
@@ -23,27 +30,43 @@ impl TerminalPane {
     /// 在给定目录启动本机交互式 Shell，目录或 PTY 无法打开时由调用方保留原窗格。
     pub(super) fn start(ctx: &egui::Context, directory: &Path) -> io::Result<Self> {
         #[cfg(unix)]
-        let shell = std::env::var("SHELL")
-            .ok()
-            .filter(|shell| !shell.is_empty());
+        let (settings, files) = unix_shell::interactive_settings()?;
         #[cfg(windows)]
-        let (shell, args) = (Some(system_powershell()?), powershell::interactive_args());
-        #[cfg(unix)]
-        // macOS Terminal 默认启动登录 Shell。已有 SHELL 时后端直接执行程序，
-        // 需显式请求登录模式以加载 PATH 等配置；未设置时后端会调用系统 login。
-        let args = if cfg!(target_os = "macos") && shell.is_some() {
-            vec!["-l".into()]
-        } else {
-            Vec::new()
-        };
-        Self::start_shell(ctx, directory, shell, args)
+        let (settings, files) = (
+            BackendSettings {
+                shell: Some(system_powershell()?),
+                args: powershell::interactive_args(),
+                ..Default::default()
+            },
+            None,
+        );
+        Self::start_configured(ctx, directory, settings, files)
     }
 
-    fn start_shell(
+    #[cfg(test)]
+    pub(super) fn start_shell(
         ctx: &egui::Context,
         directory: &Path,
         shell: Option<String>,
         args: Vec<String>,
+    ) -> io::Result<Self> {
+        Self::start_configured(
+            ctx,
+            directory,
+            BackendSettings {
+                shell,
+                args,
+                ..Default::default()
+            },
+            None,
+        )
+    }
+
+    fn start_configured(
+        ctx: &egui::Context,
+        directory: &Path,
+        mut settings: BackendSettings,
+        files: Option<tempfile::TempDir>,
     ) -> io::Result<Self> {
         let directory = std::path::absolute(directory)?;
         if !directory.metadata()?.is_dir() {
@@ -55,20 +78,15 @@ impl TerminalPane {
         #[cfg(windows)]
         configure_dll_search()?;
         let (sender, events) = mpsc::channel();
-        let backend = TerminalBackend::new(
-            ctx.clone(),
-            sender,
-            BackendSettings {
-                shell,
-                args,
-                working_directory: Some(directory.clone()),
-            },
-        )?;
+        settings.working_directory = Some(directory.clone());
+        let backend = TerminalBackend::new(ctx.clone(), sender, settings)?;
         Ok(Self {
             backend,
+            _startup_files: files,
             events,
             directory,
-            status: "终端 · 运行中".into(),
+            title: "Terminal".into(),
+            status: None,
             exit_code: None,
         })
     }
@@ -78,14 +96,15 @@ impl TerminalPane {
         for event in self.events.try_iter() {
             match event {
                 PtyEvent::WorkingDirectory(path) => self.directory = path,
+                PtyEvent::CommandExecuted(command) => self.title = command,
                 PtyEvent::ChildExit(code) => self.exit_code = Some(code),
                 PtyEvent::Exit => {
-                    self.status = self.exit_code.map_or_else(
+                    self.status = Some(self.exit_code.map_or_else(
                         || "终端 · 已退出".into(),
                         |code| format!("终端 · 已退出（退出码 {code}）"),
-                    );
+                    ));
                 }
-                PtyEvent::Error(message) => self.status = message,
+                PtyEvent::Error(message) => self.status = Some(message),
             }
         }
         let view = TerminalView::new(ui, &mut self.backend).set_focus(active);
@@ -107,9 +126,14 @@ impl TerminalPane {
         &self.directory
     }
 
-    /// 返回最近收到的进程状态或通信错误，显示在活动窗格的状态栏。
-    pub(super) fn status(&self) -> &str {
-        &self.status
+    /// 首条命令执行前显示终端名称，之后沿用该会话最近执行的命令。
+    pub(super) fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// 返回状态栏右侧的退出或错误提示，正常运行时目录使用整行宽度。
+    pub(super) fn status(&self) -> Option<&str> {
+        self.status.as_deref()
     }
 }
 

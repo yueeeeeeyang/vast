@@ -5,6 +5,71 @@ use super::*;
 mod login;
 
 #[test]
+fn status_bar_shows_only_the_directory_until_an_error_or_exit() {
+    use crate::ui::{STATUS_BAR_HEIGHT, Workspace, workspace::Pane};
+
+    let root = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let mut workspace =
+        Workspace::new_terminal_window(&ctx, root.path().into(), Default::default());
+    let Pane::Terminal(terminal) = workspace.panes.get_mut(&workspace.active).unwrap() else {
+        panic!("应创建终端窗格");
+    };
+    // 注入 PTY 通知，使运行、通信失败和退出三个状态均通过工作区的实际绘制入口。
+    let (sender, events) = mpsc::channel();
+    terminal.events = events;
+    let size = egui::vec2(1400.0, 400.0);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    let bar = screen.with_min_y(screen.bottom() - STATUS_BAR_HEIGHT);
+    let directory = root.path().to_str().unwrap();
+    for (events, expected) in [
+        (vec![], None),
+        (
+            vec![PtyEvent::Error("终端通信失败".into())],
+            Some("终端通信失败"),
+        ),
+        (
+            vec![PtyEvent::ChildExit(7), PtyEvent::Exit],
+            Some("终端 · 已退出（退出码 7）"),
+        ),
+    ] {
+        for event in events {
+            sender.send(event).unwrap();
+        }
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| workspace.show(ctx),
+        );
+        let mut fields: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|item| {
+                let egui::Shape::Text(text) = &item.shape else {
+                    return None;
+                };
+                let at = text.visual_bounding_rect().center();
+                (bar.contains(at) && item.clip_rect.contains(at))
+                    .then(|| (at.x, text.galley.text()))
+            })
+            .collect();
+        fields.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut expected_labels = vec![directory];
+        expected_labels.extend(expected);
+        assert_eq!(
+            fields.iter().map(|(_, text)| *text).collect::<Vec<_>>(),
+            expected_labels
+        );
+        assert!(fields[0].0 < bar.center().x);
+        if expected.is_some() {
+            assert!(fields[1].0 > bar.center().x);
+        }
+    }
+}
+
+#[test]
 fn missing_directory_and_missing_shell_report_startup_failure() {
     let ctx = egui::Context::default();
     let temp = tempfile::tempdir().unwrap();
@@ -136,7 +201,7 @@ mod unix {
         );
         wait_for(|| {
             frame(&ctx, &mut terminal, size, true, vec![]);
-            terminal.status() == "终端 · 已退出（退出码 7）"
+            terminal.status() == Some("终端 · 已退出（退出码 7）")
         });
         assert_eq!(
             fs::read_to_string(temp.path().join("result")).unwrap(),
@@ -324,11 +389,11 @@ fn system_powershell_inherits_the_terminal_directory_and_reports_exit() {
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
-    while terminal.status() != "终端 · 已退出（退出码 7）" {
+    while terminal.status() != Some("终端 · 已退出（退出码 7）") {
         assert!(
             Instant::now() < deadline,
             "等待系统 PowerShell 退出超时：{}",
-            terminal.status()
+            terminal.status().unwrap_or("运行中")
         );
         let _ = ctx.run(
             egui::RawInput {

@@ -41,6 +41,7 @@ pub enum PtyEvent {
     Exit,
     Error(String),
     WorkingDirectory(std::path::PathBuf),
+    CommandExecuted(String),
 }
 pub type SelectionType = AlacrittySelectionType;
 
@@ -165,11 +166,9 @@ impl TerminalBackend {
         pty_event_proxy_sender: Sender<PtyEvent>,
         settings: BackendSettings,
     ) -> Result<Self> {
-        let env: std::collections::HashMap<_, _> = [
-            ("TERM".into(), "xterm-256color".into()),
-            ("COLORTERM".into(), "truecolor".into()),
-        ]
-        .into();
+        let mut env = settings.env;
+        env.insert("TERM".into(), "xterm-256color".into());
+        env.insert("COLORTERM".into(), "truecolor".into());
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let env = {
             let mut env = env;
@@ -691,6 +690,23 @@ impl EventProxy {
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
         match event {
+            Event::Title(title) => {
+                // 提示符及全屏程序也会设置普通标题，只有 Shell 命令通知参与窗口标题更新。
+                if let Some(command) = title.strip_prefix("vast-command:") {
+                    // OSC 用分号切分参数且有数量上限，Shell 在发送时转义了分号和百分号。
+                    let command = command.replace("%3B", ";").replace("%25", "%");
+                    let line = command.replace(
+                        |c: char| {
+                            c.is_control()
+                                || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                        },
+                        " ",
+                    );
+                    if !line.trim().is_empty() {
+                        self.publish(PtyEvent::CommandExecuted(line.trim().to_owned()));
+                    }
+                }
+            }
             Event::ChildExit(code) => self.publish(PtyEvent::ChildExit(code)),
             Event::Exit => {
                 self.exited.store(true, Ordering::Release);

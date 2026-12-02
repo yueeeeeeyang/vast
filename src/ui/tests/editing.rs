@@ -473,7 +473,7 @@ fn conflicted_save_keeps_the_draft_and_pending_open_can_be_discarded() {
     assert_eq!(fs::read_to_string(path).unwrap(), "外部修改");
 }
 
-fn title_command(out: &egui::FullOutput) -> Option<&str> {
+pub(super) fn title_command(out: &egui::FullOutput) -> Option<&str> {
     out.viewport_output[&egui::ViewportId::ROOT]
         .commands
         .iter()
@@ -484,7 +484,12 @@ fn title_command(out: &egui::FullOutput) -> Option<&str> {
 }
 
 /// 原生标题可能随后台打开或保存结果异步到达，输入事件只发送一次。
-fn expect_title(ctx: &egui::Context, reader: &mut Reader, mut events: Vec<Event>, expected: &str) {
+pub(super) fn expect_title(
+    ctx: &egui::Context,
+    reader: &mut Reader,
+    mut events: Vec<Event>,
+    expected: &str,
+) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let out = scroll_frame(

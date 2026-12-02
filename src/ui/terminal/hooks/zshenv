@@ -1,0 +1,20 @@
+# 恢复原 ZDOTDIR 后再加载用户的启动文件，后续 .zprofile、.zshrc 等由 zsh 正常读取。
+if [[ -f "$ZDOTDIR/original-zdotdir" ]]; then
+    IFS= builtin read -r -d '' ZDOTDIR < "$ZDOTDIR/original-zdotdir"
+    export ZDOTDIR
+else
+    unset ZDOTDIR
+fi
+if [[ -r "${ZDOTDIR-$HOME}/.zshenv" ]]; then
+    builtin source "${ZDOTDIR-$HOME}/.zshenv"
+fi
+
+function __vast_command_preexec {
+    builtin emulate -L zsh
+    local line="${1:-$3}"
+    line="${line[1,1024]}"
+    line="${line//[[:cntrl:]]/ }"
+    line="${line//\%/%25}"
+    builtin printf '\033]2;vast-command:%s\007' "${line//;/%3B}" >&2
+}
+preexec_functions+=(__vast_command_preexec)

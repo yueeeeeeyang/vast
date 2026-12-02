@@ -193,7 +193,9 @@ fn status_path(strip: &mut Ui, path: Option<&std::path::Path>) {
 
 pub(super) fn terminal_bar(ui: &mut Ui, bar: Rect, terminal: &super::terminal::TerminalPane) {
     let mut strip = status_strip(ui, bar);
-    strip.add(status_label(terminal.status()));
+    if let Some(status) = terminal.status() {
+        strip.add(status_label(status));
+    }
     status_path(&mut strip, Some(terminal.directory()));
 }
 

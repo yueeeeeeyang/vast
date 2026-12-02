@@ -16,6 +16,14 @@ fn login_without_shell_env_tracks_cd_and_ignores_foreground_program_directory() 
     let Some(directory) = std::env::var_os(LOGIN_ROOT) else {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join(".hushlogin"), []).unwrap();
+        // 记录账户实际选择的 zsh/fish，使同一测试也能在使用其他 Shell 的机器上运行。
+        fs::write(root.path().join(".zshrc"), ": > preexec-enabled").unwrap();
+        fs::create_dir(root.path().join("fish")).unwrap();
+        fs::write(
+            root.path().join("fish/config.fish"),
+            "true > preexec-enabled",
+        )
+        .unwrap();
         let mut test = Command::new(std::env::current_exe().unwrap());
         test.args([
             "login_without_shell_env_tracks_cd_and_ignores_foreground_program_directory",
@@ -41,9 +49,27 @@ fn login_without_shell_env_tracks_cd_and_ignores_foreground_program_directory() 
             .backend
             .process_command(egui_term::BackendCommand::Write(command.to_vec()));
     };
+    // 命令标题和目录独立发布；只跳过标题，整个等待仍共用同一期限。
+    let saw_cd_title = std::cell::Cell::new(false);
+    let next_session_event = |timeout| {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(RecvTimeoutError::Timeout)?;
+            match terminal.events.recv_timeout(remaining)? {
+                PtyEvent::CommandExecuted(line) => {
+                    if line == "cd changed" {
+                        saw_cd_title.set(true);
+                    }
+                }
+                event => return Ok(event),
+            }
+        }
+    };
     send(b"cd changed\n");
     let timeout = Duration::from_secs(5);
-    let event = terminal.events.recv_timeout(timeout).unwrap();
+    let event = next_session_event(timeout).unwrap();
     assert!(
         matches!(&event, PtyEvent::WorkingDirectory(path) if path == &target),
         "{event:?}"
@@ -57,18 +83,21 @@ fn login_without_shell_env_tracks_cd_and_ignores_foreground_program_directory() 
     }
     assert!(
         matches!(
-            terminal.events.recv_timeout(Duration::from_millis(500)),
+            next_session_event(Duration::from_millis(500)),
             Err(RecvTimeoutError::Timeout)
         ),
         "前台程序的目录不应覆盖 Shell 目录"
     );
     send(b"finish\nexit\n");
-    let event = terminal.events.recv_timeout(timeout).unwrap();
+    let event = next_session_event(timeout).unwrap();
     assert!(matches!(event, PtyEvent::ChildExit(0)), "{event:?}");
     assert!(matches!(
-        terminal.events.recv_timeout(timeout).unwrap(),
+        next_session_event(timeout).unwrap(),
         PtyEvent::Exit
     ));
+    if root.join("preexec-enabled").exists() {
+        assert!(saw_cd_title.get(), "系统登录 Shell 应报告实际执行的 cd");
+    }
 }
 
 /// 等待隔离进程，真实终端未在期限内退出时回收进程并报告失败。

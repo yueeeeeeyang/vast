@@ -1267,6 +1267,8 @@ mod tests {
     mod source_scrollbar;
     mod splits;
     mod status_bar;
+    #[cfg(unix)]
+    mod terminal_title;
     mod utf16_benchmark;
     mod window_menu;
     mod word_wrap;

@@ -41,7 +41,7 @@ fn wait(
         assert!(
             Instant::now() < deadline,
             "Vim 未完成操作，{}",
-            terminal.status()
+            terminal.status().unwrap_or("运行中")
         );
         thread::sleep(Duration::from_millis(10));
     }

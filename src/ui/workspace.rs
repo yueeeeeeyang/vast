@@ -99,6 +99,7 @@ pub(crate) struct Workspace {
     last_divider_click: Option<divider::DividerClick>,
     quit_confirmed: bool,
     terminal_notice: Option<String>,
+    displayed_terminal_title: Option<String>,
 }
 
 impl Workspace {
@@ -141,6 +142,7 @@ impl Workspace {
             last_divider_click: None,
             quit_confirmed: false,
             terminal_notice: None,
+            displayed_terminal_title: None,
         }
     }
 
@@ -161,14 +163,9 @@ impl Workspace {
         }
         egui::Popup::close_all(ctx);
         self.active = id;
-        match self.active_pane() {
-            Pane::Document(reader) => {
-                reader.files.invalidate_title();
-                reader.focus_editor_on_load = true;
-            }
-            Pane::Terminal(_) => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title("Terminal".into()))
-            }
+        if let Some(reader) = self.active_pane().reader_mut() {
+            reader.files.invalidate_title();
+            reader.focus_editor_on_load = true;
         }
         ctx.request_repaint();
     }
@@ -203,7 +200,6 @@ impl Workspace {
         match TerminalPane::start(ctx, &directory) {
             Ok(terminal) => {
                 *self.active_pane() = Pane::Terminal(Box::new(terminal));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title("Terminal".into()));
                 ctx.request_repaint();
             }
             Err(error) => self.report_error(
@@ -440,8 +436,18 @@ impl Workspace {
         for reader in self.panes.values_mut().filter_map(Pane::reader_mut) {
             reader.poll_json(ctx);
         }
-        if let Some(reader) = self.active_pane().reader_mut() {
-            reader.update_title(ctx);
+        match self.panes.get_mut(&self.active).expect("活动窗格必须存在") {
+            Pane::Document(reader) => {
+                self.displayed_terminal_title = None;
+                reader.update_title(ctx);
+            }
+            Pane::Terminal(terminal) => {
+                let title = terminal.title();
+                if self.displayed_terminal_title.as_deref() != Some(title) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.into()));
+                    self.displayed_terminal_title = Some(title.into());
+                }
+            }
         }
         if let Some(message) = &self.terminal_notice {
             let notice = egui::Modal::new(egui::Id::new("终端操作提示")).show(ctx, |ui| {

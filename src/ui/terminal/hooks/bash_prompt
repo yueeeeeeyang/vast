@@ -1,0 +1,45 @@
+if [[ ${__vast_installed-} != "$$" ]]; then
+    __vast_installed=$$
+    if [[ -z ${VAST_BASH_OWNER-} ]]; then export VAST_BASH_OWNER=$$; fi
+
+    # history 1 只读取 Shell 的内存列表；前后比较带序号的整条记录，避免忽略项沿用旧命令。
+    __vast_report_command() {
+        [[ ${VAST_BASH_OWNER-} == "$$" && ${__vast_previous+x} ]] || return 0
+        local entry line number
+        if (( $# )); then
+            entry=$1
+        else
+            entry=$(HISTTIMEFORMAT= builtin history 1) || return
+        fi
+        [[ -n $entry && $entry != "$__vast_previous" ]] || return 0
+        entry=${entry#"${entry%%[![:space:]]*}"}
+        number=${entry%%[!0-9]*}
+        [[ -n $number ]] || return 0
+        line=${entry#"$number"??}
+        line=${line:0:1024}
+        line=${line//[[:cntrl:]]/ }
+        line=${line//%/%25}
+        line=${line//;/%3B}
+        builtin printf '\033]2;vast-command:%s\007' "$line" >&2
+    }
+
+fi
+if [[ ${VAST_BASH_OWNER-} == "$$" ]]; then
+    if [[ ${__vast_preexec-} == no ]]; then __vast_report_command "$__vast_prompt_entry"; fi
+    __vast_previous=$(HISTTIMEFORMAT= builtin history 1)
+    __vast_hook='$(__vast_report_command)'
+    # Bash 4.4 起可随 PS0 在执行前报告；旧版使用一次性 DEBUG，用户已设置 DEBUG 时才等到提示符。
+    if (( BASH_VERSINFO[0] > 4 || BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4 )) && shopt -q promptvars; then
+        case ${PS0-} in *"$__vast_hook"*) ;; *) PS0="${PS0-}$__vast_hook";; esac
+        __vast_preexec=yes
+    else
+        case ${PS0-} in *"$__vast_hook"*) PS0=${PS0//"$__vast_hook"/};; esac
+        __vast_preexec=no
+    fi
+fi
+unset __vast_prompt_entry
+# 顶层可以取得用户已有的 DEBUG trap；新安装的一次性 trap 在下一条命令开始时先卸载自己。
+if [[ ${VAST_BASH_OWNER-} == "$$" && $__vast_preexec == no && -z $(builtin trap -p DEBUG) ]]; then
+    __vast_preexec=yes
+    builtin trap 'builtin trap - DEBUG; __vast_report_command' DEBUG
+fi
