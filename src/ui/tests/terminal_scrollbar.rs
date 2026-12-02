@@ -13,7 +13,7 @@ while [ "$n" -lt 120 ]; do
     printf 'row %s\n' "$n"
     n=$((n + 1))
 done
-printf '末\n'
+printf '末\n定'
 read -r step
 printf '\033[?1049h\033[2J\033[H屏'
 read -r step
@@ -69,6 +69,8 @@ fn history(ctx: &egui::Context, workspace: &mut Workspace, point: Pos2) -> egui:
     let short = wait_for_marker(ctx, workspace, "短", point);
     assert_eq!(painted_thumb_areas(&short), [None, None]);
     command(ctx, workspace, "");
+    // 纵条先于正文读取 PTY。等末次换行后的“定”被画出，再取下一帧的滑块尺寸。
+    wait_for_marker(ctx, workspace, "定", point);
     wait_for_marker(ctx, workspace, "末", point)
 }
 
