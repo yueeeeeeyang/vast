@@ -9,10 +9,16 @@ use crate::position::SourceOffset;
 pub(crate) struct Source {
     file: File,
     path: PathBuf,
-    // 匿名预览只依赖文件句柄，显示的原文路径不会参与快照校验。
-    identity: Option<same_file::Handle>,
+    origin: SourceOrigin,
     modified: SystemTime,
     length: u64,
+}
+
+enum SourceOrigin {
+    Disk(same_file::Handle),
+    Preview,
+    // 保留原始字节码的身份，即使文件后来改名也能识别指向它的另存目标。
+    Decompiled(same_file::Handle),
 }
 
 impl Source {
@@ -32,22 +38,30 @@ impl Source {
     /// 从已打开的文件记录其身份，允许临时文件在原子替换前建立新的保存基线。
     pub(crate) fn from_file(path: &Path, file: File) -> io::Result<Self> {
         let identity = same_file::Handle::from_file(file.try_clone()?)?;
-        Self::from_handle(path, file, Some(identity))
+        Self::from_handle(path, file, SourceOrigin::Disk(identity))
     }
 
     /// 匿名临时文件随最后一个句柄关闭自动删除，path 仅用于显示文件名和选择语法。
     pub(crate) fn preview(path: &Path, file: File) -> io::Result<Self> {
-        Self::from_handle(path, file, None)
+        Self::from_handle(path, file, SourceOrigin::Preview)
     }
 
-    fn from_handle(
-        path: &Path,
-        file: File,
-        identity: Option<same_file::Handle>,
-    ) -> io::Result<Self> {
+    /// 反编译期间原件必须保持不变；之后仅从匿名源码快照读取。
+    pub(crate) fn with_decompiled_text(self, text: File) -> io::Result<Self> {
+        self.validate()?;
+        let SourceOrigin::Disk(original) = self.origin else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "反编译需要磁盘原件",
+            ));
+        };
+        Self::from_handle(&self.path, text, SourceOrigin::Decompiled(original))
+    }
+
+    fn from_handle(path: &Path, file: File, origin: SourceOrigin) -> io::Result<Self> {
         let metadata = file.metadata()?;
         Ok(Self {
-            identity,
+            origin,
             path: path.to_owned(),
             modified: metadata.modified()?,
             length: metadata.len(),
@@ -60,7 +74,17 @@ impl Source {
     }
 
     pub(crate) fn is_preview(&self) -> bool {
-        self.identity.is_none()
+        !matches!(self.origin, SourceOrigin::Disk(_))
+    }
+
+    pub(crate) fn is_decompiled(&self) -> bool {
+        matches!(self.origin, SourceOrigin::Decompiled(_))
+    }
+
+    /// 检查另存目标的打开句柄，覆盖同名路径、符号链接和硬链接。
+    pub(crate) fn is_original_class(&self, target: &Self) -> bool {
+        matches!((&self.origin, &target.origin),
+            (SourceOrigin::Decompiled(original), SourceOrigin::Disk(target)) if original == target)
     }
 
     pub(crate) fn is_read_only(&self) -> io::Result<bool> {
@@ -98,7 +122,7 @@ impl Source {
         let metadata: Metadata = self.file.metadata()?;
         if metadata.len() != self.length
             || metadata.modified()? != self.modified
-            || matches!(&self.identity, Some(identity) if *identity != same_file::Handle::from_path(&self.path)?)
+            || matches!(&self.origin, SourceOrigin::Disk(identity) if *identity != same_file::Handle::from_path(&self.path)?)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

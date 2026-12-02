@@ -82,11 +82,13 @@ class FinderPackageTests(unittest.TestCase):
         self.assertTrue(updater.is_file() and os.access(updater, os.X_OK))
         self.assertEqual(set(checked("/usr/bin/lipo", "-archs", updater).split()), {"arm64", "x86_64"})
 
-    def test_app_includes_both_font_licenses(self):
-        for installed, source in [("FiraCode-OFL.txt", "OFL.txt"), ("Sarasa-OFL.txt", "Sarasa-OFL.txt")]:
+    def test_app_includes_font_and_decompiler_licenses(self):
+        for installed, source in [("FiraCode-OFL.txt", "fonts/OFL.txt"),
+                                  ("Sarasa-OFL.txt", "fonts/Sarasa-OFL.txt"),
+                                  ("jcdc-MIT.txt", "licenses/jcdc-MIT.txt")]:
             with self.subTest(license=installed):
                 self.assertEqual((self.app / "Contents/Resources" / installed).read_bytes(),
-                                 (ROOT / "assets/fonts" / source).read_bytes())
+                                 (ROOT / "assets" / source).read_bytes())
 
     def test_finder_registration_and_portable_payload(self):
         info = plistlib.loads((self.workflow / "Contents/Info.plist").read_bytes())

@@ -62,7 +62,7 @@ fn wrapped_rows_share_line_number_and_selection_keeps_the_original_bytes() {
             .unwrap(),
         first[1..wrap_byte as usize + 2]
     );
-    let status = format!("Ln 1  Col {}", wrap_byte + 3);
+    let status = format!("Ln1 Col{}", wrap_byte + 3);
     assert!(
         painted_text(&ctx, &mut reader)
             .iter()

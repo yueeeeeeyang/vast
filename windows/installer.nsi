@@ -58,6 +58,7 @@ Section "Vast"
   File /oname=vast.ico "${VAST_ICON}"
   File /oname=FiraCode-OFL.txt "../assets/fonts/OFL.txt"
   File "../assets/fonts/Sarasa-OFL.txt"
+  File "../assets/licenses/jcdc-MIT.txt"
   ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "Vast"
@@ -112,6 +113,7 @@ Section "Uninstall"
   Delete "$INSTDIR\vast.ico"
   Delete "$INSTDIR\FiraCode-OFL.txt"
   Delete "$INSTDIR\Sarasa-OFL.txt"
+  Delete "$INSTDIR\jcdc-MIT.txt"
   Delete "$SMPROGRAMS\Vast.lnk"
   IfErrors 0 remove_menu
   removal_failed:

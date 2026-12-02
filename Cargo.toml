@@ -13,6 +13,8 @@ eframe = { version = "0.33.3", default-features = false, features = ["default_fo
 egui_commonmark = { version = "0.22", features = ["embedded_image", "fetch", "svg"] }
 htmd = "0.7"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+jcdc-classfile = "=0.1.1"
+jcdc-decompiler = "=0.1.1"
 memchr = "2.8"
 percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
@@ -36,3 +38,7 @@ rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi"] }
+
+[patch.crates-io]
+# 基于上游 0.1.1 修正类体、字段和静态初始化块的缩进。升级时用 decompiled_class 回归测试核对。
+jcdc-decompiler = { path = "vendor/jcdc-decompiler" }

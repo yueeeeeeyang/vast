@@ -2,6 +2,8 @@
 
 use super::{Reader, STATUS_BAR_HEIGHT, edit_cursor::row_cursor, editor_font};
 use eframe::egui::{self, Align, Color32, Label, Layout, Rect, RichText, Ui, UiBuilder};
+use std::path::is_separator;
+use unicode_segmentation::UnicodeSegmentation;
 use vast::{CaretPositionTask, FileFormat, LineEnding, Session};
 
 #[derive(Default)]
@@ -70,7 +72,7 @@ impl CaretStatus {
             .or_else(|| self.estimated_line.map(|v| format!("≈{v}")))
             .unwrap_or_else(|| "—".into());
         let column = self.column.map_or_else(|| "—".into(), |v| v.to_string());
-        format!("Ln {line}  Col {column}")
+        format!("Ln{line} Col{column}")
     }
 }
 
@@ -103,6 +105,42 @@ fn status_label(text: &str) -> Label {
     Label::new(RichText::new(text).font(editor_font()))
         .truncate()
         .selectable(false)
+}
+
+/// 按实际字体宽度保留末尾的完整目录；文件名本身过宽时从字素边界保留尾部和扩展名。
+fn show_path(ui: &mut Ui, path: &str) {
+    const PREFIX: &str = ".../";
+    let width = ui.available_width();
+    let layout = |text| {
+        ui.fonts_mut(|fonts| {
+            fonts.layout_job(egui::text::LayoutJob::simple_singleline(
+                text,
+                editor_font(),
+                Color32::PLACEHOLDER,
+            ))
+        })
+    };
+    let full = layout(path.to_owned());
+    if full.size().x <= width {
+        ui.add(Label::new(full).selectable(false));
+        return;
+    }
+
+    let starts: Vec<_> = path
+        .grapheme_indices(true)
+        .map(|(start, _)| start)
+        .collect();
+    let shortened = |tail: &str| layout(format!("{PREFIX}{tail}"));
+    let first = starts.partition_point(|&start| shortened(&path[start..]).size().x > width);
+    let start = starts.get(first).copied().unwrap_or(path.len());
+    let tail = &path[start..];
+    let tail = if path[..start].ends_with(is_separator) {
+        tail
+    } else {
+        tail.split_once(is_separator).map_or(tail, |(_, rest)| rest)
+    };
+    ui.add(Label::new(shortened(tail)).selectable(false))
+        .on_hover_text(path);
 }
 
 impl Reader {
@@ -156,7 +194,7 @@ impl Reader {
         let position = if format.is_some() {
             self.status.label()
         } else {
-            "Ln —  Col —".into()
+            "Ln— Col—".into()
         };
         strip.add(status_label(&position)).on_hover_text(
             self.status
@@ -181,7 +219,11 @@ impl Reader {
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text("选择编码并重新打开原文件")
         };
-        if self.json.source.is_some() {
+        if session.is_decompiled() {
+            strip
+                .add(status_label("Decompiled · Read-only"))
+                .on_hover_text("当前显示由字节码还原的 Java 源码，可通过 Save As… 另存。");
+        } else if self.json.source.is_some() {
             strip
                 .add(status_label("JSON 预览"))
                 .on_hover_text("取消勾选 Format JSON 可编辑原文。");
@@ -209,14 +251,11 @@ impl Reader {
                     .layout(Layout::left_to_right(Align::Center)),
             );
             left.shrink_clip_rect(path_box);
-            let path = self
-                .source_session()
-                .and_then(Session::path)
-                .map(|path| path.to_string_lossy());
-            left.add(status_label(
-                path.as_deref()
-                    .unwrap_or(super::file_actions::UNTITLED_NAME),
-            ));
+            if let Some(path) = self.source_session().and_then(Session::path) {
+                show_path(&mut left, &path.to_string_lossy());
+            } else {
+                left.add(status_label(super::file_actions::UNTITLED_NAME));
+            }
         }
         if encoding_button.enabled() {
             egui::Popup::menu(&encoding_button)

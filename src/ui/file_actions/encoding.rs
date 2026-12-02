@@ -24,6 +24,9 @@ impl Reader {
         else {
             return Some("请先保存文件，再选择编码重新打开。");
         };
+        if source.is_decompiled() {
+            return Some("反编译源码使用 UTF-8，原字节码没有文本编码。");
+        }
         if self.files.task.is_some() {
             return Some("文件保存中，完成后可重新选择编码。");
         }
@@ -65,6 +68,7 @@ impl Reader {
             return;
         };
         let format = session.file_format();
+        let can_encode_copy = format.is_some() && !session.is_decompiled();
         if session.path().is_some() {
             ui.add_enabled_ui(self.encoding_reopen_blocker(format).is_none(), |ui| {
                 ui.menu_button("Reopen with Encoding", |ui| {
@@ -77,7 +81,7 @@ impl Reader {
                 job.cancel();
                 ui.close();
             }
-        } else if format.is_some() {
+        } else if can_encode_copy {
             ui.menu_button("Save Encoded Copy", |ui| {
                 for encoding in ENCODINGS {
                     if encoding.is_gb() {

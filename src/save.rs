@@ -75,10 +75,17 @@ impl SaveTask {
     ) -> io::Result<Self> {
         let path = std::path::absolute(path)?;
         let document = session.selection_document()?;
-        if matches!(document.as_ref(), Document::Source { source, .. } if source.is_preview()) {
+        if matches!(document.as_ref(), Document::Source { source, .. } if source.is_preview() && !source.is_decompiled())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "请从原文档保存，预览仅用于显示",
+            ));
+        }
+        if session.is_decompiled() && crate::class_preview::is_class(&path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "请选择源码文件名，反编译文本不能保存为 .class 文件。",
             ));
         }
         let language = SyntaxLanguage::detect(&path, &document, None)?;
@@ -94,6 +101,15 @@ impl SaveTask {
             match fs::symlink_metadata(&path) {
                 Ok(_) => {
                     let target = Arc::new(Source::open(&path)?);
+                    if session.is_decompiled()
+                        && (session.save_source()?.is_original_class(&target)
+                            || crate::class_preview::is_class(&fs::canonicalize(&path)?))
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "不能用反编译源码覆盖字节码文件。",
+                        ));
+                    }
                     if let Some(current) = session.path()
                         && same_file_if_present(current, &path)?
                     {

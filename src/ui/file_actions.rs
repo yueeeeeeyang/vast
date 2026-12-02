@@ -30,6 +30,16 @@ fn choose_save_path(path: Option<&Path>) -> Option<PathBuf> {
     dialog.save_file()
 }
 
+/// 反编译源码默认与原件同目录；沿用 .class 名称会把文本误认为字节码。
+fn suggested_save_path(session: &Session) -> Option<PathBuf> {
+    let path = session.path()?;
+    Some(if session.is_decompiled() {
+        path.with_extension("java")
+    } else {
+        path.to_owned()
+    })
+}
+
 #[derive(Default)]
 pub(super) struct FileActions {
     title_has_asterisk: Option<bool>,
@@ -133,10 +143,7 @@ impl Reader {
     }
 
     pub(super) fn save_as(&mut self, ctx: &egui::Context) {
-        let path = self
-            .source_session()
-            .and_then(Session::path)
-            .map(Path::to_owned);
+        let path = self.source_session().and_then(suggested_save_path);
         self.save_as_with_dialog(ctx, || choose_save_path(path.as_deref()));
     }
 

@@ -21,7 +21,7 @@ fn drawn_fields(ctx: &egui::Context, reader: &mut Reader, size: Vec2) -> Vec<(St
 }
 
 fn fields(ctx: &egui::Context, reader: &mut Reader) -> Vec<String> {
-    drawn_fields(ctx, reader, egui::vec2(900.0, 600.0))
+    drawn_fields(ctx, reader, egui::vec2(1400.0, 600.0))
         .into_iter()
         .map(|(label, _, _)| label)
         .collect()
@@ -253,7 +253,7 @@ fn utf16_reopen_from_menu_edits_graphemes_and_exports_the_unsaved_version() {
         vec![key_event(Key::Enter, Modifiers::NONE)],
     );
     ready(&ctx, &mut reader);
-    assert_eq!(fields(&ctx, &mut reader).last().unwrap(), "Ln 3  Col 1");
+    assert_eq!(fields(&ctx, &mut reader).last().unwrap(), "Ln3 Col1");
     reader.start_copy(&ctx, copy.clone(), TextEncoding::Utf8, false);
     let deadline = Instant::now() + Duration::from_secs(5);
     while reader.copy_job.is_some() {
@@ -377,19 +377,19 @@ fn status_tracks_display_cells_current_revision_and_absolute_path() {
     let full_path = absolute.to_str().unwrap();
     assert_eq!(
         fields(&ctx, &mut reader),
-        [full_path, "Editable", "UTF-8 BOM", "CRLF", "Ln 1  Col 1"]
+        [full_path, "Editable", "UTF-8 BOM", "CRLF", "Ln1 Col1"]
     );
     find_input(
         &ctx,
         &mut reader,
         vec![key_event(Key::A, Modifiers::COMMAND)],
     );
-    assert_eq!(fields(&ctx, &mut reader).last().unwrap(), "Ln 2  Col 8");
+    assert_eq!(fields(&ctx, &mut reader).last().unwrap(), "Ln2 Col8");
     find_input(&ctx, &mut reader, vec![egui::Event::Paste("A\rB\n".into())]);
     ready(&ctx, &mut reader);
     assert_eq!(
         fields(&ctx, &mut reader),
-        [full_path, "Editable", "UTF-8 BOM", "Mixed", "Ln 3  Col 1"]
+        [full_path, "Editable", "UTF-8 BOM", "Mixed", "Ln3 Col1"]
     );
     find_input(
         &ctx,
@@ -399,7 +399,7 @@ fn status_tracks_display_cells_current_revision_and_absolute_path() {
     ready(&ctx, &mut reader);
     assert_eq!(
         fields(&ctx, &mut reader),
-        [full_path, "Editable", "UTF-8 BOM", "CRLF", "Ln 2  Col 8"]
+        [full_path, "Editable", "UTF-8 BOM", "CRLF", "Ln2 Col8"]
     );
 }
 
@@ -411,7 +411,7 @@ fn jump_sets_the_reported_caret_and_scroll_keeps_its_location() {
     let mut reader = Reader::default();
     reader.open(&ctx, file.path().into());
     ready(&ctx, &mut reader);
-    for (input, expected) in [(":80", "Ln 80  Col 1"), ("318", "Ln 80  Col 3")] {
+    for (input, expected) in [(":80", "Ln80 Col1"), ("318", "Ln80 Col3")] {
         find_input(
             &ctx,
             &mut reader,
@@ -443,7 +443,7 @@ fn jump_sets_the_reported_caret_and_scroll_keeps_its_location() {
             .unwrap(),
         "abXc\r"
     );
-    assert_eq!(fields(&ctx, &mut reader).last().unwrap(), "Ln 80  Col 4");
+    assert_eq!(fields(&ctx, &mut reader).last().unwrap(), "Ln80 Col4");
 }
 
 #[test]
@@ -475,7 +475,7 @@ fn read_only_status_uses_the_selected_byte_and_marks_invalid_utf8() {
             "Read-only",
             "UTF-8 (invalid bytes)",
             "LF",
-            "Ln 2  Col 7"
+            "Ln2 Col7"
         ]
     );
     std::fs::write(file.path(), []).unwrap();
@@ -493,15 +493,18 @@ fn read_only_status_uses_the_selected_byte_and_marks_invalid_utf8() {
             "Read-only",
             "Encoding —",
             "EOL —",
-            "Ln —  Col —",
+            "Ln— Col—",
         ]
     );
 }
 
 #[test]
 fn long_path_is_elided_without_covering_status_fields_on_a_narrow_window() {
+    use unicode_segmentation::UnicodeSegmentation;
+
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(format!("{}.txt", "document".repeat(25)));
+    let filename = format!("{}.txt", "e\u{301}".repeat(60));
+    let path = dir.path().join(&filename);
     std::fs::write(&path, b"\xef\xbb\xbfstatus body\r\n\xff\n").unwrap();
     let ctx = egui::Context::default();
     ctx.set_theme(egui::Theme::Light);
@@ -509,18 +512,38 @@ fn long_path_is_elided_without_covering_status_fields_on_a_narrow_window() {
     ready(&ctx, &mut reader);
     let items = drawn_fields(&ctx, &mut reader, egui::vec2(540.0, 280.0));
     assert_eq!(items.len(), 5);
-    assert_eq!(items[0].0, path.to_string_lossy());
+    let suffix = items[0]
+        .0
+        .strip_prefix(".../")
+        .expect("窄窗口应从左侧省略路径");
+    assert!(
+        !suffix.is_empty() && filename.ends_with(suffix),
+        "{items:?}"
+    );
     assert_eq!(items[1].0, "Read-only");
     assert_eq!(items[2].0, "UTF-8 BOM (invalid bytes)");
     assert_eq!(items[3].0, "Mixed");
-    assert!(items[0].2);
-    assert!(items[1..].iter().all(|item| !item.2));
+    assert_eq!(items[4].0, "Ln1 Col1");
+    assert!(items.iter().all(|item| !item.2));
     assert!(
         items
             .windows(2)
             .all(|pair| pair[0].1.right() < pair[1].1.left())
     );
     assert!(items.last().unwrap().1.right() <= 540.0);
+    let wider = drawn_fields(&ctx, &mut reader, egui::vec2(640.0, 280.0));
+    let longer_suffix = wider[0].0.strip_prefix(".../").unwrap();
+    assert!(
+        longer_suffix.len() > suffix.len() && longer_suffix.ends_with("e\u{301}.txt"),
+        "{wider:?}"
+    );
+    for tail in [suffix, longer_suffix] {
+        assert!(
+            filename
+                .grapheme_indices(true)
+                .any(|(offset, _)| &filename[offset..] == tail)
+        );
+    }
     ctx.style_mut(|style| {
         style.animation_time = 0.0;
         style.interaction.tooltip_delay = 0.0;
@@ -539,6 +562,36 @@ fn long_path_is_elided_without_covering_status_fields_on_a_narrow_window() {
     )).expect("路径省略时应可悬停查看完整字符");
     let paper = ctx.style().visuals.window_fill;
     highlighting::assert_contrast(paper.blend(drawn_ink(&ctx, tooltip)), paper, 4.5);
+}
+
+#[test]
+fn resizing_preserves_trailing_directories_then_restores_the_full_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory
+        .path()
+        .join("long-directory-".repeat(6))
+        .join("日志");
+    std::fs::create_dir_all(&parent).unwrap();
+    let path = parent.join("记录.txt");
+    std::fs::write(&path, "ok").unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(path.clone()));
+    ready(&ctx, &mut reader);
+    let short = format!(
+        ".../{}",
+        std::path::Path::new("日志").join("记录.txt").display()
+    );
+    let full = path.to_string_lossy();
+    for (width, expected) in [
+        (540.0, short.as_str()),
+        (3200.0, full.as_ref()),
+        (540.0, short.as_str()),
+    ] {
+        let items = drawn_fields(&ctx, &mut reader, egui::vec2(width, 280.0));
+        assert_eq!(items[0].0, expected);
+        assert!(!items[0].2);
+        assert_eq!(items.last().unwrap().0, "Ln1 Col1");
+    }
 }
 
 #[test]

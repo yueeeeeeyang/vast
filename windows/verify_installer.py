@@ -1,4 +1,4 @@
-"""校验 Windows 安装包的归档、程序架构、图标、字体许可证及卸载器。"""
+"""校验 Windows 安装包的归档、程序架构、图标、第三方许可证及卸载器。"""
 
 import argparse
 import filecmp
@@ -10,15 +10,19 @@ import tempfile
 from build_installer import ICON_SIZES, ROOT, check_windows_executable
 
 
-FONT_LICENSES = {"FiraCode-OFL.txt": "OFL.txt", "Sarasa-OFL.txt": "Sarasa-OFL.txt"}
+LICENSES = {
+    "FiraCode-OFL.txt": "fonts/OFL.txt",
+    "Sarasa-OFL.txt": "fonts/Sarasa-OFL.txt",
+    "jcdc-MIT.txt": "licenses/jcdc-MIT.txt",
+}
 
 
-def check_font_licenses(extracted: Path) -> None:
-    """逐字节核对随包分发的字体许可证，缺失或内容变化时指出文件名。"""
-    for installed, source in FONT_LICENSES.items():
+def check_licenses(extracted: Path) -> None:
+    """逐字节核对随包分发的第三方许可证，缺失或内容变化时指出文件名。"""
+    for installed, source in LICENSES.items():
         path = extracted / installed
-        if not path.is_file() or not filecmp.cmp(path, ROOT / "assets/fonts" / source, shallow=False):
-            raise ValueError(f"安装包中的字体许可证缺失或与原文不一致：{installed}")
+        if not path.is_file() or not filecmp.cmp(path, ROOT / "assets" / source, shallow=False):
+            raise ValueError(f"安装包中的许可证缺失或与原文不一致：{installed}")
 
 
 def check_icon(path: Path) -> None:
@@ -42,14 +46,14 @@ def verify(package: Path) -> None:
     with tempfile.TemporaryDirectory() as directory:
         extracted = Path(directory)
         subprocess.run(["7zz", "x", "-tNsis", "-y", "-bso0", f"-o{extracted}", "--",
-                        str(package), "vast.exe", "vast.ico", *FONT_LICENSES, "uninstall.exe"],
+                        str(package), "vast.exe", "vast.ico", *LICENSES, "uninstall.exe"],
                        check=True, timeout=120)
         binary = extracted / "vast.exe"
         check_windows_executable(binary)
         if not filecmp.cmp(binary, ROOT / "target/x86_64-pc-windows-msvc/release/vast.exe", shallow=False):
             raise ValueError(f"安装包中的程序与本次 Windows 构建不一致：{package}")
         check_icon(extracted / "vast.ico")
-        check_font_licenses(extracted)
+        check_licenses(extracted)
         with (extracted / "uninstall.exe").open("rb") as uninstaller:
             if uninstaller.read(2) != b"MZ":
                 raise ValueError(f"安装包中的卸载程序无效：{package}")

@@ -178,6 +178,18 @@ class LauncherTests(unittest.TestCase):
         self.open(*paths[2:])
         self.assert_documents(paths, self.windows(4))
 
+    def test_packaged_class_opens_from_finder_and_produces_java(self):
+        document = self.root / "成绩 样本.CLASS"
+        shutil.copyfile(ROOT / "tests/fixtures/java_class/Score.class", document)
+        self.open(document)
+        pids = self.windows(1)
+        self.assert_documents([document], pids)
+        source = subprocess.check_output([self.executable, "--vast-decompile-class", document],
+                                         encoding="utf-8", timeout=10)
+        self.assertIn("record Score(int points)", source)
+        self.assertIn("int clamp()", source)
+        self.assertEqual(self.windows(1), pids)
+
     def test_normal_launch_opens_one_draft_without_a_terminal(self):
         self.open(background=False)
         process, = self.windows(1)

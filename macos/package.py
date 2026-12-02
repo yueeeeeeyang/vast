@@ -43,6 +43,7 @@ def make_app(payload, version, editors):
         path.parent.mkdir(parents=True)
     shutil.copyfile(ROOT / "assets/fonts/OFL.txt", contents / "Resources/FiraCode-OFL.txt")
     shutil.copyfile(ROOT / "assets/fonts/Sarasa-OFL.txt", contents / "Resources/Sarasa-OFL.txt")
+    shutil.copyfile(ROOT / "assets/licenses/jcdc-MIT.txt", contents / "Resources/jcdc-MIT.txt")
     run("/usr/bin/lipo", "-create", *editors, "-output", editor)
     run("/usr/bin/sips", "-s", "format", "icns", ROOT / "assets/vast.png", "--out", icon)
     write_plist(contents / "Info.plist", {

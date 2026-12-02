@@ -23,6 +23,13 @@ fn application_viewport(icon_png: &[u8]) -> Result<egui::ViewportBuilder, image:
 
 /// 启动桌面窗口。首个命令行参数可指定初始文件，图标或图形后端初始化失败时返回错误。
 fn main() -> eframe::Result {
+    if let Some(result) = vast::run_class_worker(std::env::args_os().skip(1)) {
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     let documents = macos_documents::Documents::watch()?;
     #[cfg(target_os = "macos")]

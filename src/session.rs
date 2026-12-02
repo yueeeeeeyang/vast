@@ -1,4 +1,6 @@
 mod caret_position;
+#[cfg(test)]
+mod class_tests;
 mod editing;
 mod highlighting;
 mod json_preview;
@@ -508,6 +510,14 @@ impl Session {
         self.path.as_deref()
     }
 
+    /// 只有实际从字节码还原的只读快照才按反编译源码显示。
+    pub fn is_decompiled(&self) -> bool {
+        self.shared
+            .document_metrics
+            .get()
+            .is_some_and(|metrics| metrics.source.is_decompiled())
+    }
+
     /// 只返回当前文档版本的视口，供定位和命中测试使用。
     pub fn view(&self) -> Option<&View> {
         self.view.as_ref()
@@ -756,10 +766,23 @@ impl Shared {
     ) -> io::Result<()> {
         let source = match saved_source {
             Some(source) => source,
-            None => Arc::new(Source::open(path)?),
+            None => {
+                let input = Source::open(path)?;
+                let source = if crate::class_preview::is_class(path) {
+                    let text = crate::class_preview::decompile(path, || {
+                        self.mailbox.lock().expect("请求邮箱已损坏").stop
+                    })?;
+                    input.with_decompiled_text(text)?
+                } else {
+                    input
+                };
+                Arc::new(source)
+            }
         };
         // 只为可编辑文件读取全文；同一份原字节用于编码判定和编辑快照，避免重复读盘。
-        let contents = if source.is_preview() {
+        let contents = if source.is_decompiled() {
+            Err("反编译源码为只读，可另存为 Java 源文件。")
+        } else if source.is_preview() {
             Err("JSON 格式化预览为只读")
         } else if source.len() > EDIT_LIMIT_BYTES {
             Err("File exceeds 64 MiB")
@@ -772,12 +795,20 @@ impl Shared {
         };
         let mut document = Arc::new(Document::from_source(
             source.clone(),
-            preferred,
+            if source.is_decompiled() {
+                Some(TextEncoding::Utf8)
+            } else {
+                preferred
+            },
             contents.as_deref().ok(),
         )?);
         let header = (source.len() - document.len()) as usize;
         let body = contents.as_deref().ok().map(|bytes| &bytes[header..]);
-        let language = SyntaxLanguage::detect(path, &document, body)?;
+        let language = if source.is_decompiled() {
+            Some(SyntaxLanguage::Java)
+        } else {
+            SyntaxLanguage::detect(path, &document, body)?
+        };
         let editable = match contents {
             Err(reason) => Err(reason),
             Ok(bytes) => {
@@ -1150,7 +1181,7 @@ impl Shared {
 mod tests {
     use super::*;
 
-    fn wait_for_scroll(session: &mut Session) {
+    pub(super) fn wait_for_scroll(session: &mut Session) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while session.is_loading() || !session.progress().complete {
             session.poll();

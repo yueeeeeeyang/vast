@@ -1,4 +1,5 @@
 //! Vast 的文档会话。桌面端和集成测试通过同一个入口访问快照。
+mod class_preview;
 mod document;
 mod edit;
 mod encoding;
@@ -15,6 +16,7 @@ mod task;
 mod transcode;
 mod viewport;
 
+pub use class_preview::run_class_worker;
 pub use edit::{EDIT_LIMIT_BYTES, EditSnapshot};
 pub use encoding::{TextEncoding, display_columns, display_columns_at};
 pub use format::{FileFormat, LineEnding};

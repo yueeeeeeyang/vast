@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from build_installer import ROOT, build, check_windows_executable, make_icon
-from verify_installer import check_font_licenses, check_icon, verify
+from verify_installer import check_icon, check_licenses, verify
 
 
 class WindowsInstallerTests(unittest.TestCase):
@@ -47,15 +47,20 @@ class WindowsInstallerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_icon(icon)
 
-    def test_sarasa_license_is_required_and_must_match(self):
+    def test_sarasa_and_jcdc_licenses_are_required_and_must_match(self):
         with tempfile.TemporaryDirectory() as directory:
             extracted = Path(directory)
             (extracted / "FiraCode-OFL.txt").write_bytes((ROOT / "assets/fonts/OFL.txt").read_bytes())
-            with self.assertRaisesRegex(ValueError, "Sarasa-OFL"):
-                check_font_licenses(extracted)
-            (extracted / "Sarasa-OFL.txt").write_bytes(b"")
-            with self.assertRaisesRegex(ValueError, "Sarasa-OFL"):
-                check_font_licenses(extracted)
+            for installed, source in [("Sarasa-OFL.txt", "fonts/Sarasa-OFL.txt"),
+                                      ("jcdc-MIT.txt", "licenses/jcdc-MIT.txt")]:
+                with self.subTest(license=installed):
+                    with self.assertRaisesRegex(ValueError, installed):
+                        check_licenses(extracted)
+                    (extracted / installed).write_bytes(b"")
+                    with self.assertRaisesRegex(ValueError, installed):
+                        check_licenses(extracted)
+                    (extracted / installed).write_bytes((ROOT / "assets" / source).read_bytes())
+            check_licenses(extracted)
 
     def test_package_round_trip_and_failed_rebuild(self):
         with tempfile.TemporaryDirectory(prefix="Vast 安装包 ") as directory:

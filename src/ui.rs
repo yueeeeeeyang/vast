@@ -193,10 +193,7 @@ impl Reader {
 
     /// 调用系统文件选择器，仅在用户选定路径后替换会话。
     fn choose_file(&mut self, ctx: &egui::Context) {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Open Text File")
-            .pick_file()
-        {
+        if let Some(path) = rfd::FileDialog::new().set_title("Open File").pick_file() {
             self.open(ctx, path);
         }
     }
