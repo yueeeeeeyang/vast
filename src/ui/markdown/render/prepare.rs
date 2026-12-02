@@ -44,6 +44,8 @@ impl PreparedDocument {
         path: Option<&Path>,
         found: impl FnMut(&str, &str),
     ) -> io::Result<Self> {
+        #[cfg(test)]
+        let _measurement = super::benchmark::measure_preparation(source.len());
         let mut doc = Self {
             base: path.and_then(|path| Url::from_file_path(path).ok()),
             ..Self::default()

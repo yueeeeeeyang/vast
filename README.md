@@ -239,6 +239,8 @@ cargo test --release --locked --test search measure_dense_gb_search -- --ignored
 
 ### 发布构建实测
 
+Markdown 阅读和分栏的发布基准覆盖纯文本、内嵌 HTML、文末定义的图片与跨页长表，记录首屏、滚动 P95、编辑延迟和峰值内存。[测量条件、结果与复跑命令](docs/markdown-preview-performance.md)
+
 下列数据来自配备 36 GB 内存的 Apple M3 Max，使用 macOS 发布构建。
 
 | 测试样本 | 观测结果 |

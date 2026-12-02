@@ -1,6 +1,8 @@
 //! 预览只保留视口附近的源页，页内继续按可见的 Markdown 语法块排版。
 
 mod anchors;
+#[cfg(test)]
+mod benchmark;
 mod images;
 mod prepare;
 pub(super) use anchors::find_anchor;
@@ -453,6 +455,8 @@ impl PageLayout {
                 .as_deref()
                 .unwrap_or(&document.text[section.range.clone()]);
             ui.push_id((page, index), |ui| {
+                #[cfg(test)]
+                benchmark::record_section(markdown.len());
                 CommonMarkViewer::new().show(ui, &mut self.cache, markdown);
             });
             index += 1;
