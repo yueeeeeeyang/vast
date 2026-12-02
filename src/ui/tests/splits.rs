@@ -1,6 +1,29 @@
 use super::*;
 use egui::{Event, PointerButton};
 
+#[test]
+fn new_terminal_window_keeps_an_editable_draft_if_startup_fails() {
+    let ctx = egui::Context::default();
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("不存在的终端目录");
+    let mut window = Workspace::new_terminal_window(&ctx, missing, Default::default());
+    ready(&ctx, &mut window);
+    assert!(
+        window
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("不存在的终端目录")
+    );
+    let draft = window.documents.source().unwrap();
+    assert!(draft.path().is_none() && draft.is_editable());
+    find_input(
+        &ctx,
+        &mut window,
+        vec![egui::Event::Text("保留草稿".into())],
+    );
+    assert_eq!(active_text(&window), "保留草稿");
+}
 #[cfg(unix)]
 #[path = "terminal_departures.rs"]
 mod terminal_departures;

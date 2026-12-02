@@ -29,6 +29,13 @@ pub(super) enum Pane {
 }
 
 impl Pane {
+    /// 在替换原窗格之前完成终端启动，失败时保留所选目录供界面提示。
+    fn open_terminal(ctx: &egui::Context, directory: &std::path::Path) -> Result<Self, String> {
+        TerminalPane::start(ctx, directory)
+            .map(|terminal| Self::Terminal(Box::new(terminal)))
+            .map_err(|error| format!("无法在 {} 打开终端：{error}", directory.display()))
+    }
+
     fn reader(&self) -> Option<&Reader> {
         match self {
             Self::Document(reader) => Some(reader),
@@ -135,19 +142,33 @@ impl Workspace {
         directory: PathBuf,
         startup: StartupWindow,
     ) -> Self {
-        let mut workspace = Self::new_window(ctx, None, startup);
-        workspace.start_terminal(ctx, directory);
-        workspace
+        Reader::apply_theme(ctx, egui::ThemePreference::Dark);
+        let mut window = match Pane::open_terminal(ctx, &directory) {
+            Ok(pane) => {
+                let mut window = Self::with_pane(pane);
+                if let Err(error) = super::fonts::install_fonts(ctx) {
+                    window.report_error(ctx, error.to_string());
+                }
+                window
+            }
+            Err(error) => {
+                let mut window = Self::new(ctx, None);
+                window.report_error(ctx, error);
+                window
+            }
+        };
+        window.startup = startup;
+        window
     }
 
     pub(super) fn new(ctx: &egui::Context, initial_file: Option<PathBuf>) -> Self {
-        Self::with_reader(Reader::new(ctx, initial_file))
+        Self::with_pane(Pane::Document(Box::new(Reader::new(ctx, initial_file))))
     }
 
-    fn with_reader(reader: Reader) -> Self {
+    fn with_pane(pane: Pane) -> Self {
         Self {
             startup: StartupWindow::default(),
-            panes: BTreeMap::from([(PaneId::ROOT, Pane::Document(Box::new(reader)))]),
+            panes: BTreeMap::from([(PaneId::ROOT, pane)]),
             layout: SplitLayout::default(),
             active: PaneId::ROOT,
             remaining_on_quit: None,
@@ -233,15 +254,12 @@ impl Workspace {
     }
 
     fn replace_with_terminal(&mut self, ctx: &egui::Context, directory: PathBuf) {
-        match TerminalPane::start(ctx, &directory) {
-            Ok(terminal) => {
-                *self.active_pane() = Pane::Terminal(Box::new(terminal));
+        match Pane::open_terminal(ctx, &directory) {
+            Ok(pane) => {
+                *self.active_pane() = pane;
                 ctx.request_repaint();
             }
-            Err(error) => self.report_error(
-                ctx,
-                format!("无法在 {} 打开终端：{error}", directory.display()),
-            ),
+            Err(error) => self.report_error(ctx, error),
         }
     }
 
@@ -550,6 +568,6 @@ impl std::ops::DerefMut for Workspace {
 #[cfg(test)]
 impl Default for Workspace {
     fn default() -> Self {
-        Self::with_reader(Reader::default())
+        Self::with_pane(Pane::Document(Box::default()))
     }
 }
