@@ -27,7 +27,7 @@ impl PreviewImages {
         &mut self,
         ctx: &Context,
         pages: impl Iterator<Item = &'a Arc<ImageUris>> + Clone,
-    ) {
+    ) -> bool {
         let pages = pages.filter(|uris| !uris.is_empty());
         if self
             .pages
@@ -35,7 +35,7 @@ impl PreviewImages {
             .map(Arc::as_ptr)
             .eq(pages.clone().map(Arc::as_ptr))
         {
-            return;
+            return false;
         }
         let next: Vec<_> = pages.cloned().collect();
         fn unique_uris(pages: &[Arc<ImageUris>]) -> BTreeSet<&str> {
@@ -77,6 +77,7 @@ impl PreviewImages {
         }
         self.context = (!next.is_empty()).then(|| ctx.clone());
         self.pages = next;
+        true
     }
 }
 

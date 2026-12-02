@@ -1261,6 +1261,7 @@ mod tests {
     mod json_display;
     mod markdown_divider;
     mod markdown_modes;
+    mod markdown_remote;
     mod markdown_scrollbar;
     mod markdown_syntax;
     mod selection;

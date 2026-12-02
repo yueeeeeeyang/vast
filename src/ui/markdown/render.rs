@@ -5,6 +5,7 @@ mod images;
 mod prepare;
 pub(super) use anchors::find_anchor;
 
+use super::remote::RemoteImages;
 use eframe::egui::{self, OutputCommand, Rect, Ui};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use images::{ImageUris, PreviewImages};
@@ -101,11 +102,17 @@ impl MarkdownRenderer {
     }
 
     /// 返回本次点击的锚点，交由预览窗格统一决定跳转位置并取消上一次导航。
-    pub(super) fn show(&mut self, ui: &mut Ui, session: &Session) -> Option<AnchorAction> {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &Session,
+        remote: &RemoteImages,
+    ) -> Option<AnchorAction> {
         let length = session.length().unwrap_or(0);
         let count = markdown_page_count(length);
         let last = count - 1;
         self.keep_neighbors(last);
+        remote.controls(ui);
         let bounds = ui.available_rect_before_wrap();
         let metrics = (
             (bounds.width() - 2.0 * f32::from(SIDE_MARGIN)).max(1.0),
@@ -135,8 +142,16 @@ impl MarkdownRenderer {
                 .iter_mut()
                 .map(|p| p.display(session, metrics, bounds.height(), near_end)),
         );
-        self.images
-            .update(ui.ctx(), pages.iter().map(|page| &page.layout.image_uris));
+        if self
+            .images
+            .update(ui.ctx(), pages.iter().map(|page| &page.layout.image_uris))
+        {
+            remote.retain_pages(
+                pages
+                    .iter()
+                    .flat_map(|page| page.layout.image_uris.iter().map(String::as_str)),
+            );
+        }
         let before: f32 = pages[..index].iter().map(|page| page.height).sum();
         let total_height =
             pages.iter().map(|page| page.height).sum::<f32>() + 2.0 * f32::from(VERTICAL_MARGIN);
@@ -157,9 +172,11 @@ impl MarkdownRenderer {
                 egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(SIDE_MARGIN, VERTICAL_MARGIN))
                     .show(ui, |ui| {
-                        for page in &mut pages {
-                            page.paint(ui, metrics.0);
-                        }
+                        remote.paint(ui, |ui| {
+                            for page in &mut pages {
+                                page.paint(ui, metrics.0);
+                            }
+                        });
                     });
             });
         let maximum = (area.content_size.y - area.inner_rect.height()).max(0.0);

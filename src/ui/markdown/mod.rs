@@ -1,4 +1,5 @@
 //! Markdown 的两种预览布局共享同一个文档会话，源码编辑仍由原编辑器处理。
+mod remote;
 mod render;
 
 use super::Reader;
@@ -20,6 +21,7 @@ pub(super) struct MarkdownView {
     source_fraction: Option<f32>,
     divider_grab_offset: f32,
     renderer: render::MarkdownRenderer,
+    remote: remote::RemoteImages,
     anchor_search: Option<vast::MarkdownPageSearch<String>>,
 }
 
@@ -27,6 +29,7 @@ impl MarkdownView {
     /// 另存改变了相对链接的基准目录；仍为 Markdown 时保留阅读位置与分栏宽度。
     pub(super) fn refresh_path(&mut self, is_markdown: bool) {
         self.anchor_search = None;
+        self.remote = Default::default();
         if is_markdown {
             self.renderer.clear_pages();
         } else {
@@ -84,7 +87,7 @@ impl MarkdownView {
             });
         }
         // 先受理本帧点击，再领取后台结果，防止早先的查找覆盖最新的跳转。
-        if let Some(action) = self.renderer.show(ui, session) {
+        if let Some(action) = self.renderer.show(ui, session, &self.remote) {
             self.anchor_search = None;
             ui.ctx().request_repaint();
             match action {
@@ -121,10 +124,10 @@ impl Reader {
                 if selected {
                     self.markdown.mode = mode;
                 } else {
-                    self.markdown = MarkdownView {
-                        source_fraction: self.markdown.source_fraction,
-                        ..Default::default()
-                    };
+                    self.markdown.mode = Mode::Source;
+                    self.markdown.anchor_search = None;
+                    self.markdown.remote.clear();
+                    self.markdown.renderer = Default::default();
                 }
                 self.editor.suspend_input();
                 self.editor.cancel_clipboard_read();
