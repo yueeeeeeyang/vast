@@ -164,14 +164,27 @@ fn write_copy(
         Err(error) => return Err(error),
     }
     document.validate()?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("The destination has no parent directory"))?;
-    #[cfg(unix)]
-    let directory = fs::File::open(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    let ((), sync_result) = crate::storage::create_new_file(
+        path,
+        |file| write_encoded(document, file, encoding, has_bom, cancelled),
+        |_| {
+            document.validate()?;
+            check_cancelled(cancelled)
+        },
+    )?;
+    sync_result
+}
+
+/// 逐块校验并按目标编码写出快照，遇到取消或不可表示的字符时中止本次副本。
+fn write_encoded(
+    document: &Document,
+    mut file: &fs::File,
+    encoding: TextEncoding,
+    has_bom: bool,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
     if has_bom {
-        temporary.write_all(encoding.bom())?;
+        file.write_all(encoding.bom())?;
     }
     let source_encoding = document.encoding();
     let swap_endian = matches!(
@@ -201,33 +214,22 @@ fn write_copy(
                     pair.swap(0, 1);
                 }
             }
-            temporary.write_all(bytes)?;
+            file.write_all(bytes)?;
         } else {
             let decoded = source_encoding.decode_strict_at(bytes, position)?;
             if encoding == TextEncoding::Utf8 {
-                temporary.write_all(decoded.as_bytes())?;
+                file.write_all(decoded.as_bytes())?;
             } else {
                 encoding
                     .try_encode_into(&decoded, &mut output)
                     .map_err(|error| {
                         encoding_error(source_encoding, bytes, position, encoding, error)
                     })?;
-                temporary.write_all(&output)?;
+                file.write_all(&output)?;
             }
         }
         position += end as u64;
     }
-    temporary.as_file().sync_all()?;
-    document.validate()?;
-    check_cancelled(cancelled)?;
-    temporary.persist_noclobber(path)?;
-    #[cfg(unix)]
-    directory.sync_all().map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("The copy was created, but its folder could not be synced to disk: {error}"),
-        )
-    })?;
     Ok(())
 }
 

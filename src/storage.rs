@@ -5,6 +5,49 @@ use std::time::SystemTime;
 
 use crate::position::SourceOffset;
 
+/// 写入目标目录中的临时文件，同步后复核源快照或准备保存基线，再以不覆盖方式发布。
+/// 外层错误表示尚未发布；成功后连同准备结果返回目录同步结果，供调用方决定如何更新会话。
+pub(crate) fn create_new_file<T>(
+    path: &Path,
+    write: impl FnOnce(&File) -> io::Result<()>,
+    before_publish: impl FnOnce(&tempfile::NamedTempFile) -> io::Result<T>,
+) -> io::Result<(T, io::Result<()>)> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("目标文件没有父目录"))?;
+    // 单个相对文件名的父路径为空，临时文件和目录句柄仍须指向当前目录。
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    #[cfg(unix)]
+    let directory = File::open(parent)?;
+    let temporary = tempfile::Builder::new()
+        .prefix(".vast-")
+        .tempfile_in(parent)?;
+    write(temporary.as_file())?;
+    temporary.as_file().sync_all()?;
+    let prepared = before_publish(&temporary)?;
+    temporary.persist_noclobber(path)?;
+    #[cfg(unix)]
+    let sync_result = sync_published_directory(directory);
+    #[cfg(windows)]
+    let sync_result = Ok(());
+    Ok((prepared, sync_result))
+}
+
+/// 目录刷盘失败时目标已存在，保留这一事实及底层错误类型供保存与转码分别处理。
+#[cfg(unix)]
+pub(crate) fn sync_published_directory(directory: File) -> io::Result<()> {
+    directory.sync_all().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("目标文件已写入，但目录同步失败：{error}"),
+        )
+    })
+}
+
 /// 以打开时的长度和文件标识校验后续区间读取。
 pub(crate) struct Source {
     file: File,
@@ -175,6 +218,24 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn new_file_is_published_only_after_the_last_validation_succeeds() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("新文件");
+        let result = create_new_file(
+            &path,
+            |mut file| file.write_all(b"complete"),
+            |temporary| {
+                assert_eq!(std::fs::read(temporary.path())?, b"complete");
+                assert!(!path.exists());
+                Err::<(), _>(io::Error::from(io::ErrorKind::InvalidData))
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn detecting_read_only_files_preserves_their_contents() {

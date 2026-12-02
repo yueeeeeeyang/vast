@@ -216,37 +216,18 @@ fn create_version(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<&File>) -> io::Result<()>,
 ) -> io::Result<Replacement> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("Could not determine the file’s parent folder"))?;
-    #[cfg(unix)]
-    let directory = File::open(parent)?;
-    let temporary = tempfile::Builder::new()
-        .prefix(".vast-")
-        .tempfile_in(parent)?;
-    let mut writer = BufWriter::new(temporary.as_file());
-    write(&mut writer)?;
-    writer.flush()?;
-    drop(writer);
-    temporary.as_file().sync_all()?;
-    let source = Arc::new(Source::from_file(path, temporary.reopen()?)?);
-    temporary.persist_noclobber(path)?;
+    let (source, sync_result) = crate::storage::create_new_file(
+        path,
+        |file| {
+            let mut writer = BufWriter::new(file);
+            write(&mut writer)?;
+            writer.flush()
+        },
+        |temporary| Source::from_file(path, temporary.reopen()?).map(Arc::new),
+    )?;
     Ok(Replacement {
         source,
-        #[cfg(unix)]
-        sync_result: sync_directory(directory),
-        #[cfg(windows)]
-        sync_result: Ok(()),
-    })
-}
-
-#[cfg(unix)]
-fn sync_directory(directory: File) -> io::Result<()> {
-    directory.sync_all().map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!("The file was saved, but the folder could not be synced to disk: {e}"),
-        )
+        sync_result,
     })
 }
 
@@ -311,7 +292,7 @@ fn write_version(
     }
     platform::replace(temp_path, &path)?;
     #[cfg(unix)]
-    let sync_result = sync_directory(directory);
+    let sync_result = crate::storage::sync_published_directory(directory);
     #[cfg(windows)]
     let sync_result = Ok(());
     Ok(Replacement {
