@@ -308,18 +308,23 @@ fn invalid_request_and_source_replacement_do_not_reuse_a_previous_match() {
     let path = dir.path().join("document.txt");
     fs::write(&path, "\u{feff}一一\r\n").unwrap();
     let mut session = open(&path);
-    session
-        .start_search("一", 3, SearchOptions::default())
-        .unwrap();
-    assert_eq!(result(&mut session, TIMEOUT), SearchStatus::Found(3..6));
-    assert_eq!(
+    let oversized = "🌊".repeat(vast::MAX_QUERY_BYTES / "🌊".len()) + "x";
+    assert_eq!(oversized.len(), vast::MAX_QUERY_BYTES + 1);
+    for invalid in ["", oversized.as_str()] {
         session
-            .start_search("", 0, SearchOptions::default())
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidInput
-    );
-    assert_eq!(session.search_status(), SearchStatus::Idle);
+            .start_search("一", 3, SearchOptions::default())
+            .unwrap();
+        assert_eq!(result(&mut session, TIMEOUT), SearchStatus::Found(3..6));
+        assert_eq!(
+            session
+                .start_search(invalid, 0, SearchOptions::default())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(session.search_status(), SearchStatus::Idle);
+        assert_eq!(session.search_counts(), SearchCounts::default());
+    }
 
     fs::rename(&path, dir.path().join("original.txt")).unwrap();
     fs::write(&path, "一").unwrap();

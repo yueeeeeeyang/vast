@@ -46,12 +46,7 @@ impl MatchProgram {
         query: &str,
         options: SearchOptions,
     ) -> io::Result<Self> {
-        if query.is_empty() || query.len() > super::MAX_QUERY_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Enter a search query between 1 byte and 1 MiB in UTF-8",
-            ));
-        }
+        super::validate_query(query)?;
         if !options.regex && options.case_sensitive {
             // GB 的尾字节可能是 ASCII，同一标量也可能有多种写法。用解码后的 UTF-8
             // 做字面量匹配，找不到源编码形式的查询自然得到零个命中。

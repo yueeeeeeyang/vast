@@ -21,6 +21,17 @@ pub const MAX_QUERY_BYTES: usize = BLOCK_BYTES;
 const UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_CHECKPOINTS: u64 = 8192;
 
+/// 提交查询和编译匹配器都按 UTF-8 字节计量，避免多字节查询在两个入口得到不同结果。
+fn validate_query(text: &str) -> io::Result<()> {
+    if text.is_empty() || text.len() > MAX_QUERY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "查找内容的 UTF-8 长度应为 1 字节至 1 MiB",
+        ));
+    }
+    Ok(())
+}
+
 /// 查询选项。默认按区分大小写的字面量查找。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SearchOptions {
@@ -122,12 +133,9 @@ impl SearchWorker {
         start: u64,
         options: SearchOptions,
     ) -> io::Result<()> {
-        if text.is_empty() || text.len() > MAX_QUERY_BYTES {
+        if let Err(error) = validate_query(text) {
             self.cancel();
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Enter a search query between 1 byte and 1 MiB in UTF-8",
-            ));
+            return Err(error);
         }
         if start > document.len() {
             self.cancel();
@@ -662,15 +670,20 @@ mod tests {
 
     #[test]
     fn accepts_maximum_query_across_a_block_boundary() {
-        let query = "q".repeat(MAX_QUERY_BYTES);
-        let mut bytes = vec![b'x'; BLOCK_BYTES - 1];
-        bytes.extend_from_slice(query.as_bytes());
-        let (_file, document) = snapshot(&bytes);
-        let start = (BLOCK_BYTES - 1) as u64;
-        assert_eq!(
-            scan(&request(&document, &query, 0), |_| true).unwrap(),
-            SearchStatus::Found(start..start + MAX_QUERY_BYTES as u64)
-        );
+        for query in [
+            "q".repeat(MAX_QUERY_BYTES),
+            "🌊".repeat(MAX_QUERY_BYTES / "🌊".len()),
+        ] {
+            assert_eq!(query.len(), MAX_QUERY_BYTES);
+            let mut bytes = vec![b'x'; BLOCK_BYTES - 1];
+            bytes.extend_from_slice(query.as_bytes());
+            let (_file, document) = snapshot(&bytes);
+            let start = (BLOCK_BYTES - 1) as u64;
+            assert_eq!(
+                scan(&request(&document, &query, 0), |_| true).unwrap(),
+                SearchStatus::Found(start..start + MAX_QUERY_BYTES as u64)
+            );
+        }
     }
 
     #[test]
