@@ -25,17 +25,48 @@ def run(*args, timeout=120):
     subprocess.run(args, cwd=ROOT, check=True, timeout=timeout)
 
 
-def build_editors(target_dir):
-    """为通用包显式选择两个编译目标，保证结果与宿主架构及 Cargo 的默认目标无关。"""
+def build_editors(target_dir, package_id):
+    """编译两种架构并返回编辑器和它们共用的 Dock 图标；图标不一致时终止打包。"""
     editors = []
+    dock_icons = []
     for target in ("aarch64-apple-darwin", "x86_64-apple-darwin"):
-        run("cargo", "build", "--release", "--locked", "--bin", "vast",
-            "--target", target, timeout=3600)
+        output = subprocess.check_output(
+            ["cargo", "build", "--release", "--locked", "--bin", "vast", "--target", target,
+             "--message-format=json-render-diagnostics"], cwd=ROOT, timeout=3600)
+        # 增量构建也会报告当前 OUT_DIR，避免把旧缓存或依赖包生成的图标放入插件。
+        output_dirs = {Path(message["out_dir"]) for message in map(json.loads, output.splitlines())
+                       if message.get("reason") == "build-script-executed" and message["package_id"] == package_id}
+        if len(output_dirs) != 1:
+            raise ValueError(f"无法确定 {target} 的 Vast 构建脚本输出目录")
+        dock_icons.append((output_dirs.pop() / "vast-dock.png").read_bytes())
         editors.append(target_dir / target / "release/vast")
-    return editors
+    if dock_icons[0] != dock_icons[1]:
+        raise ValueError("两个 macOS 架构生成的 Dock 图标不一致")
+    return editors, dock_icons[0]
 
 
-def make_app(payload, version, editors):
+def make_dock_tile_plugin(contents, version, dock_icon):
+    """生成与编辑器使用同一原图的通用 Dock 插件，返回待签名的插件包。"""
+    plugin = contents / "PlugIns/VastDockTile.docktileplugin"
+    executable = plugin / "Contents/MacOS/VastDockTile"
+    resources = plugin / "Contents/Resources"
+    executable.parent.mkdir(parents=True)
+    resources.mkdir()
+    (resources / "vast.png").write_bytes(dock_icon)
+    run("xcrun", "clang", "-arch", "arm64", "-arch", "x86_64", "-mmacosx-version-min=11.0",
+        "-bundle", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-framework", "AppKit",
+        ROOT / "macos/dock_tile.m", "-o", executable)
+    write_plist(plugin / "Contents/Info.plist", {
+        "CFBundleIdentifier": BUNDLE_ID + ".dock-tile",
+        "CFBundleExecutable": executable.name,
+        "CFBundlePackageType": "BNDL",
+        "CFBundleVersion": version,
+        "NSPrincipalClass": "VastDockTile",
+    })
+    return plugin
+
+
+def make_app(payload, version, editors, dock_icon):
     contents = payload / "Applications/Vast.app/Contents"
     editor = contents / "MacOS/Vast"
     icon = contents / "Resources/Vast.icns"
@@ -49,11 +80,13 @@ def make_app(payload, version, editors):
                     contents / "Resources/alacritty_terminal-Apache-2.0.txt")
     run("/usr/bin/lipo", "-create", *editors, "-output", editor)
     run("/usr/bin/sips", "-s", "format", "icns", ROOT / "assets/vast.png", "--out", icon)
+    plugin = make_dock_tile_plugin(contents, version, dock_icon)
     write_plist(contents / "Info.plist", {
         "CFBundleIdentifier": BUNDLE_ID,
         "CFBundleName": "Vast",
         "CFBundleExecutable": "Vast",
         "CFBundleIconFile": "Vast.icns",
+        "NSDockTilePlugIn": plugin.name,
         "CFBundlePackageType": "APPL",
         "CFBundleVersion": version,
         "CFBundleShortVersionString": version,
@@ -67,8 +100,10 @@ def make_app(payload, version, editors):
     })
     identity = os.environ.get("VAST_MAC_APP_IDENTITY", "-")
     timestamp = ["--timestamp"] if identity != "-" else []
-    run("/usr/bin/codesign", "--force", "--options", "runtime", "--sign", identity,
-        *timestamp, contents.parent)
+    # 先签名嵌套插件，再由外层签名封存它，确保安装后仍可严格校验。
+    for bundle in (plugin, contents.parent):
+        run("/usr/bin/codesign", "--force", "--options", "runtime", "--sign", identity,
+            *timestamp, bundle)
     run("/usr/bin/codesign", "--verify", "--deep", "--strict", contents.parent)
 
 
@@ -180,14 +215,15 @@ def package(output_dir):
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"],
         cwd=ROOT, timeout=30))
-    version = next(p["version"] for p in metadata["packages"] if p["name"] == "vast")
-    editors = build_editors(Path(metadata["target_directory"]))
+    editor_package = next(p for p in metadata["packages"] if p["name"] == "vast")
+    version = editor_package["version"]
+    editors, dock_icon = build_editors(Path(metadata["target_directory"]), editor_package["id"])
     output = output_dir.resolve() / "Vast.pkg"
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
         staging = Path(temporary)
         payload = staging / "root"
-        make_app(payload, version, editors)
+        make_app(payload, version, editors, dock_icon)
         make_finder_action(payload)
         scripts = staging / "scripts"
         make_installer_scripts(scripts)

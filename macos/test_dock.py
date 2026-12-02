@@ -12,6 +12,7 @@ import unittest
 MACOS = Path(__file__).resolve().parent
 APP = "file:///Applications/Vast.app/"
 HELPER = APP + "Contents/Helpers/vast-editor"
+APP_ATTRIBUTES = {"file-label": "Vast", "dock-extra": True}
 
 
 def tile(location, **attributes):
@@ -58,19 +59,19 @@ int main(int argc, const char *argv[]) {
         for existing in ([], others):
             with self.subTest(existing=existing):
                 pinned = self.apply(existing)
-                self.assertEqual(pinned, [*existing, tile(APP, **{"file-label": "Vast"})])
+                self.assertEqual(pinned, [*existing, tile(APP, **APP_ATTRIBUTES)])
                 self.assertEqual(self.apply(pinned), pinned)
 
     def test_upgrade_replaces_helper_in_place_including_its_stale_bookmark(self):
         first = tile("file:///Applications/First.app/", book=b"original")
         last = tile("file:///Applications/Last.app/")
         old = tile(HELPER, book=b"obsolete", **{"file-label": "vast-editor"})
-        expected = [first, tile(APP, **{"file-label": "Vast"}), last]
+        expected = [first, tile(APP, **APP_ATTRIBUTES), last]
         self.assertEqual(self.apply([first, old, last, old]), expected)
         self.assertEqual(self.apply(expected), expected)
 
     def test_existing_app_keeps_its_location_and_metadata(self):
-        pinned = dict(tile(APP.rstrip("/"), book=b"valid"), GUID=12)
+        pinned = dict(tile(APP.rstrip("/"), book=b"valid", **{"dock-extra": True}), GUID=12)
         other = tile("file://server/Applications/Vast.app/")
         malformed = {"tile-data": {"file-data": "unrecognized"}}
         self.assertEqual(self.apply([tile(HELPER), other, pinned, malformed, tile(APP)]),
@@ -87,7 +88,26 @@ int main(int argc, const char *argv[]) {
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), expected_status)
                 self.assertEqual(plistlib.loads(plist.read_bytes()), {
-                    **original, "persistent-apps": [tile(APP, **{"file-label": "Vast"})]})
+                    **original, "persistent-apps": [tile(APP, **APP_ATTRIBUTES)]})
+
+    def test_existing_pin_refreshes_only_when_plugin_flag_needs_updating(self):
+        for attributes in ({}, {"dock-extra": False}, {"dock-extra": True}):
+            with self.subTest(attributes=attributes), tempfile.TemporaryDirectory() as temporary:
+                domain = Path(temporary).resolve() / "vast-dock-test"
+                plist = domain.with_suffix(".plist")
+                first = tile("file:///Applications/First.app/", **{"dock-extra": False})
+                last = tile("file:///Applications/Last.app/")
+                pinned = dict(tile(APP, book=b"valid", **attributes), GUID=12)
+                original = {"persistent-apps": [first, pinned, last], "unrelated": b"preserved"}
+                plist.write_bytes(plistlib.dumps(original))
+                expected_pin = {**pinned, "tile-data": {**pinned["tile-data"], "dock-extra": True}}
+                expected = {**original, "persistent-apps": [first, expected_pin, last]}
+                first_status = "unchanged" if attributes.get("dock-extra") else "updated"
+                for status in (first_status, "unchanged"):
+                    result = subprocess.run([self.executable, domain], capture_output=True,
+                                            text=True, check=True, timeout=15)
+                    self.assertEqual(result.stdout.strip(), status)
+                    self.assertEqual(plistlib.loads(plist.read_bytes()), expected)
 
     def test_invalid_preference_is_rejected_without_overwriting_domain(self):
         with tempfile.TemporaryDirectory() as temporary:

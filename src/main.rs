@@ -14,6 +14,9 @@ use std::path::PathBuf;
 use eframe::egui;
 use window::COMPACT_WINDOW;
 
+#[cfg(target_os = "macos")]
+const APP_ICON_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vast-dock.png"));
+#[cfg(not(target_os = "macos"))]
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/vast.png");
 
 /// 构建原生视口，内嵌图标使应用从任意工作目录启动时都能使用同一资源。
@@ -85,5 +88,30 @@ mod tests {
     #[test]
     fn native_viewport_rejects_a_truncated_icon() {
         assert!(application_viewport(&APP_ICON_PNG[..8]).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dock_icon_matches_the_height_and_center_of_neighboring_icons() {
+        let icon = image::load_from_memory(APP_ICON_PNG).unwrap().into_rgba8();
+        let (width, height) = icon.dimensions();
+        let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+        // 半透明边缘的零星像素不应影响人眼所见的轮廓。
+        for (x, y, pixel) in icon.enumerate_pixels() {
+            if pixel[3] >= 128 {
+                left = left.min(x);
+                top = top.min(y);
+                right = right.max(x + 1);
+                bottom = bottom.max(y + 1);
+            }
+        }
+        assert!(left < right && top < bottom);
+        assert_eq!(width, height);
+        assert!(left.abs_diff(width - right) <= 1);
+        assert!(top.abs_diff(height - bottom) <= 1);
+        // 截图中的 Dock 图块约 88 像素，相邻图标宽高均为 72 像素。
+        let displayed = |span: u32| (f64::from(span) * 88.0 / f64::from(width)).round() as u32;
+        assert!((71..=72).contains(&displayed(right - left)));
+        assert!((71..=72).contains(&displayed(bottom - top)));
     }
 }

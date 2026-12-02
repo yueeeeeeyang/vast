@@ -1,15 +1,20 @@
 #import <Foundation/Foundation.h>
 #import <unistd.h>
 
-// Dock 的书签和图标缓存都属于原文件，迁移时按安装位置重建整个项目。
-static NSDictionary *applicationTile(NSURL *application) {
-    return @{
+// 已固定的 .app 保留书签和位置，只更新 Dock 用来发现插件的标记；旧可执行文件的书签不能复用。
+static NSDictionary *applicationTile(NSURL *application, NSDictionary *existingTile) {
+    NSDictionary *tile = existingTile ?: @{
         @"tile-type": @"file-tile",
         @"tile-data": @{
             @"file-data": @{@"_CFURLString": application.absoluteString, @"_CFURLStringType": @15},
             @"file-label": @"Vast",
         },
     };
+    NSMutableDictionary *attributes = [tile[@"tile-data"] mutableCopy];
+    attributes[@"dock-extra"] = @YES;
+    NSMutableDictionary *updated = [tile mutableCopy];
+    updated[@"tile-data"] = attributes;
+    return updated;
 }
 
 // 只匹配本机的精确文件路径，保留同名应用、其他安装和无法识别的项目。
@@ -38,7 +43,7 @@ static NSArray *pinnedApplications(NSArray *tiles, NSURL *application) {
         if ([path isEqualToString:helperPath]) {
             if (helperIndex == NSNotFound) helperIndex = updated.count;
         } else if ([path isEqualToString:bundlePath]) {
-            if (!hasApplication) [updated addObject:tile];
+            if (!hasApplication) [updated addObject:applicationTile(application, tile)];
             hasApplication = YES;
         } else {
             [updated addObject:tile];
@@ -46,7 +51,7 @@ static NSArray *pinnedApplications(NSArray *tiles, NSURL *application) {
     }
     if (!hasApplication) {
         NSUInteger index = helperIndex == NSNotFound ? updated.count : helperIndex;
-        [updated insertObject:applicationTile(application) atIndex:index];
+        [updated insertObject:applicationTile(application, nil) atIndex:index];
     }
     return updated;
 }

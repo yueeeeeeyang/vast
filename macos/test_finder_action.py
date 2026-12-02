@@ -4,6 +4,8 @@ import argparse
 import os
 import plistlib
 import shlex
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -71,6 +73,44 @@ class FinderPackageTests(unittest.TestCase):
         self.assertTrue(editor.is_file() and os.access(editor, os.X_OK), editor)
         self.assertEqual(set(checked("/usr/bin/lipo", "-archs", editor).split()), {"arm64", "x86_64"})
         self.assertFalse((contents / "Helpers/vast-editor").exists())
+
+    def test_pinned_dock_tile_draws_the_full_transparent_icon_after_quit(self):
+        """从解包后的路径加载插件，防止只在源码目录或运行中的应用里读到正确图标。"""
+        name = self.app_info["NSDockTilePlugIn"]
+        self.assertEqual(name, "VastDockTile.docktileplugin")
+        plugin = self.app / "Contents/PlugIns" / name
+        contents = plugin / "Contents"
+        properties = plistlib.loads((contents / "Info.plist").read_bytes())
+        self.assertEqual(properties["CFBundlePackageType"], "BNDL")
+        self.assertEqual(properties["NSPrincipalClass"], "VastDockTile")
+        executable = contents / "MacOS" / properties["CFBundleExecutable"]
+        self.assertEqual(set(checked("/usr/bin/lipo", "-archs", executable).split()), {"arm64", "x86_64"})
+        checked("/usr/bin/codesign", "--verify", "--strict", plugin)
+        source = contents / "Resources/vast.png"
+        icon = source.read_bytes()
+        self.assertEqual(icon[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(struct.unpack_from(">II", icon, 16), (544, 544), "Dock 图标缺少对齐相邻图标的留白")
+        with tempfile.TemporaryDirectory() as temporary:
+            editor = self.app / "Contents/MacOS" / self.app_info["CFBundleExecutable"]
+            for architecture in ("arm64", "x86_64"):
+                with self.subTest(architecture=architecture):
+                    thin = Path(temporary) / architecture
+                    checked("/usr/bin/lipo", editor, "-thin", architecture, "-output", thin)
+                    self.assertTrue(icon in thin.read_bytes(), f"{architecture} 编辑器未嵌入插件使用的 Dock 图标")
+            probe = Path(temporary) / "dock-tile-test"
+            checked("xcrun", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-framework", "AppKit",
+                    ROOT / "macos/test_dock_tile.m", "-o", probe)
+            checked(probe, plugin, source)
+            for failure in ("缺少原图", "原图损坏"):
+                with self.subTest(failure=failure):
+                    damaged = Path(temporary) / failure / name
+                    shutil.copytree(plugin, damaged)
+                    image = damaged / "Contents/Resources/vast.png"
+                    if failure == "缺少原图":
+                        image.unlink()
+                    else:
+                        image.write_bytes(b"invalid PNG")
+                    checked(probe, damaged, "--expect-default")
 
     def test_installer_includes_the_dock_update(self):
         header = ET.parse(self.expanded / "PackageInfo").getroot()

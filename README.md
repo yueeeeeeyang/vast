@@ -37,7 +37,7 @@ cargo run --release --locked -- "/path/to/large-file.txt"
 
 两份安装包都需要管理员权限，右键入口对该电脑上的所有用户生效。已经有默认打开程序的文件会保留原关联。支持所有普通文件，包括可高亮的源码、`.log` 和无扩展名的 `README`。多选时每个文件单独开窗。
 
-在 Mac 上，安装到当前系统后，安装器会将 `/Applications/Vast.app` 固定到当前登录用户的 Dock。安装完成即可点击 Vast 图标直接打开编辑窗口，退出后图标仍会保留。覆盖安装会把旧的 `vast-editor`（显示为 `exec`）固定项原位替换为 Vast。升级前请先保存文档并退出旧版。需要移除固定项时，可将 Vast 图标拖出 Dock。
+在 Mac 上，安装器会将 `/Applications/Vast.app` 固定到当前登录用户的 Dock。点击图标即可打开编辑窗口。应用退出后，随包安装的 Dock 插件会继续显示同样大小、透明背景的复古电脑图案。覆盖安装会在原位置更新已有的 Vast 固定项，也会把旧的 `vast-editor`（显示为 `exec`）固定项原位替换为 Vast。升级前请先保存文档并退出旧版。需要移除固定项时，可将 Vast 图标拖出 Dock。
 
 默认构建的 Mac 应用采用临时签名，安装包没有发行者签名。可以用 `VAST_MAC_APP_IDENTITY` 和 `VAST_MAC_INSTALLER_IDENTITY` 分别指定已配置的 Developer ID Application 和 Installer 证书。脚本不包含 Apple 公证和 Windows 签名步骤。
 
