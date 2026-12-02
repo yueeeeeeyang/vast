@@ -35,7 +35,7 @@ use crate::{
     encoding::TextEncoding,
     highlight::SyntaxLanguage,
     line_index::LineIndex,
-    position::SourceOffset,
+    position::{NavigationIssue, SourceOffset},
     search::{SearchCounts, SearchOptions, SearchStatus, SearchWorker},
     storage::Source,
     viewport::{HorizontalLayout, View, WrappedLayout, load_exact_view, load_view, move_rows},
@@ -689,6 +689,15 @@ fn project_columns(
     }))
 }
 
+/// 只接受导航自己产生的原因；已覆盖的检查点无法通过再次等待取得进展。
+fn recover_navigation(error: io::Error, scanned: u64) -> io::Result<NavigationIssue> {
+    let issue = error.downcast::<NavigationIssue>()?;
+    if matches!(issue, NavigationIssue::PendingGbBoundary(checkpoint) if checkpoint <= scanned) {
+        return Err(issue.into());
+    }
+    Ok(issue)
+}
+
 impl Shared {
     /// 任一工作线程发现快照失效时同时停止两端，唤醒等待导航的界面。
     fn fail(&self, path: Option<&Path>, error: io::Error, mut mailbox: MutexGuard<'_, Mailbox>) {
@@ -1012,16 +1021,15 @@ impl Shared {
                         retry_after = Some(scanned);
                         None
                     }
-                    // GB 长行可能缺少局部可确认的字符边界。沿用旧视口，新导航仍可取代等待中的请求。
-                    Err(error)
-                        if error.kind() == io::ErrorKind::WouldBlock
-                            && cache.boundary_wait > scanned =>
-                    {
-                        retry_after = Some(cache.boundary_wait - 1);
-                        None
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::InvalidInput => Some(Err(error)),
-                    Err(error) => return Err(error),
+                    Err(error) => match recover_navigation(error, scanned)? {
+                        // 检查点随本次错误交付，新导航可取代等待中的请求。
+                        NavigationIssue::PendingGbBoundary(checkpoint) => {
+                            retry_after = Some(checkpoint - 1);
+                            None
+                        }
+                        issue @ (NavigationIssue::InvalidByte(_)
+                        | NavigationIssue::InvalidLine(_)) => Some(Err(issue.into())),
+                    },
                 };
                 if let Some(reply) = reply {
                     self.viewport_reads
@@ -1102,10 +1110,7 @@ impl Shared {
                 | Navigation::ScrollToByte(offset)
                 | Navigation::CenterByte(offset),
             ) if offset > document.len() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Byte offset is outside the file",
-                ));
+                return Err(NavigationIssue::InvalidByte(offset).into());
             }
             Some(Navigation::Byte(offset) | Navigation::CenterByte(offset)) => offset,
             Some(Navigation::ScrollToByte(offset)) if request.word_wrap => offset,
@@ -1187,6 +1192,53 @@ mod tests {
             session.poll();
             assert!(Instant::now() < deadline, "等待滚动视口超时");
             thread::park_timeout(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn navigation_never_retries_or_recovers_io_errors_with_the_same_kind_and_message() {
+        for issue in [
+            NavigationIssue::PendingGbBoundary(4096),
+            NavigationIssue::InvalidLine(7),
+            NavigationIssue::InvalidByte(99),
+        ] {
+            let navigation_error: io::Error = issue.into();
+            let kind = navigation_error.kind();
+            let storage_error = io::Error::new(kind, navigation_error.to_string());
+            let propagated = recover_navigation(storage_error, 0).unwrap_err();
+            assert_eq!(propagated.kind(), kind);
+            assert_eq!(NavigationIssue::cause(&propagated), None);
+            assert_eq!(recover_navigation(navigation_error, 0).unwrap(), issue);
+        }
+        let covered = NavigationIssue::PendingGbBoundary(4096);
+        assert!(recover_navigation(covered.into(), 4096).is_err());
+    }
+
+    #[test]
+    fn invalid_line_and_byte_targets_preserve_the_disk_or_edited_view_for_the_next_jump() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "一\n二").unwrap();
+        let mut session = Session::open(file.path().to_owned(), || {}).unwrap();
+        wait_for_scroll(&mut session);
+        for edited in [false, true] {
+            if edited {
+                session.replace(0..0, "首").unwrap();
+                wait_for_scroll(&mut session);
+            }
+            for invalid in [
+                Navigation::Line(0),
+                Navigation::CenterLine(8),
+                Navigation::Byte(99),
+            ] {
+                session.navigate(invalid, 2, 8);
+                wait_for_scroll(&mut session);
+                assert!(session.error().is_some());
+                assert!(session.view().is_some());
+                session.navigate(Navigation::Line(2), 2, 8);
+                wait_for_scroll(&mut session);
+                assert_eq!(session.error(), None);
+                assert_eq!(session.view().unwrap().rows[0].text, "二");
+            }
         }
     }
 

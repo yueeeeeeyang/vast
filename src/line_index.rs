@@ -7,7 +7,7 @@ use memchr::memchr_iter;
 use crate::document::Document;
 use crate::encoding::TextEncoding;
 use crate::format::{FileFormat, LineEnding};
-use crate::position::DocumentOffset;
+use crate::position::{DocumentOffset, NavigationIssue};
 
 const BLOCK_BYTES: usize = 1024 * 1024;
 const INVALID_ENCODING: u8 = 1 << 3;
@@ -155,9 +155,9 @@ impl LineIndex {
         if let Document::Edited(snapshot) = document {
             return snapshot.line_start(line).map(Some);
         }
-        let preceding_breaks = line.checked_sub(1).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "Line numbers start at 1")
-        })?;
+        let preceding_breaks = line
+            .checked_sub(1)
+            .ok_or(NavigationIssue::InvalidLine(line))?;
         if preceding_breaks == 0 {
             return Ok(Some(0));
         }
@@ -167,10 +167,7 @@ impl LineIndex {
             let index = prefixes.partition_point(|&total| total < preceding_breaks);
             if index == prefixes.len() {
                 return if self.scanned() == document.len() {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Line number is outside the document",
-                    ))
+                    Err(NavigationIssue::InvalidLine(line).into())
                 } else {
                     Ok(None)
                 };

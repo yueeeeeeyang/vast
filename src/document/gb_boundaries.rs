@@ -1,5 +1,5 @@
 //! 连续双字节中文可同时满足两种错开一字节的划分。只使用已证明的边界，远跳不猜奇偶。
-use crate::encoding::TextEncoding;
+use crate::{encoding::TextEncoding, position::NavigationIssue};
 use std::{io, sync::Mutex};
 
 pub(crate) const STRIDE: usize = 64 * 1024;
@@ -107,10 +107,8 @@ impl GbBoundaries {
                 );
             }
             if !background {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Waiting for character boundaries",
-                ));
+                let checkpoint = at - at % STRIDE as u64;
+                return Err(NavigationIssue::PendingGbBoundary(checkpoint).into());
             }
         }
         loop {
@@ -158,6 +156,31 @@ mod tests {
     };
     use std::{io::Write, sync::Arc};
 
+    #[cfg(unix)]
+    #[test]
+    fn nonblocking_io_in_a_boundary_probe_preserves_the_os_error() {
+        use std::{io::Read, os::unix::net::UnixStream};
+
+        let (mut reader, _writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let error = GbBoundaries::default()
+            .resolve(
+                TextEncoding::Gbk,
+                STRIDE as u64,
+                |_, size| {
+                    let mut bytes = vec![0; size];
+                    reader.read_exact(&mut bytes)?;
+                    Ok(bytes)
+                },
+                false,
+                || true,
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(error.raw_os_error().is_some());
+        assert_eq!(NavigationIssue::cause(&error), None);
+    }
+
     #[test]
     fn ambiguous_runs_wait_for_real_checkpoints_and_support_cancellation() {
         for encoding in [TextEncoding::Gbk, TextEncoding::Gb18030] {
@@ -170,9 +193,11 @@ mod tests {
                 Arc::new(Document::open_with_encoding(file.path(), Some(encoding)).unwrap());
             let mut cache = PageCache::new(document.clone());
             let inside = STRIDE as u64 * 24 + 2;
+            let pending = cache.gb_scalar_start(inside).unwrap_err();
+            assert_eq!(pending.kind(), io::ErrorKind::WouldBlock);
             assert_eq!(
-                cache.gb_scalar_start(inside).unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
+                NavigationIssue::cause(&pending),
+                Some(NavigationIssue::PendingGbBoundary(STRIDE as u64 * 24))
             );
             assert_eq!(
                 document

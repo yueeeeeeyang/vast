@@ -5,7 +5,10 @@ use super::{
     editing::decode_range,
     markdown_context::{MarkdownCheckpoints, MarkdownContext},
 };
-use crate::{document::Document, position::DocumentOffset};
+use crate::{
+    document::Document,
+    position::{DocumentOffset, NavigationIssue},
+};
 use std::{
     io,
     path::Path,
@@ -334,7 +337,12 @@ pub(super) fn read_session_page(
     mut keep_going: impl FnMut() -> bool,
 ) -> io::Result<String> {
     match read_page(document, page, &mut keep_going) {
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+        Err(error)
+            if matches!(
+                NavigationIssue::cause(&error),
+                Some(NavigationIssue::PendingGbBoundary(_))
+            ) =>
+        {
             let end = ((page + 1).saturating_mul(MARKDOWN_PAGE_BYTES)).min(document.len());
             while shared.index.scanned() < end {
                 if !keep_going() {

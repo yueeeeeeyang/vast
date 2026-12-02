@@ -1,5 +1,5 @@
 mod gb_boundaries;
-pub(crate) use gb_boundaries::{GbBoundaries, STRIDE as GB_STRIDE};
+use gb_boundaries::GbBoundaries;
 use std::{collections::VecDeque, io, ops::Range, sync::Arc};
 
 use crate::{
@@ -230,7 +230,6 @@ pub(crate) struct PageCache {
     document: Arc<Document>,
     pages: VecDeque<(u64, Vec<u8>)>,
     bytes_read: u64,
-    pub(crate) boundary_wait: u64,
 }
 
 impl PageCache {
@@ -240,7 +239,7 @@ impl PageCache {
             return Ok(at);
         }
         let document = self.document.clone();
-        let result = match &*document {
+        match &*document {
             Document::Edited(_) => document.scalar_start(at),
             Document::Source {
                 encoding,
@@ -253,14 +252,7 @@ impl PageCache {
                 false,
                 || true,
             ),
-        };
-        if result
-            .as_ref()
-            .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
-        {
-            self.boundary_wait = at - at % GB_STRIDE as u64;
         }
-        result
     }
     pub(crate) fn encoding(&self) -> TextEncoding {
         self.document.encoding()
@@ -271,7 +263,6 @@ impl PageCache {
             document,
             pages: VecDeque::new(),
             bytes_read: 0,
-            boundary_wait: 0,
         }
     }
 

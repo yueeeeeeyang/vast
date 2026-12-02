@@ -7,7 +7,7 @@ use std::{
     ops::Range,
 };
 
-use crate::{FileFormat, LineEnding, encoding::TextEncoding};
+use crate::{FileFormat, LineEnding, encoding::TextEncoding, position::NavigationIssue};
 use gb_bytes::GbBytes;
 use memchr::memchr_iter;
 use ropey::Rope;
@@ -256,10 +256,7 @@ impl EditSnapshot {
     /// 返回一基行号的正文字节起点，越界时返回输入错误。
     pub(crate) fn line_start(&self, number: u64) -> io::Result<u64> {
         if number == 0 || number > self.line_count() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Line number is outside the document",
-            ));
+            return Err(NavigationIssue::InvalidLine(number).into());
         }
         Ok(self.char_offset(self.text.line_to_char(number as usize - 1)))
     }
