@@ -5,6 +5,8 @@ use super::{directory_report::DirectoryReport, PtyEvent};
 use alacritty_terminal::event::{OnResize, WindowSize};
 use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite, Pty};
 use polling::{Event, PollMode, Poller};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 #[cfg(windows)]
 use std::path::{Path, PathBuf};
 use std::{
@@ -38,7 +40,10 @@ impl ReportingPty {
 
 impl Read for ReportingPty {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = self.pty.reader().read(buffer)?;
+        let read = self.pty.reader().read(buffer);
+        #[cfg(target_os = "linux")]
+        let read = read.or_else(|error| master_read_error(self.pty.file().as_fd(), error));
+        let count = read?;
         if let Some(enabled) = self.keys.read(&buffer[..count]) {
             self.events
                 .modified_return
@@ -48,6 +53,25 @@ impl Read for ReportingPty {
         self.read_directory(&buffer[..count]);
         Ok(count)
     }
+}
+
+/// Linux 主端在从端挂断后以 EIO 结束读取；转为 EOF 才能让解析器交付已读但尚未取得网格锁的末批字节。
+#[cfg(target_os = "linux")]
+fn master_read_error(master: BorrowedFd<'_>, error: io::Error) -> io::Result<usize> {
+    if error.raw_os_error() == Some(libc::EIO) {
+        let mut descriptor = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        // poll 总是报告挂断，不需要订阅读写事件。借用的文件描述符在查询期间保持有效。
+        if unsafe { libc::poll(&mut descriptor, 1, 0) } == 1
+            && descriptor.revents & libc::POLLHUP != 0
+        {
+            return Ok(0);
+        }
+    }
+    Err(error)
 }
 
 #[cfg(windows)]
@@ -167,6 +191,54 @@ impl OnResize for ReportingPty {
 #[cfg(test)]
 mod tests {
     use super::ModifiedReturn;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_master_delivers_its_final_bytes_and_only_maps_hangup_eio_to_eof() {
+        use std::{
+            fs::File,
+            io::{self, Read, Write},
+            os::fd::{AsFd, FromRawFd},
+            ptr,
+        };
+        let (mut master_fd, mut slave_fd) = (-1, -1);
+        // openpty 成功才取得两个独立的描述符，随后由各自的 File 负责关闭。
+        let opened = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+            )
+        };
+        assert_eq!(
+            opened,
+            0,
+            "无法创建测试伪终端：{}",
+            io::Error::last_os_error()
+        );
+        let (mut master, mut slave) =
+            unsafe { (File::from_raw_fd(master_fd), File::from_raw_fd(slave_fd)) };
+        let live_error =
+            super::master_read_error(master.as_fd(), io::Error::from_raw_os_error(libc::EIO));
+        assert_eq!(live_error.unwrap_err().raw_os_error(), Some(libc::EIO));
+
+        slave.write_all(b"finished").unwrap();
+        drop(slave);
+        let mut tail = [0; 8];
+        master.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail, b"finished");
+        let hung_up = master.read(&mut tail).unwrap_err();
+        assert_eq!(hung_up.raw_os_error(), Some(libc::EIO));
+        assert_eq!(
+            super::master_read_error(master.as_fd(), hung_up).unwrap(),
+            0
+        );
+        let other =
+            super::master_read_error(master.as_fd(), io::Error::from_raw_os_error(libc::EBADF));
+        assert_eq!(other.unwrap_err().raw_os_error(), Some(libc::EBADF));
+    }
 
     #[test]
     fn keyboard_mode_changes_only_on_complete_requests_and_reset() {
