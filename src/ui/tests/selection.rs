@@ -584,6 +584,35 @@ fn a_new_click_cancels_the_pending_selection_of_a_giant_line() {
 }
 
 #[test]
+fn oversized_copy_keeps_the_clipboard_and_starts_no_background_read() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(b"first\n").unwrap();
+    let length = (64 << 20) + 1;
+    file.as_file().set_len(length).unwrap();
+    for encoding in [TextEncoding::Utf8, TextEncoding::Gb18030] {
+        let ctx = egui::Context::default();
+        let mut reader = Reader::default();
+        reader.load_file(&ctx, file.path().to_owned(), Some(encoding));
+        ready(&ctx, &mut reader);
+        assert!(!reader.session.as_ref().unwrap().is_editable());
+        reader.editor.cursor.place(0, false);
+        reader.editor.cursor.place(length, true);
+        reader.editor.active = true;
+        let output = scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::Copy]);
+        assert!(reader.notice.as_deref().unwrap().contains("64 MiB"));
+        assert_eq!(reader.editor.cursor.selection(), 0..length);
+        assert!(!reader.editor.clipboard_read_pending());
+        assert!(
+            !output
+                .platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(_)))
+        );
+    }
+}
+
+#[test]
 fn copying_an_unindexed_gb_range_leaves_the_ui_free_and_only_delivers_the_latest_copy() {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     let far = 100_u64 << 30;

@@ -14,7 +14,8 @@ use ropey::Rope;
 
 /// 文件头也占用额度，判断依据和保存后磁盘文件的长度相同。
 pub const EDIT_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
-const HISTORY_BYTES: u64 = EDIT_LIMIT_BYTES;
+// 撤销记录按被替换和插入的字节计费，可编辑文件大小与历史内存预算分别调整。
+const HISTORY_BYTES: u64 = 64 * 1024 * 1024;
 const HISTORY_STEPS: usize = 512;
 
 /// 可在后台读取和保存的固定版本，之后的编辑不会更改其中的文本。

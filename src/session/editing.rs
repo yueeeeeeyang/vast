@@ -3,7 +3,7 @@ use super::{Mailbox, Navigation, Request, Session};
 use crate::{
     FileFormat,
     document::{Document, PageCache, SCALAR_LOOKAHEAD},
-    edit::{EDIT_LIMIT_BYTES, EditHistory, EditSnapshot},
+    edit::{EditHistory, EditSnapshot},
     highlight::SyntaxLanguage,
     position::DocumentOffset,
     storage::Source,
@@ -16,12 +16,23 @@ use std::{
 };
 
 const COPY_BLOCK: usize = 64 * 1024;
+// 单次复制按源字节计量，磁盘只读快照和可编辑快照使用相同预算。
+const COPY_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) fn validate_range(range: &Range<u64>, len: u64) -> io::Result<()> {
-    if range.start > range.end || range.end > len || range.end - range.start > EDIT_LIMIT_BYTES {
+    if range.start > range.end || range.end > len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "The requested range is outside the document or exceeds 64 MiB",
+            "所选范围超出文档边界",
+        ));
+    }
+    if range.end - range.start > COPY_LIMIT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "单次复制的原文最多为 {} MiB，请缩短选区。",
+                COPY_LIMIT_BYTES / (1024 * 1024)
+            ),
         ));
     }
     Ok(())
@@ -405,6 +416,24 @@ mod tests {
     use super::*;
     use crate::TextEncoding;
     use std::io::{Seek, SeekFrom, Write};
+
+    #[test]
+    fn copying_checks_the_source_range_and_its_budget_before_allocating() {
+        let end = u64::MAX;
+        let start = end - COPY_LIMIT_BYTES;
+        validate_range(&(start..end), end).unwrap();
+        validate_range(&(end..end), end).unwrap();
+        for (range, length) in [
+            (start - 1..end, end),
+            (start..end, end - 1),
+            (end..start, end),
+        ] {
+            assert_eq!(
+                validate_range(&range, length).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
 
     #[test]
     fn copy_checks_exact_gb_edges_and_cancels_an_ambiguous_lookup_between_blocks() {

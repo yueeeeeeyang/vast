@@ -5,6 +5,7 @@ use vast::{Navigation, Session, VisualRowCount};
 
 const THUMB_WIDTH: f32 = 7.0;
 const MIN_THUMB_LENGTH: f32 = 16.0;
+const LINE_SCROLL_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum Axis {
@@ -506,7 +507,7 @@ impl VerticalPosition {
                     return None;
                 }
                 // 大文件自首屏起始终按整篇字节定位，索引补全只修正滑块长度。
-                if !view.word_wrap && length <= vast::EDIT_LIMIT_BYTES && logical_rows.is_some() {
+                if !view.word_wrap && length <= LINE_SCROLL_LIMIT_BYTES && logical_rows.is_some() {
                     let first = match target {
                         Some(Navigation::ScrollToByte(_)) => None,
                         Some(Navigation::ScrollToLine(line)) => Some(line.clamp(1, total)),

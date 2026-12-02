@@ -219,12 +219,6 @@ impl Editor {
                 self.cancel_clipboard_read();
                 let range = self.cursor.selection();
                 if !range.is_empty() {
-                    if range.end - range.start > vast::EDIT_LIMIT_BYTES {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "Selection exceeds 64 MiB. Select less text to copy.",
-                        ));
-                    }
                     if !session.is_editable()
                         && session
                             .file_format()
