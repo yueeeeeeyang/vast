@@ -9,7 +9,7 @@ use eframe::egui::{self, Align2, Key, Vec2};
 use vast::{MAX_QUERY_BYTES, SearchCounts, SearchOptions, SearchStatus, SelectionTask, Session};
 
 use super::dialog;
-use toolbar::{Counter, Toolbar, mode_button};
+use toolbar::{Counter, Toolbar};
 
 const TYPE_DELAY: Duration = Duration::from_millis(180);
 const FIELD_ID: &str = "查找文字";
@@ -206,31 +206,12 @@ impl FindBar {
         if field.changed() {
             self.selection_read = None;
         }
-        let case_clicked = mode_button(
+        let mode_changed = bar.mode_buttons(
             ui,
-            bar.case_button,
-            "Aa",
-            "Match case",
-            self.options.case_sensitive,
             AREA_ID,
-        )
-        .clicked();
-        let regex_clicked = mode_button(
-            ui,
-            bar.regex_button,
-            ".*",
-            "Use regular expression",
-            self.options.regex,
-            AREA_ID,
-        )
-        .clicked();
-        let mode_changed = case_clicked || regex_clicked;
-        if case_clicked {
-            self.options.case_sensitive = !self.options.case_sensitive;
-        }
-        if regex_clicked {
-            self.options.regex = !self.options.regex;
-        }
+            &mut self.options.case_sensitive,
+            &mut self.options.regex,
+        );
         let now = ui.input(|i| i.time);
         let origin = self
             .hit

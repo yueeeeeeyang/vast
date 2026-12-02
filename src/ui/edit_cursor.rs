@@ -187,13 +187,22 @@ pub(super) struct RowHit {
     pub(super) glyph: Option<u64>,
 }
 
+/// 视口文本已展开制表符，此处的每个 ASCII 字符都占一个显示格。
+fn rendered_columns(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().map(display_columns).sum()
+    }
+}
+
 /// 插入点按半格吸附，选词取指针下方的字素起点。展开的制表符共享一个源字节。
 pub(super) fn row_hit(row: &Row, column: f32) -> RowHit {
     let mut left = 0;
     let mut right = 0;
     let mut start = row.start;
     for (at, cluster) in row.text.grapheme_indices(true) {
-        right += cluster.chars().map(display_columns).sum::<usize>();
+        right += rendered_columns(cluster);
         if let Some(end) = row.document_offset(WindowOffset(at + cluster.len())) {
             if column < right as f32 {
                 return RowHit {
@@ -222,12 +231,7 @@ pub(super) fn row_cursor(row: &Row, offset: u64) -> Option<(usize, &str)> {
         return None;
     }
     let (left, right) = row.text.split_at(at.0);
-    let column = if left.is_ascii() {
-        left.len()
-    } else {
-        left.chars().map(display_columns).sum()
-    };
-    Some((column, right))
+    Some((rendered_columns(left), right))
 }
 
 fn not_ready() -> io::Error {
@@ -537,5 +541,32 @@ mod tests {
             assert_eq!(row_cursor(row, position).unwrap().0, column);
         }
         assert_eq!(row_cursor(row, 8), None);
+    }
+
+    #[test]
+    fn wrapped_hit_and_caret_share_columns_but_only_the_next_row_owns_the_boundary() {
+        let (_file, mut doc) = open("\t界e\u{301}x\r\n");
+        doc.set_word_wrap(true);
+        doc.navigate(vast::Navigation::Byte(0), 5, 6);
+        let rows = doc.wrapped_caret_rows(0).unwrap();
+        let (first, next) = (&rows[0], &rows[1]);
+        assert!(first.wraps_to_next());
+        assert!(next.is_wrap_continuation());
+        assert_eq!(next.start, 4);
+        for (row, column, caret, glyph) in [
+            (first, 2.0, 1, Some(0)),
+            (first, 5.0, 4, Some(1)),
+            (first, 6.0, 4, None),
+            (next, 0.4, 4, Some(4)),
+            (next, 0.5, 7, Some(4)),
+        ] {
+            let hit = row_hit(row, column);
+            assert_eq!((hit.caret, hit.glyph), (caret, glyph));
+        }
+        assert_eq!(row_cursor(first, 1), Some((4, "界")));
+        assert_eq!(row_cursor(first, 4), None);
+        assert_eq!(row_cursor(next, 4), Some((0, "e\u{301}x")));
+        assert_eq!(row_cursor(next, 6), None);
+        assert_eq!(row_cursor(next, 7), Some((1, "x")));
     }
 }

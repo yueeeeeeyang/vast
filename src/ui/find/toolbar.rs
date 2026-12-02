@@ -19,8 +19,8 @@ pub(super) struct Counter {
 
 pub(in crate::ui) struct Toolbar {
     field: Rect,
-    pub(in crate::ui) case_button: Rect,
-    pub(in crate::ui) regex_button: Rect,
+    case_button: Rect,
+    regex_button: Rect,
 }
 
 impl Toolbar {
@@ -88,6 +88,27 @@ impl Toolbar {
         )
     }
 
+    /// 更新本查找栏的匹配模式；返回是否发生点击，供各自的搜索流程决定何时重查。
+    pub(in crate::ui) fn mode_buttons(
+        &self,
+        ui: &mut Ui,
+        scope: impl std::hash::Hash,
+        case_sensitive: &mut bool,
+        regex: &mut bool,
+    ) -> bool {
+        let mut changed = false;
+        for (rect, symbol, label, active) in [
+            (self.case_button, "Aa", "Match case", case_sensitive),
+            (self.regex_button, ".*", "Use regular expression", regex),
+        ] {
+            if mode_button(ui, rect, symbol, label, *active, &scope).clicked() {
+                *active = !*active;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// 用同一份字形布局计量与绘制。动画仅在后台统计尚未完成、并且计数可见时请求重绘。
     pub(super) fn show_count(&self, ui: &mut Ui, counter: Counter, hint: &str) -> Response {
         let color = ui.visuals().text_color();
@@ -128,7 +149,7 @@ impl Toolbar {
 }
 
 /// 两个模式开关始终可用。切换时可保留键盘焦点和屏幕阅读器的选中语义。
-pub(in crate::ui) fn mode_button(
+fn mode_button(
     ui: &mut Ui,
     rect: Rect,
     symbol: &str,
@@ -168,6 +189,47 @@ pub(in crate::ui) fn mode_button(
 mod tests {
     use super::*;
     use crate::ui::dialog::NAVIGATION_FIELD_WIDTH;
+
+    #[test]
+    fn keyboard_activation_toggles_only_the_focused_mode_in_its_own_bar() {
+        let ctx = egui::Context::default();
+        let mut modes = [(false, false); 2];
+        let scopes = ["文档查找", "终端查找"];
+        let frame = |focus: Option<(&str, &str)>, modes: &mut [(bool, bool); 2]| {
+            let mut input = egui::RawInput::default();
+            if let Some((scope, label)) = focus {
+                ctx.memory_mut(|memory| memory.request_focus(egui::Id::new((scope, label))));
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut changed = [false; 2];
+            let _output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    for (index, (case, regex)) in modes.iter_mut().enumerate() {
+                        let bar = Toolbar::layout(ui, 0);
+                        changed[index] |= bar.mode_buttons(ui, scopes[index], case, regex);
+                    }
+                });
+            });
+            changed
+        };
+        assert_eq!(frame(None, &mut modes), [false, false]);
+        assert_eq!(
+            frame(Some((scopes[0], "Match case")), &mut modes),
+            [true, false]
+        );
+        assert_eq!(modes, [(true, false), (false, false)]);
+        assert_eq!(
+            frame(Some((scopes[1], "Use regular expression")), &mut modes),
+            [false, true]
+        );
+        assert_eq!(modes, [(true, false), (false, true)]);
+    }
 
     #[test]
     fn two_full_width_counts_fit_with_all_controls_in_the_minimum_window() {

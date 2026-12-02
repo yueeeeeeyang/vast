@@ -1,6 +1,9 @@
 //! Rust 注释可嵌套，原始字符串的结束标记须与开头的井号数量相同。两者都只需保存计数。
 
-use super::{SyntaxKind, scan_line_comment, word::WordPrefix};
+use super::{
+    SyntaxKind, scan_line_comment,
+    word::{WordPrefix, is_identifier_start, word_len},
+};
 use memchr::{memchr, memchr2};
 use std::ops::Range;
 
@@ -55,17 +58,6 @@ enum Mode {
     },
     ExpectName,
     MacroBang(u8),
-}
-
-fn is_identifier_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || !byte.is_ascii()
-}
-
-fn word_len(bytes: &[u8]) -> usize {
-    bytes
-        .iter()
-        .take_while(|&&b| is_identifier_start(b) || b.is_ascii_digit())
-        .count()
 }
 
 fn is_standard_macro(word: &[u8]) -> bool {

@@ -1,9 +1,6 @@
 //! 搜索终端保留的屏幕网格，查询文字与键盘焦点仅归所属窗格。
 use super::TerminalPane;
-use crate::ui::{
-    dialog,
-    find::toolbar::{Toolbar, mode_button},
-};
+use crate::ui::{dialog, find::toolbar::Toolbar};
 use eframe::egui::{self, Key, Modifiers};
 use egui_term::TerminalBackend;
 use std::time::Duration;
@@ -148,32 +145,8 @@ impl TerminalFind {
             let field = if rect.width() >= 110.0 {
                 let bar = Toolbar::from_rect(ui, rect);
                 let field = bar.text_edit(ui, &mut self.query, self.field);
-                if mode_button(
-                    ui,
-                    bar.case_button,
-                    "Aa",
-                    "Match case",
-                    self.case_sensitive,
-                    self.field,
-                )
-                .clicked()
-                {
-                    self.case_sensitive = !self.case_sensitive;
-                    changed = true;
-                }
-                if mode_button(
-                    ui,
-                    bar.regex_button,
-                    ".*",
-                    "Use regular expression",
-                    self.regex,
-                    self.field,
-                )
-                .clicked()
-                {
-                    self.regex = !self.regex;
-                    changed = true;
-                }
+                changed |=
+                    bar.mode_buttons(ui, self.field, &mut self.case_sensitive, &mut self.regex);
                 field
             } else {
                 dialog::paint_field(ui, rect);

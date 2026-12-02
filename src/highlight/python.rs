@@ -1,6 +1,9 @@
 //! Python 词法状态仅保留有限的单词前缀和引号状态，长字符串与长注释可逐块交付。
 
-use super::{SyntaxKind, scan_line_comment, word::WordPrefix};
+use super::{
+    SyntaxKind, scan_line_comment,
+    word::{WordPrefix, is_identifier_start, word_len},
+};
 use std::ops::Range;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -72,17 +75,6 @@ fn is_string_prefix(word: &[u8]) -> bool {
         ),
         _ => false,
     }
-}
-
-fn is_identifier_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || !byte.is_ascii()
-}
-
-fn word_len(bytes: &[u8]) -> usize {
-    bytes
-        .iter()
-        .take_while(|&&b| is_identifier_start(b) || b.is_ascii_digit())
-        .count()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
