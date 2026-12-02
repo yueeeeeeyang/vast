@@ -1,0 +1,49 @@
+name: 项目验证
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: 原生验证 · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: 安装稳定工具链
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: 安装 Linux 桌面依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libgl1-mesa-dev
+      - name: 检查代码格式
+        run: cargo +stable fmt --all -- --check
+      - name: 检查所有编译目标
+        run: cargo +stable check --all-targets --locked
+      - name: 运行 Clippy
+        run: cargo +stable clippy --all-targets --locked -- -D warnings
+      - name: 运行原生测试
+        run: cargo +stable test --all-targets --locked
+      - name: 验证内置终端适配层
+        run: cargo +stable test --locked -p egui_term --lib
+      - name: 使用清单声明的最低 Rust 版本编译
+        shell: bash
+        run: |
+          minimum=$(cargo metadata --no-deps --locked --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["rust_version"])')
+          rustup toolchain install "$minimum" --profile minimal --no-self-update
+          cargo +"$minimum" check --all-targets --locked
+      - name: 验证 macOS 打包脚本及 Dock 配置
+        if: runner.os == 'macOS'
+        run: |
+          python3 -B tests/test_package_sh.py
+          python3 -B macos/test_package.py
+          python3 -B macos/test_dock.py

@@ -171,11 +171,14 @@ GBK 适用于常见 Windows 中文文件，支持单、双字节字符和单字�
 
 ## 验证
 
+项目最低支持 Rust 1.95.0。推送和拉取请求会在 Windows、macOS 和 Linux 原生环境运行下列检查，并用清单声明的最低版本编译全部目标。Windows 的测试包含 PowerShell/ConPTY 和 NTFS 稀疏文件，macOS 另运行打包入口及 Dock 配置测试。
+
 ```sh
 cargo fmt --all -- --check
 cargo check --all-targets --locked
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
+cargo test --locked -p egui_term --lib
 ```
 
 在装有 Vim 的 macOS 或 Linux 上，可用真实 Vim 验证终端缩放、鼠标、组合键和中文输入。本机还装有 `pi` 时，可在临时目录运行它的离线交互测试。

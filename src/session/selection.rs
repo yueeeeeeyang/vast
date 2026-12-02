@@ -116,9 +116,9 @@ impl<T> SelectionTask<T> {
         if let Some(error) = session.shared.failure.get() {
             return Err(io::Error::other(error.clone()));
         }
-        if !session
+        if session
             .current_document()
-            .is_some_and(|doc| self.document.as_ptr() == Arc::as_ptr(doc))
+            .is_none_or(|doc| self.document.as_ptr() != Arc::as_ptr(doc))
         {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,

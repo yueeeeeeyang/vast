@@ -48,7 +48,7 @@ impl TextEncoding {
         let high = usize::from(self == Self::Utf16Le);
         let mut pairs = bytes.as_chunks::<2>().0.iter();
         while let Some(pair) = pairs.find(|pair| pair[high] & 0xf8 == 0xd8) {
-            if pair[high] >= 0xdc || !pairs.next().is_some_and(|low| low[high] & 0xfc == 0xdc) {
+            if pair[high] >= 0xdc || pairs.next().is_none_or(|low| low[high] & 0xfc != 0xdc) {
                 return false;
             }
         }
