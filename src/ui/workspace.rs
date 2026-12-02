@@ -446,16 +446,13 @@ impl Workspace {
                         None => {}
                     }
                 }
+                let has_window_modal = self.has_window_modal();
                 for (id, rect) in rects.panes {
                     let content = self.panes.get_mut(&id).expect("布局窗格必须存在");
                     let active = id == self.active;
                     let mut pane = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect));
                     pane.shrink_clip_rect(rect);
-                    if self.remaining_on_quit.is_some()
-                        || self.terminal_notice.is_some()
-                        || self.terminal_confirmation.is_some()
-                        || self.opening_terminal_file.is_some()
-                    {
+                    if has_window_modal {
                         pane.disable();
                     }
                     if let Some(selected) = content.show(ctx, &mut pane, id, active, is_split) {

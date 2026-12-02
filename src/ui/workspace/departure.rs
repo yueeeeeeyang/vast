@@ -31,11 +31,15 @@ impl TerminalConfirmation {
 
 impl Workspace {
     pub(super) fn has_modal(&self) -> bool {
+        self.has_window_modal() || self.panes[&self.active].has_dialog()
+    }
+
+    /// 整窗操作会阻止所有窗格输入；活动文档的离开确认由该窗格管理。
+    pub(super) fn has_window_modal(&self) -> bool {
         self.remaining_on_quit.is_some()
             || self.terminal_confirmation.is_some()
             || self.opening_terminal_file.is_some()
             || self.terminal_notice.is_some()
-            || self.panes[&self.active].has_dialog()
     }
 
     /// 暂存已选路径或操作；取消时原终端仍可继续输入，文件选择框也无需再次弹出。

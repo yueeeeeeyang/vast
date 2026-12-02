@@ -217,6 +217,44 @@ fn one_full_width_status_bar_follows_focus_and_is_outside_the_split_area() {
     assert_status(&mut reader, filename);
 }
 
+fn window_close_is_intercepted(ctx: &egui::Context, reader: &mut Reader) -> bool {
+    let mut input = egui::RawInput {
+        screen_rect: Some(ctx.content_rect()),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let output = ctx.run(input, |ctx| reader.show(ctx));
+    output.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(&egui::ViewportCommand::CancelClose)
+}
+
+#[test]
+fn native_close_during_a_pending_open_preserves_the_document_decision() {
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, None);
+    ready(&ctx, &mut reader);
+    find_input(&ctx, &mut reader, vec![Event::Text("未保存草稿".into())]);
+    let target = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(target.path(), "所选文档").unwrap();
+    reader.open(&ctx, target.path().into());
+    assert!(reader.files.has_dialog());
+    assert!(window_close_is_intercepted(&ctx, &mut reader));
+    assert_eq!(active_text(&reader), "未保存草稿");
+
+    let discard = label_position(&ctx, &mut reader, "Discard Changes");
+    click(&ctx, &mut reader, discard, PointerButton::Primary);
+    ready(&ctx, &mut reader);
+    assert_eq!(reader.session.as_ref().unwrap().path(), Some(target.path()));
+    assert_eq!(active_text(&reader), "所选文档");
+    assert!(!window_close_is_intercepted(&ctx, &mut reader));
+}
+
 #[test]
 fn native_close_checks_each_draft_and_cancel_keeps_all_panes() {
     let ctx = egui::Context::default();
@@ -226,25 +264,7 @@ fn native_close_checks_each_draft_and_cancel_keeps_all_panes() {
     choose_split(&ctx, &mut reader, egui::pos2(80.0, 50.0), "Right");
     find_input(&ctx, &mut reader, vec![Event::Text("右侧草稿".into())]);
 
-    let close_window = |reader: &mut Reader| {
-        let mut input = egui::RawInput {
-            screen_rect: Some(ctx.content_rect()),
-            ..Default::default()
-        };
-        input
-            .viewports
-            .get_mut(&egui::ViewportId::ROOT)
-            .unwrap()
-            .events
-            .push(egui::ViewportEvent::Close);
-        let frame = ctx.run(input, |ctx| reader.show(ctx));
-        assert!(
-            frame.viewport_output[&egui::ViewportId::ROOT]
-                .commands
-                .contains(&egui::ViewportCommand::CancelClose)
-        );
-    };
-    close_window(&mut reader);
+    assert!(window_close_is_intercepted(&ctx, &mut reader));
     assert_eq!(active_text(&reader), "右侧草稿");
     let discard = label_position(&ctx, &mut reader, "Discard Changes");
     click(&ctx, &mut reader, discard, PointerButton::Primary);
@@ -262,7 +282,7 @@ fn native_close_checks_each_draft_and_cancel_keeps_all_panes() {
     );
     assert_eq!(active_text(&reader), "右侧草稿");
 
-    close_window(&mut reader);
+    assert!(window_close_is_intercepted(&ctx, &mut reader));
     let discard = label_position(&ctx, &mut reader, "Discard Changes");
     click(&ctx, &mut reader, discard, PointerButton::Primary);
     let discard = label_position(&ctx, &mut reader, "Discard Changes");
