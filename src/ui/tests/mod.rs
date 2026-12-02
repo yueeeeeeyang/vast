@@ -1020,9 +1020,10 @@ fn long_notification_wraps_above_the_status_bar_in_a_narrow_window() {
     let mut reader = Reader::new(&ctx, None);
     ready(&ctx, &mut reader);
     let message = "这是一条用于核对窗口换行的复制提示。".repeat(3);
-    reader.copy_status = Some(message.clone());
+    reader.copy_status = Some("复制中".into());
     let size = egui::vec2(300.0, 280.0);
     scroll_frame(&ctx, &mut reader, size, vec![]);
+    reader.copy_status = Some(message.clone());
     let output = scroll_frame(&ctx, &mut reader, size, vec![]);
     let popup = ctx
         .memory(|m| m.area_rect(egui::Id::new(("临时提示", split::PaneId::ROOT))))

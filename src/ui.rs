@@ -512,7 +512,9 @@ impl Reader {
         if !has_notice && !waiting {
             return;
         }
-        let dismiss = egui::Area::new(egui::Id::new(("临时提示", pane_id)))
+        let id = egui::Id::new(("临时提示", pane_id));
+        let previous_rect = ctx.memory(|memory| memory.area_rect(id));
+        let popup = egui::Area::new(id)
             .constrain_to(bounds)
             .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-EDGE_INSET, -EDGE_INSET))
             .order(egui::Order::Foreground)
@@ -548,9 +550,12 @@ impl Reader {
                         has_notice && ui.small_button("Dismiss").clicked()
                     })
                     .inner
-            })
-            .inner;
-        if dismiss {
+            });
+        // Area 按上次尺寸贴右下角。短进度变成长错误时，在同一帧重新定位文字和关闭按钮。
+        if previous_rect.is_some_and(|rect| rect.size() != popup.response.rect.size()) {
+            ctx.request_discard("通知尺寸变化，重新定位右下角");
+        }
+        if popup.inner {
             self.dismissed_error = message.map(str::to_owned);
             self.font_notice = None;
             self.notice = None;
