@@ -2,19 +2,18 @@
 mod word;
 
 use super::Session;
-use crate::{document::Document, line_index::LineIndex, position::DocumentOffset};
+use crate::{document::Document, line_index::LineIndex, position::DocumentOffset, task::ReadTask};
 use std::{
     io,
     ops::Range,
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
     },
-    thread,
 };
 
 const BLOCK: usize = 32 * 1024;
+const READ_FAILURE: &str = "选区读取任务未返回结果";
 
 /// 多击所选择的文本单位。逻辑行包含其原始行尾。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,8 +25,7 @@ pub enum SelectionUnit {
 /// 后台边界查找由当前鼠标操作持有；释放或切换文档后结果失效。
 pub struct SelectionTask<T = Range<u64>> {
     document: Weak<Document>,
-    cancelled: Arc<AtomicBool>,
-    result: Receiver<io::Result<T>>,
+    read: ReadTask<T>,
 }
 
 impl Session {
@@ -43,7 +41,6 @@ impl Session {
                 "Selection is outside the document",
             ));
         }
-        let (task, sender) = SelectionTask::new(identity);
         // 可见行中的明确定界可当帧交付，使紧随多击到达的复制和输入操作使用新选区。
         if let Some(range) = self.view().and_then(|view| {
             view.rows.iter().find_map(|row| match unit {
@@ -51,34 +48,34 @@ impl Session {
                 SelectionUnit::Line => row.known_line_at(byte),
             })
         }) {
-            sender.send(Ok(range)).expect("当前选区持有接收端");
-            return Ok(task);
+            return Ok(SelectionTask {
+                document: Arc::downgrade(identity),
+                read: ReadTask::ready(range, READ_FAILURE),
+            });
         }
         // 首次编辑前视口仍以磁盘快照标识版本，但小文件已备有 Rope。选择与随后输入
         // 共用这份内存文本，避免编辑事件为了跨屏词界等待磁盘 I/O。
         let document = self.selection_document()?;
-        let cancelled = task.cancelled.clone();
         let shared = self.shared.clone();
-        thread::Builder::new()
-            .name("vast-selection".into())
-            .spawn(move || {
-                let found = (|| {
-                    check_cancel(&cancelled)?;
-                    document.validate()?;
-                    let range = match unit {
-                        SelectionUnit::Word => word::range(&document, byte, &cancelled)?,
-                        SelectionUnit::Line => {
-                            line_range(&document, &shared.index, byte, &cancelled)?
-                        }
-                    };
-                    document.validate()?;
-                    Ok(range)
-                })();
-                if sender.send(found).is_ok() {
-                    (shared.notify)();
-                }
-            })?;
-        Ok(task)
+        let read = ReadTask::spawn(
+            "vast-selection",
+            READ_FAILURE,
+            shared.notify.clone(),
+            move |cancelled| {
+                check_cancel(cancelled)?;
+                document.validate()?;
+                let range = match unit {
+                    SelectionUnit::Word => word::range(&document, byte, cancelled)?,
+                    SelectionUnit::Line => line_range(&document, &shared.index, byte, cancelled)?,
+                };
+                document.validate()?;
+                Ok(range)
+            },
+        )?;
+        Ok(SelectionTask {
+            document: Arc::downgrade(identity),
+            read,
+        })
     }
 
     /// 捕获此时的选区与版本，由后台解析字符边界及文本。释放任务或切换文档使结果失效。
@@ -89,42 +86,30 @@ impl Session {
         let identity = self.current_document().ok_or_else(Self::not_ready)?;
         super::editing::validate_range(&range, identity.len())?;
         let document = self.selection_document()?;
-        let (task, sender) = SelectionTask::new(identity);
-        let cancelled = task.cancelled.clone();
-        let notify = self.shared.notify.clone();
-        thread::Builder::new()
-            .name("vast-copy-selection".into())
-            .spawn(move || {
-                let text = super::editing::selected_text(&document, range, false, || {
+        let read = ReadTask::spawn(
+            "vast-copy-selection",
+            READ_FAILURE,
+            self.shared.notify.clone(),
+            move |cancelled| {
+                super::editing::selected_text(&document, range, false, || {
                     !cancelled.load(Ordering::Relaxed)
-                });
-                if sender.send(text).is_ok() {
-                    notify();
-                }
-            })?;
-        Ok(task)
+                })
+            },
+        )?;
+        Ok(SelectionTask {
+            document: Arc::downgrade(identity),
+            read,
+        })
     }
 }
 
 impl<T> SelectionTask<T> {
-    fn new(document: &Arc<Document>) -> (Self, mpsc::Sender<io::Result<T>>) {
-        let (sender, result) = mpsc::channel();
-        (
-            Self {
-                document: Arc::downgrade(document),
-                cancelled: Arc::new(AtomicBool::new(false)),
-                result,
-            },
-            sender,
-        )
-    }
-
     /// 非阻塞领取选区范围或复制文本，检查当前文档身份。取得结果后应释放任务。
     pub fn poll(&self, session: &Session) -> Option<io::Result<T>> {
         if let Err(error) = self.validate_session(session) {
             return Some(Err(error));
         }
-        crate::task::poll_result(&self.result, "Selection lookup ended without a result")
+        self.read.poll()
     }
 
     fn validate_session(&self, session: &Session) -> io::Result<()> {
@@ -155,15 +140,7 @@ impl SelectionTask<Range<u64>> {
                 "The read-only selection is still loading",
             ));
         }
-        self.result
-            .recv()
-            .map_err(|_| io::Error::other("Selection lookup ended without a result"))?
-    }
-}
-
-impl<T> Drop for SelectionTask<T> {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        self.read.wait()
     }
 }
 
@@ -238,6 +215,7 @@ mod tests {
     use super::*;
     use std::{
         io::{Seek, SeekFrom, Write},
+        thread,
         time::{Duration, Instant},
     };
     use tempfile::NamedTempFile;
@@ -449,6 +427,10 @@ mod tests {
         session.replace(0..6, "未保存").unwrap();
         assert_eq!(
             pending.poll(&session).unwrap().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(
+            pending.finish_for_edit(&session).unwrap_err().kind(),
             io::ErrorKind::Interrupted
         );
         for (unit, range) in [(SelectionUnit::Word, 0..9), (SelectionUnit::Line, 0..11)] {

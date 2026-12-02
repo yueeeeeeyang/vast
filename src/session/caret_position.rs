@@ -1,22 +1,19 @@
 //! 视口不能直接给出光标坐标时，复用行索引找到行首，在后台按原文测量显示列。
 
 use super::Session;
-use crate::{document::Document, position::DocumentOffset};
+use crate::{document::Document, position::DocumentOffset, task::ReadTask};
 use std::{
     io,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
     },
-    thread,
 };
 
 const COLUMN_BLOCK: usize = 64 * 1024;
 
 pub struct CaretPositionTask {
-    cancelled: Arc<AtomicBool>,
-    result: Receiver<io::Result<(u64, u64)>>,
+    read: ReadTask<(u64, u64)>,
 }
 
 impl Session {
@@ -38,47 +35,33 @@ impl Session {
             return Ok(None);
         }
         let shared = self.shared.clone();
-        let (send, result) = mpsc::channel();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let stop = cancelled.clone();
-        thread::Builder::new()
-            .name("vast-caret".into())
-            .spawn(move || {
-                let position = (|| {
-                    document.validate()?;
-                    let line = shared
-                        .index
-                        .line_number_at(&document, byte, None)?
-                        .ok_or_else(Self::not_ready)?;
-                    let start = shared
-                        .index
-                        .locate(&document, line)?
-                        .ok_or_else(Self::not_ready)?;
-                    let column = caret_column(&document, start, byte, &stop)?;
-                    document.validate()?;
-                    Ok((line, column))
-                })();
-                if send.send(position).is_ok() {
-                    (shared.notify)();
-                }
-            })?;
-        Ok(Some(CaretPositionTask { cancelled, result }))
+        let read = ReadTask::spawn(
+            "vast-caret",
+            "光标位置读取任务未返回结果",
+            shared.notify.clone(),
+            move |stop| {
+                document.validate()?;
+                let line = shared
+                    .index
+                    .line_number_at(&document, byte, None)?
+                    .ok_or_else(Self::not_ready)?;
+                let start = shared
+                    .index
+                    .locate(&document, line)?
+                    .ok_or_else(Self::not_ready)?;
+                let column = caret_column(&document, start, byte, stop)?;
+                document.validate()?;
+                Ok((line, column))
+            },
+        )?;
+        Ok(Some(CaretPositionTask { read }))
     }
 }
 
 impl CaretPositionTask {
     /// 非阻塞领取本次请求的精确坐标，任务尚在读取时返回空。
     pub fn poll(&self) -> Option<io::Result<(u64, u64)>> {
-        crate::task::poll_result(
-            &self.result,
-            "Cursor position lookup ended without a result",
-        )
-    }
-}
-
-impl Drop for CaretPositionTask {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        self.read.poll()
     }
 }
 
@@ -112,7 +95,10 @@ fn caret_column(doc: &Document, mut start: u64, byte: u64, stop: &AtomicBool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn offscreen_column_preserves_wide_characters_invalid_bytes_tabs_and_crlf() {

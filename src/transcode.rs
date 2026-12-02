@@ -20,6 +20,18 @@ use crate::{
 const CHUNK_BYTES: usize = 256 * 1024;
 const VALIDATION_INTERVAL: Duration = Duration::from_millis(250);
 
+/// 系统 I/O 也可能返回 Interrupted，只有转码检查到用户取消时附上此原因。
+#[derive(Debug)]
+struct TranscodeCancelled;
+
+impl std::fmt::Display for TranscodeCancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("已取消编码转换")
+    }
+}
+
+impl std::error::Error for TranscodeCancelled {}
+
 /// 后台另存为指定编码。任务持有固定版本，即使随后继续编辑，副本内容也可确定。
 pub struct TranscodeTask {
     cancelled: Arc<AtomicBool>,
@@ -75,6 +87,13 @@ impl TranscodeTask {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
+
+    /// 识别转码器实际响应的取消；并发发生的读写故障仍应报告给用户。
+    pub fn is_cancellation(error: &io::Error) -> bool {
+        error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<TranscodeCancelled>())
+    }
 }
 
 impl Drop for TranscodeTask {
@@ -87,7 +106,7 @@ fn check_cancelled(cancelled: &AtomicBool) -> io::Result<()> {
     if cancelled.load(Ordering::Acquire) {
         Err(io::Error::new(
             io::ErrorKind::Interrupted,
-            "Encoding conversion cancelled",
+            TranscodeCancelled,
         ))
     } else {
         Ok(())
@@ -277,7 +296,11 @@ mod tests {
                 .ends_with(&format!("document byte {CHUNK_BYTES}"))
         );
         assert!(!target.exists());
-        assert_eq!(save(true).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        let cancelled = save(true).unwrap_err();
+        assert_eq!(cancelled.kind(), io::ErrorKind::Interrupted);
+        assert!(TranscodeTask::is_cancellation(&cancelled));
+        let interrupted = io::Error::new(io::ErrorKind::Interrupted, cancelled.to_string());
+        assert!(!TranscodeTask::is_cancellation(&interrupted));
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
         fs::write(&target, b"existing").unwrap();
         assert_eq!(
