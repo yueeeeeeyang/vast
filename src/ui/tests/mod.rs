@@ -19,6 +19,7 @@ mod utf16_benchmark;
 mod window_menu;
 mod word_wrap;
 use super::Workspace as Reader;
+use super::document_view::paint::target_character;
 use super::*;
 use std::{
     io::Write,
@@ -696,7 +697,7 @@ fn empty_regular_expression_hit_has_a_visible_caret_and_wraps_at_eof() {
     await_counter(&ctx, &mut reader, "1 / 1");
     let output = scroll_frame(&ctx, &mut reader, egui::vec2(900.0, 600.0), vec![]);
     assert!(output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Rect(rect)
-            if rect.fill == ctx.style().visuals.selection.bg_fill && rect.rect.width() == 2.0 && rect.rect.top() == ctx.content_rect().top())));
+        if rect.fill == ctx.style().visuals.selection.bg_fill && rect.rect.width() == 2.0 && rect.rect.top() == ctx.content_rect().top())));
     find_input(
         &ctx,
         &mut reader,
@@ -1034,10 +1035,10 @@ fn long_notification_wraps_above_the_status_bar_in_a_narrow_window() {
             .shapes
             .iter()
             .any(|item| matches!(&item.shape, egui::Shape::Text(run)
-            if run.galley.text() == message && run.galley.rows.len() > 1))
+        if run.galley.text() == message && run.galley.rows.len() > 1))
     );
     assert!(output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Text(run)
-            if run.galley.text() == "Dismiss" && popup.contains_rect(run.galley.rect.translate(run.pos.to_vec2())))));
+        if run.galley.text() == "Dismiss" && popup.contains_rect(run.galley.rect.translate(run.pos.to_vec2())))));
 }
 
 #[test]
@@ -1232,8 +1233,8 @@ fn status_strip_keeps_the_same_editor_boundary_with_or_without_window_decoration
         assert_eq!(vertical.bottom(), top);
         assert_eq!(horizontal.right(), size.x);
         assert!(output.shapes.iter().any(|item| matches!(&item.shape,
-                egui::Shape::Rect(shape) if shape.rect == Rect::from_min_max(egui::pos2(0.0, top), size.to_pos2())
-            )));
+            egui::Shape::Rect(shape) if shape.rect == Rect::from_min_max(egui::pos2(0.0, top), size.to_pos2())
+        )));
     }
 }
 
@@ -1400,9 +1401,9 @@ fn both_thumbs_follow_editor_hover_without_changing_the_text_layout() {
     };
     let thumb = thumb_in_area(&output, vertical);
     assert!(output.shapes.iter().take_while(|item| item.clip_rect != vertical).any(|item| {
-            matches!(&item.shape, egui::Shape::Text(run)
-                if run.galley.rect.translate(run.pos.to_vec2()).intersect(item.clip_rect).intersect(thumb).is_positive())
-        }), "右侧滑块下方应已绘制正文");
+        matches!(&item.shape, egui::Shape::Text(run)
+            if run.galley.rect.translate(run.pos.to_vec2()).intersect(item.clip_rect).intersect(thumb).is_positive())
+    }), "右侧滑块下方应已绘制正文");
     let output = scroll_frame(
         &ctx,
         &mut reader,
@@ -1893,7 +1894,7 @@ fn only_displayed_lines_extend_the_horizontal_range_and_short_lines_preserve_the
     check_scrollbar_layout(&ctx, &mut reader, size, [false, true]);
     let view = reader.documents.display().unwrap().view().unwrap();
     assert_eq!(view.rows[3].width_columns, 800);
-    assert_eq!(reader.widest_visible_line, 1);
+    assert_eq!(reader.scroll.widest_visible_line, 1);
     scroll_frame(
         &ctx,
         &mut reader,
@@ -1903,7 +1904,7 @@ fn only_displayed_lines_extend_the_horizontal_range_and_short_lines_preserve_the
     assert!(!reader.documents.display().unwrap().is_loading());
     reader.navigate(Navigation::Rows(1));
     check_scrollbar_layout(&ctx, &mut reader, size, [true, true]);
-    assert_eq!(reader.widest_visible_line, 800);
+    assert_eq!(reader.scroll.widest_visible_line, 800);
     reader.navigate(Navigation::HorizontalTo(32));
     check_scrollbar_layout(&ctx, &mut reader, size, [true, true]);
     reader.navigate(Navigation::Rows(-1));
@@ -1980,7 +1981,7 @@ fn dragging_the_vertical_thumb_keeps_the_horizontal_thumb_and_selected_column_st
         vec![button(egui::pos2(start.x, 510.0), false)],
     );
     ready(&ctx, &mut reader);
-    assert_eq!(reader.widest_visible_line, 1500);
+    assert_eq!(reader.scroll.widest_visible_line, 1500);
     assert_eq!(
         reader
             .documents
@@ -2469,14 +2470,14 @@ fn dropped_file_keyboard_and_jump_use_the_same_document() {
     assert_eq!(target_character(first, Some(7), 6), Some(5));
     frame(&ctx, &mut reader, wheel_input(-4.0));
     ready(&ctx, &mut reader);
-    assert_eq!(reader.displayed_inset, 4.0);
+    assert_eq!(reader.scroll.displayed_inset, 4.0);
     assert_eq!(
         reader.documents.display().unwrap().view().unwrap().anchor,
         0
     );
     frame(&ctx, &mut reader, wheel_input(6.0));
     ready(&ctx, &mut reader);
-    assert_eq!(reader.displayed_inset, 0.0);
+    assert_eq!(reader.scroll.displayed_inset, 0.0);
     frame(
         &ctx,
         &mut reader,

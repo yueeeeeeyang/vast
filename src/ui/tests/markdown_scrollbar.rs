@@ -424,7 +424,10 @@ fn resizing_on_the_divider_at_thumb_height_leaves_the_source_scroll_position_alo
         WINDOW,
         vec![Event::PointerMoved(start), primary_button(start, true)],
     );
-    assert!(!reader.dragging_vertical, "按在分隔线上时应只调节栏宽");
+    assert!(
+        !reader.scroll.dragging_vertical,
+        "按在分隔线上时应只调节栏宽"
+    );
     scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerMoved(end)]);
     let frame = scroll_frame(&ctx, &mut reader, WINDOW, vec![primary_button(end, false)]);
     assert_eq!(markdown_divider::divider_x(&frame), end.x);

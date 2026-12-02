@@ -1,4 +1,5 @@
 mod dialog;
+mod document_view;
 mod edit_cursor;
 mod editor;
 mod file_actions;
@@ -19,11 +20,11 @@ pub(crate) use workspace::Workspace;
 
 use std::{path::PathBuf, time::Duration};
 
-use eframe::egui::{self, Align2, FontId, Key, Modifiers, Pos2, Rect, Sense, Vec2};
-use vast::{Navigation, Row, Session, TextEncoding, WindowOffset};
+use eframe::egui::{self, Align2, FontId, Key, Modifiers, Pos2, Rect, Vec2};
+use vast::{Navigation, Session, TextEncoding};
 
 use file_actions::OpenTarget;
-use navigation::{parse_jump, scroll_steps};
+use navigation::parse_jump;
 
 const FONT_SIZE: f32 = 14.0;
 const STATUS_BAR_HEIGHT: f32 = 24.0;
@@ -82,15 +83,9 @@ pub struct Reader {
     dismissed_error: Option<String>,
     waiting_since: Option<f64>,
     dimensions: (usize, usize),
-    wheel_remainder: Vec2,
-    displayed_inset: f32,
-    dragging_vertical: bool,
+    scroll: document_view::ScrollState,
     jump_mark: Option<JumpMark>,
     jump_caret_pending: bool,
-    // 后台交付下一帧之前，连续横滚仍从最近一次请求的列继续累加。
-    requested_column: Option<u64>,
-    // 后台可以预读下一行；横条仅随用户实际见过的行宽扩展。
-    widest_visible_line: u64,
 }
 
 /// 行号跳转只在精确行号就绪后显示标记，避免把估算行号作为查找起点。
@@ -177,13 +172,9 @@ impl Reader {
         self.editor.cancel_clipboard_read();
         self.status = status::CaretStatus::default();
         self.dimensions = (0, 0);
-        self.widest_visible_line = 0;
-        self.wheel_remainder = Vec2::ZERO;
-        self.displayed_inset = 0.0;
-        self.dragging_vertical = false;
+        self.scroll = Default::default();
         self.jump_mark = None;
         self.jump_caret_pending = false;
-        self.requested_column = None;
         self.jump_input.clear();
         self.close_jump(ctx);
         self.dismissed_error = None;
@@ -202,24 +193,7 @@ impl Reader {
                 Navigation::Refresh => self.jump_mark,
                 _ => None,
             };
-            match target {
-                Navigation::Byte(_)
-                | Navigation::Line(_)
-                | Navigation::CenterByte(_)
-                | Navigation::CenterLine(_) => {
-                    self.wheel_remainder = Vec2::ZERO;
-                    self.displayed_inset = 0.0;
-                    self.requested_column = None;
-                }
-                Navigation::ScrollToByte(_) | Navigation::ScrollToLine(_) => {
-                    self.wheel_remainder.y = 0.0;
-                    self.displayed_inset = 0.0;
-                }
-                Navigation::HorizontalTo(column) => {
-                    self.requested_column = Some(column);
-                }
-                _ => {}
-            }
+            self.scroll.on_navigation(target);
             session.navigate(target, rows.max(1), columns.max(1));
             if target != Navigation::Refresh {
                 self.jump_caret_pending = false;
@@ -234,7 +208,10 @@ impl Reader {
         let Some(view) = self.documents.display().and_then(Session::view) else {
             return;
         };
-        let current = self.requested_column.unwrap_or(view.horizontal_offset);
+        let current = self
+            .scroll
+            .requested_column
+            .unwrap_or(view.horizontal_offset);
         let target = current.saturating_add_signed(i64::from(delta)).min(maximum);
         if target != current {
             self.navigate(Navigation::HorizontalTo(target));
@@ -299,11 +276,7 @@ impl Reader {
                 if let Some(session) = self.documents.display_mut() {
                     session.set_word_wrap(self.word_wrap);
                 }
-                self.requested_column = None;
-                self.widest_visible_line = 0;
-                self.wheel_remainder = Vec2::ZERO;
-                self.displayed_inset = 0.0;
-                self.dragging_vertical = false;
+                self.scroll = Default::default();
                 ui.close();
             }
             if ui
@@ -585,457 +558,6 @@ impl Reader {
         }
     }
 
-    /// 绘制局部视口与命中高亮，滚动滑块叠在正文之上。
-    fn document(&mut self, ui: &mut egui::Ui) {
-        let Some(session) = self
-            .documents
-            .display()
-            .filter(|session| session.view().is_some() || session.error().is_none())
-        else {
-            self.dragging_vertical = false;
-            ui.allocate_response(ui.available_size(), Sense::click())
-                .context_menu(|ui| self.document_menu(ui));
-            return;
-        };
-        let length = session.length();
-        let font = editor_font();
-        let (cell, font_height) =
-            ui.fonts_mut(|fonts| (fonts.glyph_width(&font, '0'), fonts.row_height(&font)));
-        let row_height = font_height.ceil() + ROW_PADDING;
-        let (bounds, viewport) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-        let editor_hovered = scrollbar::pane_hovered(ui, bounds);
-        let anchor = session.view().map_or(0, |view| view.anchor);
-        let at_last_row = session
-            .view()
-            .is_some_and(|view| view.rows.len() == 1 && !view.rows[0].continues_right);
-        if !session.is_loading() {
-            if at_last_row {
-                self.wheel_remainder.y = 0.0;
-            }
-            self.displayed_inset = self.wheel_remainder.y.min(row_height);
-        }
-        let gutter_layout = self.show_line_numbers.then(|| {
-            let digits = session.line_number_digits().unwrap_or(1);
-            // 大文件用字节数给行号位数定上界。高位预留得紧一些，首屏和末页共用同一栏宽。
-            let full_digits = digits.min(FULL_WIDTH_GUTTER_DIGITS);
-            let cells =
-                full_digits as f32 + (digits - full_digits) as f32 * EXTRA_GUTTER_DIGIT_WIDTH;
-            let number_right = bounds.left() + GUTTER_LEFT_PADDING + cells * cell;
-            let edge = (number_right + cell / 2.0).min(bounds.right());
-            let rect = Rect::from_min_max(bounds.min, Pos2::new(edge, bounds.bottom()));
-            let visuals = ui.visuals();
-            let fill = visuals
-                .panel_fill
-                .lerp_to_gamma(visuals.text_color(), GUTTER_BACKGROUND_TINT);
-            ui.painter().rect_filled(rect, 0, fill);
-            (rect, number_right, cells)
-        });
-        let text_rect =
-            bounds.with_min_x(gutter_layout.map_or(bounds.left(), |(rect, _, _)| rect.right()));
-        let row_capacity = (text_rect.height() / row_height).max(1.0);
-        let rows = row_capacity.ceil() as usize + 1;
-        let columns = (text_rect.width() / cell).floor().max(1.0) as usize;
-        if self.dimensions != (rows, columns) {
-            self.dimensions = (rows, columns);
-            self.navigate(Navigation::Refresh);
-        }
-
-        let Some(session) = self.documents.display() else {
-            return;
-        };
-        let pane = ui.interact(text_rect, ui.id().with("正文"), Sense::click_and_drag());
-        let [horizontal_track, vertical_track] = scrollbar::tracks(text_rect);
-        let position = scrollbar::VerticalPosition::for_viewport(
-            session,
-            row_capacity,
-            self.displayed_inset / row_height,
-        );
-        let (vertical_target, vertical_held, vertical_thumb) =
-            scrollbar::vertical_bar(ui, vertical_track, position, editor_hovered);
-        if let Some(target) = vertical_target {
-            self.navigate(target);
-        }
-        if self.dragging_vertical {
-            // 反向或松手的最终坐标须先入队，否则本帧仍可能显示刚越过的新目标。
-            self.poll_viewport(vertical_held);
-        }
-        self.dragging_vertical = vertical_held;
-        let visible_rows =
-            ((text_rect.height() + self.displayed_inset) / row_height).ceil() as usize;
-        if let Some(session) = self.documents.display_mut() {
-            session.request_highlight(visible_rows);
-        }
-        let Some(session) = self.documents.display() else {
-            return;
-        };
-        let current_view = session.view().is_some();
-        let marked_byte = self.marked_byte().filter(|_| current_view);
-        let mut move_find_bar = false;
-        if self.is_active
-            && self.focus_editor_on_load
-            && self.find.is_none()
-            && (session.view().is_some() || session.path().is_none())
-        {
-            pane.request_focus();
-            self.focus_editor_on_load = false;
-        }
-        // 行号只展示元数据，点击时保留原有的正文焦点和输入法位置。
-        if let Some((gutter_rect, _, _)) = gutter_layout
-            && pane.lost_focus()
-            && viewport.contains_pointer()
-            && ui.input(|input| {
-                input
-                    .pointer
-                    .interact_pos()
-                    .is_some_and(|pos| gutter_rect.contains(pos))
-                    && (input.pointer.any_pressed() || input.pointer.any_released())
-            })
-        {
-            pane.request_focus();
-        }
-        let horizontal_offset = session.view().map_or(0, |view| view.horizontal_offset);
-        // 按住纵条时冻结横轴的比例尺。松手后才将刚看到的更宽内容纳入行程。
-        if !self.word_wrap
-            && !vertical_held
-            && let Some(view) = session.view()
-        {
-            let visible_width = view
-                .rows
-                .iter()
-                .take(visible_rows)
-                .map(|row| row.width_columns)
-                .max()
-                .unwrap_or(0);
-            self.widest_visible_line = self.widest_visible_line.max(visible_width);
-        }
-        let horizontal_max = if self.word_wrap {
-            0
-        } else {
-            self.widest_visible_line.saturating_sub(columns as u64)
-        };
-        let (dragged_column, horizontal_thumb) = scrollbar::horizontal_bar(
-            ui,
-            horizontal_track,
-            horizontal_offset,
-            horizontal_max,
-            columns,
-            editor_hovered,
-            vertical_thumb.as_ref(),
-        );
-        // 两个滑块在右下角相交时，纵向滑块最后绘制，也优先接收交叠处的按压。
-        let thumbs = [horizontal_thumb, vertical_thumb];
-        let selection_enabled = ui.is_enabled() && self.find.is_none();
-        let editable = session.is_editable();
-        let drag_scroll = if selection_enabled {
-            match self.editor.pointer(
-                ui,
-                &pane,
-                session,
-                editor::TextArea {
-                    rect: text_rect,
-                    cell,
-                    row_height,
-                    inset: self.displayed_inset,
-                    horizontal_max,
-                    thumb_rects: thumbs
-                        .each_ref()
-                        .map(|thumb| thumb.as_ref().map(|t| t.hit_rect)),
-                },
-            ) {
-                Ok(scroll) => scroll,
-                Err(error) => {
-                    self.notice = Some(error.to_string());
-                    Vec2::ZERO
-                }
-            }
-        } else {
-            Vec2::ZERO
-        };
-        let selecting_text = selection_enabled && self.editor.active;
-        let editing = selecting_text && editable;
-        if current_view {
-            self.editor.painted_cursor = self.editor.cursor.clone();
-        }
-        let selection = self.editor.painted_cursor.selection();
-        let mut caret_visible = false;
-        if let Some((view, highlights)) = session.view_for_paint() {
-            let text_painter = ui.painter_at(text_rect);
-            let find_rect = self
-                .find_match()
-                .and_then(|_| ui.memory(|memory| memory.area_rect(egui::Id::new(find::AREA_ID))));
-            let rows = &view.rows[..visible_rows.min(view.rows.len())];
-            if let Some((gutter_rect, gutter_right, gutter_cells)) = gutter_layout {
-                let gutter_left = gutter_rect.left() + GUTTER_LEFT_PADDING;
-                let gutter_painter = ui.painter_at(gutter_rect);
-                let visuals = ui.visuals();
-                let mut number_color = visuals.weak_text_color();
-                if visuals.dark_mode {
-                    number_color = number_color.lerp_to_gamma(visuals.text_color(), 0.5);
-                }
-                let (first_number, prefix, number_hint) =
-                    match (view.first_line_number, view.estimated_first_line_number) {
-                        (Some(exact), _) => (exact, "", None),
-                        (None, Some(estimate)) => (
-                            estimate,
-                            "≈",
-                            Some("Estimated line number. Updates when indexing reaches this line."),
-                        ),
-                        (None, None) => (
-                            1,
-                            "+",
-                            Some("Line number within this view while the file is being indexed."),
-                        ),
-                    };
-                let last_number = first_number
-                    .saturating_add(view.logical_line_offset(rows.len().saturating_sub(1)));
-                let label_digits = last_number.max(1).ilog10() + 1 + u32::from(!prefix.is_empty());
-                // 仅在整页最长标签放不下时统一缩小行号，给估算标记和高位数字留足空间。
-                let number_font =
-                    FontId::monospace(font.size * (gutter_cells / label_digits as f32).min(1.0));
-                let mut number = first_number;
-                for (index, row) in rows.iter().enumerate() {
-                    let y = text_rect.top() + index as f32 * row_height - self.displayed_inset;
-                    if !row.is_wrap_continuation() {
-                        if index != 0 {
-                            number = number.saturating_add(1);
-                        }
-                        let number_rect = gutter_painter.text(
-                            Pos2::new(gutter_right, y + font_height / 2.0),
-                            Align2::RIGHT_CENTER,
-                            number,
-                            number_font.clone(),
-                            number_color,
-                        );
-                        if !prefix.is_empty() {
-                            gutter_painter.text(
-                                number_rect.left_center(),
-                                Align2::RIGHT_CENTER,
-                                prefix,
-                                number_font.clone(),
-                                number_color,
-                            );
-                        }
-                    }
-                    let line_rect = Rect::from_min_max(
-                        Pos2::new(bounds.left(), y),
-                        Pos2::new(gutter_rect.right(), y + row_height),
-                    );
-                    let gutter = ui.interact(
-                        line_rect.intersect(gutter_rect),
-                        ui.id().with(("行号", index)),
-                        Sense::hover(),
-                    );
-                    if !row.invalid.is_empty() {
-                        gutter_painter.line_segment(
-                            [
-                                Pos2::new(gutter_left, y + font_height),
-                                Pos2::new(gutter_right, y + font_height),
-                            ],
-                            (1.5, ui.visuals().warn_fg_color),
-                        );
-                        let mut ranges = row
-                            .invalid
-                            .iter()
-                            .take(8)
-                            .map(|range| format!("[{}, {})", range.start, range.end))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        if row.invalid.len() > 8 {
-                            ranges.push('…');
-                        }
-                        gutter.on_hover_text(format!(
-                            "Invalid {} sequences: {}. Byte ranges: {ranges}",
-                            session
-                                .file_format()
-                                .map_or("text", |format| format.encoding.name()),
-                            row.invalid.len()
-                        ));
-                    } else {
-                        gutter.on_hover_ui(|ui| {
-                            if let Some(hint) = number_hint {
-                                ui.label(hint);
-                            }
-                            ui.label(format!("Starting at byte {}", row.start));
-                        });
-                    }
-                }
-            }
-            for (index, row) in rows.iter().enumerate() {
-                let y = text_rect.top() + index as f32 * row_height - self.displayed_inset;
-                let origin = Pos2::new(text_rect.left() - row.leading_clip as f32 * cell, y);
-                let mut marked_columns = None;
-                if selecting_text
-                    && !selection.is_empty()
-                    && let Some((_, columns, highlight)) = match_bounds(
-                        row,
-                        &selection,
-                        origin,
-                        cell,
-                        font_height,
-                        view.horizontal_offset,
-                    )
-                {
-                    marked_columns = Some(columns);
-                    text_painter.rect_filled(highlight, 0.0, ui.visuals().selection.bg_fill);
-                }
-                if current_view
-                    && let Some(hit) = self.find_match()
-                    && let Some((covered, columns, highlight)) =
-                        match_bounds(row, hit, origin, cell, font_height, view.horizontal_offset)
-                {
-                    let clip = text_painter.clip_rect();
-                    let obscured =
-                        find_rect.is_some_and(|popup| popup.intersects(highlight.intersect(clip)));
-                    // 长命中的起点优先，避免两端各遮住一行时浮层来回移动。
-                    if covered.start == hit.start && obscured && !session.is_loading() {
-                        move_find_bar = true;
-                    }
-                    marked_columns = Some(columns);
-                    text_painter.rect_filled(highlight, 0.0, ui.visuals().selection.bg_fill);
-                }
-                if let Some(offset) = marked_byte
-                    && let Some(index) = target_character(
-                        row,
-                        view.rows.get(index + 1).map(|next| next.start),
-                        offset,
-                    )
-                {
-                    let column: usize = row
-                        .text
-                        .chars()
-                        .take(index)
-                        .map(vast::display_columns)
-                        .sum();
-                    let x = origin.x + column as f32 * cell;
-                    text_painter.line_segment(
-                        [Pos2::new(x, y), Pos2::new(x, y + font_height)],
-                        (2.0, ui.visuals().selection.stroke.color),
-                    );
-                }
-                let ink = grid::RowInk::new(row, &highlights, ui.visuals(), marked_columns);
-                let painted_columns = ink.paint(&text_painter, origin, &font, cell);
-                let preview_x = origin.x + painted_columns as f32 * cell;
-                if let Some(glyph) = row.right_preview
-                    && preview_x < text_rect.right()
-                {
-                    text_painter.text(
-                        Pos2::new(preview_x, y),
-                        Align2::LEFT_TOP,
-                        glyph,
-                        font.clone(),
-                        ink.preview_color(),
-                    );
-                }
-                if editing && pane.has_focus() {
-                    let first_cell = Rect::from_min_size(origin, egui::vec2(cell, font_height));
-                    caret_visible |= self.editor.paint_caret(
-                        ui,
-                        &text_painter,
-                        row,
-                        first_cell,
-                        &font,
-                        ink.plain,
-                    );
-                }
-            }
-        }
-        for thumb in thumbs.into_iter().flatten() {
-            thumb.paint(ui);
-        }
-        // 窗口变宽时，可见内容需要的最大偏移可能缩小。
-        let clamp_column =
-            !self.word_wrap && !session.is_loading() && horizontal_offset > horizontal_max;
-
-        if move_find_bar && let Some(find) = &mut self.find {
-            find.avoid_covering(ui.ctx());
-        }
-        if !ui.is_enabled() {
-            return;
-        }
-        if editing && self.editor.reveal && !session.is_loading() {
-            self.editor.reveal = false;
-            if !caret_visible && pane.has_focus() {
-                self.navigate(Navigation::CenterByte(self.editor.cursor.head));
-                self.jump_mark = None;
-            }
-        }
-        if let Some(column) = dragged_column {
-            self.wheel_remainder.x = 0.0;
-            self.navigate(Navigation::HorizontalTo(column));
-        } else if clamp_column && !vertical_held && vertical_target.is_none() {
-            self.wheel_remainder.x = 0.0;
-            self.navigate(Navigation::HorizontalTo(horizontal_max));
-        }
-        if pane.clicked() || vertical_target.is_some() || dragged_column.is_some() {
-            pane.request_focus();
-        }
-        // 拖选越界仍需滚动。复用滚轮的像素余量，跨过整行时才请求新视口。
-        let wheel = if viewport.contains_pointer() {
-            ui.input(|i| i.raw_scroll_delta)
-        } else {
-            Vec2::ZERO
-        };
-        let delta = wheel - drag_scroll;
-        if delta != Vec2::ZERO {
-            let mut vertical = scroll_steps(&mut self.wheel_remainder.y, delta.y, row_height);
-            // 视口顶部保存当前行已划出的正像素数，向上划过行首时要先取回前一行。
-            if self.wheel_remainder.y < 0.0 {
-                self.wheel_remainder.y += row_height;
-                vertical = vertical.saturating_sub(1);
-            }
-            if (anchor == 0 && vertical < 0) || (at_last_row && delta.y < 0.0) {
-                self.wheel_remainder.y = 0.0;
-                vertical = 0;
-            }
-            let horizontal = if horizontal_max > 0 {
-                scroll_steps(&mut self.wheel_remainder.x, delta.x, cell)
-            } else {
-                self.wheel_remainder.x = 0.0;
-                0
-            };
-            if vertical != 0 {
-                self.navigate(Navigation::Rows(vertical));
-            }
-            if horizontal != 0 {
-                self.scroll_columns(horizontal, horizontal_max);
-            }
-            if delta.y != 0.0 {
-                ui.ctx().request_repaint();
-            }
-        }
-        let source_focused =
-            self.is_active && (self.markdown.mode != markdown::Mode::Split || pane.has_focus());
-        if selection_enabled && source_focused {
-            let initial = self.caret_byte();
-            if let Some(session) = self.documents.display_mut() {
-                let revision = session.revision();
-                let input = self.editor.keyboard(ui, &pane, session, initial);
-                if revision != session.revision() {
-                    self.jump_mark = None;
-                    self.notice = None;
-                    self.requested_column = None;
-                    self.widest_visible_line = 0;
-                }
-                if let Err(error) = input {
-                    self.notice = Some(error.to_string());
-                }
-                if self.editor.reveal {
-                    ui.ctx().request_repaint();
-                }
-            }
-        }
-        if source_focused
-            && (!ui.ctx().wants_keyboard_input() || pane.has_focus())
-            && let Some(target) = keyboard_navigation(ui.ctx(), visible_rows, length)
-        {
-            match target {
-                Navigation::Horizontal(delta) => self.scroll_columns(delta, horizontal_max),
-                _ => self.navigate(target),
-            }
-        }
-        pane.context_menu(|ui| self.document_menu(ui));
-    }
-
     /// 根据纵条按压状态接收结果；最新目标交付后结束横向请求的累加。
     fn poll_viewport(&mut self, preview: bool) {
         if let Some(session) = self.documents.display_mut() {
@@ -1045,7 +567,7 @@ impl Reader {
                 session.poll();
             }
             if !session.is_loading() {
-                self.requested_column = None;
+                self.scroll.requested_column = None;
                 if std::mem::take(&mut self.jump_caret_pending)
                     && !self.editor.active
                     && session.error().is_none()
@@ -1060,8 +582,8 @@ impl Reader {
 
     /// 先接收后台视口和打开结果，让本帧的窗格与共享状态栏使用相同的文档尺寸。
     fn poll_document(&mut self, ctx: &egui::Context) {
-        if !self.dragging_vertical || ctx.input(|i| i.pointer.primary_pressed()) {
-            self.dragging_vertical = false;
+        if !self.scroll.dragging_vertical || ctx.input(|i| i.pointer.primary_pressed()) {
+            self.scroll.dragging_vertical = false;
             self.poll_viewport(false);
         }
         if !self.documents.is_formatted_json()
@@ -1150,107 +672,6 @@ impl Reader {
             ctx.request_repaint();
         }
     }
-}
-
-/// 非空匹配染色；零宽匹配在插入点绘制窄条，使空行与文件末尾也有可见反馈。
-fn match_bounds(
-    row: &Row,
-    hit: &std::ops::Range<u64>,
-    origin: Pos2,
-    cell: f32,
-    height: f32,
-    horizontal: u64,
-) -> Option<(std::ops::Range<u64>, std::ops::Range<usize>, Rect)> {
-    let (covered, columns) = if hit.is_empty() {
-        // 短行已被横向滚动完全移出时，空文本片段没有可见的插入点。
-        if horizontal > row.width_columns {
-            return None;
-        }
-        let at = hit.start;
-        let end = row.document_offset(WindowOffset(row.text.len()))?.0;
-        let column = if (row.start..=end).contains(&at) {
-            let index = target_character(row, None, at)?;
-            row.text
-                .chars()
-                .take(index)
-                .map(vast::display_columns)
-                .sum()
-        } else {
-            row.project_range(&(at..at.checked_add(1)?))?.1.start
-        };
-        (hit.clone(), column..column)
-    } else {
-        row.project_range(hit)?
-    };
-    let x = origin.x + columns.start as f32 * cell;
-    let width = if hit.is_empty() {
-        2.0
-    } else {
-        columns.len() as f32 * cell
-    };
-    Some((
-        covered,
-        columns,
-        Rect::from_min_size(Pos2::new(x, origin.y), Vec2::new(width, height)),
-    ))
-}
-
-/// 求精确跳转落在的显示字符。若给定字节位于多字节字符内部，则定位到该字符。
-fn target_character(row: &Row, next_start: Option<u64>, target: u64) -> Option<usize> {
-    let end = row.document_offset(WindowOffset(row.text.len()))?.0;
-    if row.wraps_to_next() && target == end {
-        return None;
-    }
-    let right_edge = if row.continues_right {
-        end
-    } else {
-        next_start
-            .and_then(|start| start.checked_sub(1))
-            .unwrap_or(end)
-    };
-    if !(row.start..=right_edge).contains(&target) {
-        return None;
-    }
-    Some(
-        row.text
-            .char_indices()
-            .map(|(byte, _)| byte)
-            .chain([row.text.len()])
-            .enumerate()
-            .filter_map(|(index, byte)| {
-                row.document_offset(WindowOffset(byte))
-                    .map(|position| (index, position.0))
-            })
-            .take_while(|&(_, offset)| offset <= target)
-            .last()?
-            .0,
-    )
-}
-
-/// 快捷键均产生文档导航命令，翻页量随窗口可见行数变化。
-fn keyboard_navigation(
-    ctx: &egui::Context,
-    rows: usize,
-    length: Option<u64>,
-) -> Option<Navigation> {
-    let page = rows.clamp(1, i32::MAX as usize) as i32;
-    ctx.input_mut(|i| {
-        for (key, target) in [
-            (Key::ArrowUp, Navigation::Rows(-1)),
-            (Key::ArrowDown, Navigation::Rows(1)),
-            (Key::PageUp, Navigation::Rows(-page)),
-            (Key::PageDown, Navigation::Rows(page)),
-            (Key::ArrowLeft, Navigation::Horizontal(-1)),
-            (Key::ArrowRight, Navigation::Horizontal(1)),
-            (Key::Home, Navigation::Byte(0)),
-            (Key::End, Navigation::Byte(length?)),
-        ] {
-            if i.consume_key(Modifiers::NONE, key) {
-                return Some(target);
-            }
-        }
-        None
-    })
 }
 
 #[cfg(test)]

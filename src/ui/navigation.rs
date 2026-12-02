@@ -1,3 +1,4 @@
+use eframe::egui::{self, Key, Modifiers};
 use vast::Navigation;
 
 /// 解析零基字节、十六进制字节、以冒号开头的一基行号或百分比，拒绝越界和歧义输入。
@@ -67,6 +68,32 @@ pub(super) fn scroll_steps(remainder: &mut f32, delta: f32, step_size: f32) -> i
     let steps = (*remainder / step_size).trunc() as i32;
     *remainder -= steps as f32 * step_size;
     steps
+}
+
+/// 快捷键均产生文档导航命令，翻页量随窗口可见行数变化。
+pub(super) fn keyboard_navigation(
+    ctx: &egui::Context,
+    rows: usize,
+    length: Option<u64>,
+) -> Option<Navigation> {
+    let page = rows.clamp(1, i32::MAX as usize) as i32;
+    ctx.input_mut(|i| {
+        for (key, target) in [
+            (Key::ArrowUp, Navigation::Rows(-1)),
+            (Key::ArrowDown, Navigation::Rows(1)),
+            (Key::PageUp, Navigation::Rows(-page)),
+            (Key::PageDown, Navigation::Rows(page)),
+            (Key::ArrowLeft, Navigation::Horizontal(-1)),
+            (Key::ArrowRight, Navigation::Horizontal(1)),
+            (Key::Home, Navigation::Byte(0)),
+            (Key::End, Navigation::Byte(length?)),
+        ] {
+            if i.consume_key(Modifiers::NONE, key) {
+                return Some(target);
+            }
+        }
+        None
+    })
 }
 
 #[cfg(test)]

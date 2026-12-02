@@ -262,7 +262,7 @@ fn edge_drag_paints_partial_rows_and_stops_on_release_in_both_modes() {
         let anchor = reader.editor.cursor.anchor;
         // 文件起点停住；从下边缘进入后，首行要先发生可见的像素位移，再交给后台翻至下一行。
         scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerMoved(above)]);
-        assert_eq!(reader.wheel_remainder.y, 0.0);
+        assert_eq!(reader.scroll.wheel_remainder.y, 0.0);
         scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::PointerMoved(below)]);
         let held = scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
         assert_eq!(position(&reader).0, 0);
@@ -278,9 +278,9 @@ fn edge_drag_paints_partial_rows_and_stops_on_release_in_both_modes() {
         assert_eq!(reader.editor.cursor.anchor, anchor);
         assert!(reader.editor.cursor.head > anchor);
         scroll_frame(&ctx, &mut reader, WINDOW, vec![button(below, false)]);
-        let inset = reader.displayed_inset;
+        let inset = reader.scroll.displayed_inset;
         scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
-        assert_eq!(reader.displayed_inset, inset);
+        assert_eq!(reader.scroll.displayed_inset, inset);
     }
 }
 
@@ -305,13 +305,13 @@ fn held_drag_aligns_the_last_row_with_the_bottom_of_the_viewport() {
         let session = r.documents.display().unwrap();
         let rows_left =
             session.line_count().unwrap() - session.view().unwrap().first_line_number.unwrap() + 1;
-        (rows_left as f32 * row_height - r.displayed_inset - view_height).abs() < 0.01
+        (rows_left as f32 * row_height - r.scroll.displayed_inset - view_height).abs() < 0.01
     });
-    let settled = (position(&reader), reader.displayed_inset);
+    let settled = (position(&reader), reader.scroll.displayed_inset);
     for _ in 0..12 {
         scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
         assert!(!reader.documents.display().unwrap().is_loading());
-        assert_eq!((position(&reader), reader.displayed_inset), settled);
+        assert_eq!((position(&reader), reader.scroll.displayed_inset), settled);
     }
 }
 

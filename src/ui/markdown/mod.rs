@@ -133,7 +133,7 @@ impl Reader {
                 self.editor.cancel_clipboard_read();
                 self.close_find(ui.ctx());
                 self.close_jump(ui.ctx());
-                self.dragging_vertical = false;
+                self.scroll.dragging_vertical = false;
                 self.focus_editor_on_load = self.markdown.mode != Mode::Reading;
                 ui.close();
                 ui.ctx().request_repaint();
