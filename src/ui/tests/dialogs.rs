@@ -34,6 +34,22 @@ fn painted_panel<'a>(
         .unwrap_or_else(|| panic!("缺少 {label} 浮层的背景和阴影"))
 }
 
+/// 从带焦点的输入框边线读取实际尺寸，避免把面板内边距或操作按钮算作输入区域。
+fn painted_field(output: &egui::FullOutput, panel: Rect, stroke: egui::Stroke) -> Rect {
+    output
+        .shapes
+        .iter()
+        .find_map(|item| match &item.shape {
+            egui::Shape::Rect(field)
+                if field.stroke == stroke && panel.contains_rect(field.rect) =>
+            {
+                Some(field.rect)
+            }
+            _ => None,
+        })
+        .expect("浮层应完整绘制获得焦点的输入框")
+}
+
 fn open_dialog_document(
     visuals: egui::Visuals,
 ) -> (egui::Context, Reader, tempfile::NamedTempFile) {
@@ -48,7 +64,7 @@ fn open_dialog_document(
 }
 
 #[test]
-fn find_and_jump_use_compact_context_menu_rows_in_both_themes() {
+fn find_and_jump_share_menu_styling_and_roomy_fields_in_both_themes() {
     for (visuals, taller_menu) in [
         (egui::Visuals::light(), false),
         (egui::Visuals::dark(), false),
@@ -57,7 +73,7 @@ fn find_and_jump_use_compact_context_menu_rows_in_both_themes() {
         let (ctx, mut reader, _file) = open_dialog_document(visuals);
         if taller_menu {
             ctx.style_mut(|style| {
-                style.spacing.interact_size.y = 24.0;
+                style.spacing.interact_size.y = 32.0;
                 style.spacing.menu_margin = egui::Margin::same(4);
             });
         }
@@ -87,21 +103,19 @@ fn find_and_jump_use_compact_context_menu_rows_in_both_themes() {
             - ctx.style().spacing.item_spacing.y;
         let dialog_bounds = |output: &egui::FullOutput, label: &str| {
             let panel = menu_bounds(output, label);
+            let field = painted_field(output, panel, ctx.style().visuals.selection.stroke);
             assert!(
-                (panel.height() - row_height - menu.total_margin().sum().y).abs() <= 1.0,
-                "{label} 的可见高度应为一行菜单加上下边距，实际为 {panel:?}，菜单行高 {row_height}"
+                (field.width() - 240.0).abs() <= 1.0,
+                "{label} 输入框实际宽度为 {}",
+                field.width()
             );
             assert!(
-                panel.width() <= 235.0,
-                "{label} 的紧凑宽度超出预期 {panel:?}"
+                field.height() >= 26.0 && field.height() >= row_height - 1.0,
+                "{label} 输入框高度须容纳当前字号和主题行高"
             );
             assert!(
-                output.shapes.iter().any(|item| matches!(&item.shape,
-                    egui::Shape::Rect(field) if panel.contains_rect(field.rect)
-                        && (field.rect.height() - row_height).abs() <= 1.0
-                        && field.stroke == ctx.style().visuals.selection.stroke
-                )),
-                "{label} 输入框应按菜单行高绘制焦点边线"
+                (panel.height() - field.height() - menu.total_margin().sum().y).abs() <= 1.0,
+                "{label} 浮层应恰好容纳一行控件及上下边距"
             );
             panel
         };
@@ -137,6 +151,9 @@ fn find_and_jump_use_compact_context_menu_rows_in_both_themes() {
         );
         let hint = painted_label(&output, "Byte offset, %, or :line");
         let go = painted_label(&output, "Go");
+        assert!(
+            painted_field(&output, jump, ctx.style().visuals.selection.stroke).contains_rect(hint)
+        );
         assert!(jump.contains_rect(hint) && jump.contains_rect(go) && hint.right() < go.left());
         find_input(
             &ctx,
@@ -155,7 +172,9 @@ fn find_and_jump_use_compact_context_menu_rows_in_both_themes() {
         let expanded = menu_bounds(&output, "Go");
         assert!((expanded.width() - jump.width()).abs() < 1.0);
         assert!(expanded.height() > jump.height() && expanded.contains_rect(error));
-        assert!(error.top() > go.bottom() && error.height() > row_height);
+        assert!(
+            error.top() > go.bottom() && error.height() > painted_label(&output, "Go").height()
+        );
         click(
             &ctx,
             &mut reader,
@@ -163,6 +182,62 @@ fn find_and_jump_use_compact_context_menu_rows_in_both_themes() {
             egui::PointerButton::Primary,
         );
         assert!(!reader.jump_open);
+    }
+}
+
+#[test]
+fn resizing_a_split_pane_keeps_find_and_jump_controls_visible() {
+    let (ctx, mut reader, _file) = open_dialog_document(egui::Visuals::light());
+    reader.pane_command = Some(PaneCommand::Split(split::Direction::Right));
+    ready(&ctx, &mut reader);
+    for is_find in [true, false] {
+        if is_find {
+            reader.open_find(&ctx);
+        } else {
+            reader.open_jump(&ctx);
+        }
+        for width in [900.0, 440.0, 900.0] {
+            let size = egui::vec2(width, 400.0);
+            for _ in 0..2 {
+                scroll_frame(&ctx, &mut reader, size, vec![]);
+            }
+            let output = scroll_frame(&ctx, &mut reader, size, vec![]);
+            let window = ctx.content_rect();
+            let body = window.with_max_y(window.bottom() - STATUS_BAR_HEIGHT);
+            let pane = reader
+                .layout
+                .rects(body)
+                .panes
+                .into_iter()
+                .find(|(id, _)| *id == reader.active)
+                .unwrap()
+                .1;
+            let label = if is_find { "Find" } else { "Go" };
+            let panel = painted_panel(&output, label).0.rect;
+            assert!(
+                pane.expand(0.5).contains_rect(panel),
+                "{label} 调整大小后超出活动窗格 {pane:?}"
+            );
+            let field = painted_field(&output, panel, ctx.style().visuals.selection.stroke);
+            assert!(field.height() >= 26.0);
+            if width == 440.0 {
+                assert!(field.width() > field.height() && field.width() < pane.width());
+            } else {
+                assert!((field.width() - 240.0).abs() <= 1.0);
+            }
+            if is_find {
+                let labels = ["Find", "Aa", ".*", "— / —"].map(|text| painted_label(&output, text));
+                assert!(labels.iter().all(|rect| pane.contains_rect(*rect)));
+                assert!(
+                    labels
+                        .windows(2)
+                        .all(|pair| pair[0].right() < pair[1].left())
+                );
+            } else {
+                let go = painted_label(&output, "Go");
+                assert!(pane.contains_rect(go) && field.right() < go.left());
+            }
+        }
     }
 }
 

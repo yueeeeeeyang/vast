@@ -4,15 +4,30 @@ use eframe::egui::{
     self, Color32, Frame, Id, Rect, Response, RichText, Stroke, StrokeKind, Ui, Visuals,
 };
 
-pub(super) const NAVIGATION_FIELD_WIDTH: f32 = 168.0;
+pub(super) const NAVIGATION_FIELD_WIDTH: f32 = 240.0;
+const NAVIGATION_FIELD_HEIGHT: f32 = 26.0;
+pub(super) const NAVIGATION_RIGHT_INSET: f32 = 16.0;
 pub(super) const ACTION_HEIGHT: f32 = 28.0;
 
-/// 导航输入区与菜单按钮同高，并为当前主题的字形留足空间。
-pub(super) fn menu_row_height(ui: &Ui) -> f32 {
-    ui.spacing()
-        .interact_size
-        .y
-        .max(ui.text_style_height(&egui::TextStyle::Button))
+/// 用窗格宽度减去右侧留白和弹层边距，避免在窄窗格中预留多余的空白。
+pub(super) fn navigation_content_width(ui: &Ui) -> f32 {
+    (ui.clip_rect().width()
+        - NAVIGATION_RIGHT_INSET
+        - Frame::popup(ui.style()).total_margin().sum().x)
+        .max(1.0)
+}
+
+/// 查找和跳转共用输入尺寸；在分屏时缩短宽度，大字号主题可撑高输入框。
+pub(super) fn navigation_field_size(ui: &Ui, trailing_width: f32) -> egui::Vec2 {
+    let spacing = ui.spacing();
+    let text_height = ui.text_style_height(&egui::TextStyle::Button);
+    let available_width = navigation_content_width(ui) - spacing.icon_spacing - trailing_width;
+    egui::vec2(
+        available_width.clamp(1.0, NAVIGATION_FIELD_WIDTH),
+        NAVIGATION_FIELD_HEIGHT
+            .max(spacing.interact_size.y)
+            .max(text_height + 2.0 * spacing.button_padding.y),
+    )
 }
 
 /// 输入框内的图标沿用菜单图标宽度和两侧间距。
@@ -56,9 +71,8 @@ pub(super) fn paint_field(ui: &Ui, rect: Rect, field_id: Id) {
 
 /// 位置图标单独绘制，让窄窗口中的剩余宽度全部留给目标位置。
 pub(super) fn jump_field(ui: &mut Ui, field_id: Id, target: &mut String) -> Response {
-    let width = (ui.clip_rect().width() - 100.0).clamp(1.0, NAVIGATION_FIELD_WIDTH);
-    let (field, _) =
-        ui.allocate_exact_size(egui::vec2(width, menu_row_height(ui)), egui::Sense::hover());
+    let size = navigation_field_size(ui, ui.spacing().interact_size.x);
+    let (field, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     paint_field(ui, field, field_id);
     let icon_space = field_icon_space(ui);
     let center = field.left_center() + egui::vec2(icon_space / 2.0, 0.0);

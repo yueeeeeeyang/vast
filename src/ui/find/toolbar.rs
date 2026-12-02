@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 
 use super::FIELD_ID;
-use crate::ui::dialog::{NAVIGATION_FIELD_WIDTH, field_icon_space, menu_row_height, paint_field};
+use crate::ui::dialog::{field_icon_space, navigation_field_size, paint_field};
 
 const COUNT_FONT_SIZE: f32 = 12.0;
 const SPINNER_SIZE: f32 = 14.0;
@@ -33,11 +33,8 @@ impl Toolbar {
             FontId::monospace(COUNT_FONT_SIZE),
             ui.visuals().text_color(),
         );
-        let available = ui.clip_rect().width() - 36.0 - ui.spacing().icon_spacing;
-        let width = NAVIGATION_FIELD_WIDTH
-            .min(available - largest.size().x)
-            .max(1.0);
-        let (field, _) = ui.allocate_exact_size(vec2(width, menu_row_height(ui)), Sense::hover());
+        let size = navigation_field_size(ui, largest.size().x);
+        let (field, _) = ui.allocate_exact_size(size, Sense::hover());
         let slot_width = field_icon_space(ui);
         let slot = |right: f32| {
             Rect::from_min_max(
@@ -162,6 +159,7 @@ pub(super) fn mode_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::dialog::NAVIGATION_FIELD_WIDTH;
 
     #[test]
     fn two_full_width_counts_fit_with_all_controls_in_the_minimum_window() {

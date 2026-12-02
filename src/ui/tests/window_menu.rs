@@ -148,7 +148,62 @@ fn theme_menu_switches_editor_and_native_window_and_restores_system_tracking() {
 }
 
 #[test]
-fn window_menu_exposes_new_window_and_toggles_wrapping_without_editing_the_file() {
+fn open_file_submenu_lists_current_then_new_window_alongside_the_blank_window_action() {
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, None);
+    ready(&ctx, &mut reader);
+    click(
+        &ctx,
+        &mut reader,
+        egui::pos2(120.0, 60.0),
+        PointerButton::Secondary,
+    );
+    let top = painted_text(&ctx, &mut reader);
+    let position = |label| {
+        top.iter()
+            .find(|(name, _)| name == label)
+            .unwrap_or_else(|| panic!("缺少顶级菜单项 {label}"))
+            .1
+    };
+    let open = position("Open File");
+    let blank = position("New Window");
+    assert!(open.y < blank.y && blank.y < position("Split").y);
+    assert_eq!(
+        top.iter()
+            .filter(|(label, _)| label == "New Window")
+            .count(),
+        1
+    );
+    assert!(top.iter().all(|(label, _)| label != "Current"));
+    let parent_layer = ctx.layer_id_at(open).unwrap();
+    assert_eq!(ctx.layer_id_at(blank), Some(parent_layer));
+
+    find_input(&ctx, &mut reader, vec![egui::Event::PointerMoved(open)]);
+    let expanded = painted_text(&ctx, &mut reader);
+    let current = expanded
+        .iter()
+        .find(|(label, _)| label == "Current")
+        .expect("展开 Open File 应显示 Current")
+        .1;
+    let submenu = ctx.layer_id_at(current).unwrap();
+    assert_ne!(submenu, parent_layer);
+    // 顶级菜单与子菜单各有一个 New Window，只检查子菜单实际绘制的两行。
+    let items: Vec<_> = expanded
+        .iter()
+        .filter(|(_, pos)| ctx.layer_id_at(*pos) == Some(submenu))
+        .collect();
+    assert_eq!(
+        items
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .collect::<Vec<_>>(),
+        ["Current", "New Window"]
+    );
+    assert!(items[0].1.y < items[1].1.y);
+}
+
+#[test]
+fn window_menu_toggles_wrapping_without_editing_the_file() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let line = "text ".repeat(100);
     std::fs::write(file.path(), &line).unwrap();
@@ -167,8 +222,6 @@ fn window_menu_exposes_new_window_and_toggles_wrapping_without_editing_the_file(
             egui::PointerButton::Secondary,
         );
         let menu = painted_text(&ctx, &mut reader);
-        let item_y = |name| menu.iter().find(|(label, _)| label == name).unwrap().1.y;
-        assert!(item_y("Open File…") < item_y("New Window"));
         assert!(menu.iter().all(|(label, _)| label != "Format JSON"));
         let (_, wrap) = menu.iter().find(|(label, _)| label == "Word Wrap").unwrap();
         click(&ctx, &mut reader, *wrap, egui::PointerButton::Primary);

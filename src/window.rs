@@ -1,5 +1,5 @@
 use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand};
-use std::io;
+use std::{io, path::Path};
 
 pub(crate) const COMPACT_WINDOW: Vec2 = Vec2::new(540.0, 280.0);
 const MAX_INITIAL_SIZE: Vec2 = Vec2::new(1200.0, 800.0);
@@ -7,16 +7,34 @@ const SCREEN_FRACTION: f32 = 2.0 / 3.0;
 const CASCADE_OFFSET: f32 = 28.0;
 const NEW_WINDOW_ENV: &str = "VAST_NEW_WINDOW";
 
-/// 从当前安装位置启动空白窗口。启动错误交给原窗口，macOS 的异步错误由 AppKit 显示。
-pub(crate) fn open_new_window(_ctx: &egui::Context) -> io::Result<()> {
+/// 从当前安装位置启动独立窗口。传入文件时在新窗口打开，省略路径时创建草稿。
+/// 路径和启动错误交给原窗口，macOS 的异步启动错误由 AppKit 显示。
+pub(crate) fn open_new_window(_ctx: &egui::Context, path: Option<&Path>) -> io::Result<()> {
+    // 应用包可从不同工作目录启动；绝对路径也避免文件名与内部命令行参数冲突。
+    let path = path.map(std::path::absolute).transpose()?;
     #[cfg(target_os = "macos")]
     {
+        use std::{
+            ffi::{CString, c_char},
+            os::unix::ffi::OsStrExt,
+            ptr,
+        };
         unsafe extern "C" {
-            fn vast_open_new_window();
+            fn vast_open_new_window(path: *const c_char) -> bool;
         }
-        // 菜单在主线程调用；AppKit 会通过 Launch Services 启动同一应用包的新实例。
-        unsafe { vast_open_new_window() };
-        Ok(())
+        let path = path
+            .map(|p| CString::new(p.as_os_str().as_bytes()))
+            .transpose()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "文件路径含有空字符"))?;
+        // 菜单在主线程调用；AppKit 在函数返回前将路径复制到独立窗口的启动参数。
+        if unsafe { vast_open_new_window(path.as_ref().map_or(ptr::null(), |p| p.as_ptr())) } {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "无法转换所选文件的 macOS 路径",
+            ))
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -28,7 +46,11 @@ pub(crate) fn open_new_window(_ctx: &egui::Context) -> io::Result<()> {
             let origin = outer.min * _ctx.pixels_per_point();
             format!("{},{}", origin.x, origin.y)
         });
-        launch_blank_editor(&std::env::current_exe()?, geometry.as_deref())
+        launch_editor(
+            &std::env::current_exe()?,
+            path.as_deref(),
+            geometry.as_deref(),
+        )
     }
 }
 
@@ -81,21 +103,34 @@ fn parent_geometry(ctx: &egui::Context) -> io::Result<Option<String>> {
     )))
 }
 
-/// 仅给子进程传递这次布局，让原窗口或命令行附带的文件参数留在原进程。
-#[cfg(not(target_os = "macos"))]
-fn launch_blank_editor(executable: &std::path::Path, geometry: Option<&str>) -> io::Result<()> {
-    // Linux 需要回收退出的子进程，异步回收允许任一窗口先关闭。
-    #[cfg(target_os = "linux")]
-    use async_process::Command;
-    #[cfg(not(target_os = "linux"))]
-    use std::process::Command;
-    let mut child = Command::new(executable);
+/// 只传入本次选择的路径和布局；路径始终作为单个参数交给子进程。
+#[cfg(any(not(target_os = "macos"), test))]
+fn editor_command(
+    executable: &Path,
+    path: Option<&Path>,
+    geometry: Option<&str>,
+) -> std::process::Command {
+    let mut child = std::process::Command::new(executable);
+    if let Some(path) = path {
+        child.arg(path);
+    }
     if let Some(geometry) = geometry {
         child.env(NEW_WINDOW_ENV, geometry);
     } else {
         child.env_remove(NEW_WINDOW_ENV);
     }
-    child.spawn().map(drop)
+    child
+}
+
+#[cfg(not(target_os = "macos"))]
+fn launch_editor(executable: &Path, path: Option<&Path>, geometry: Option<&str>) -> io::Result<()> {
+    let command = editor_command(executable, path, geometry);
+    // Linux 需要回收退出的子进程，异步回收允许任一窗口先关闭。
+    #[cfg(target_os = "linux")]
+    let mut command = async_process::Command::from(command);
+    #[cfg(not(target_os = "linux"))]
+    let mut command = command;
+    command.spawn().map(drop)
 }
 
 /// macOS 使用原生逻辑点，其余平台使用原生像素；scale 表示每个逻辑点的桌面坐标单位数。
@@ -293,9 +328,28 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let missing = directory.path().join("不存在的 Vast");
         assert_eq!(
-            launch_blank_editor(&missing, None).unwrap_err().kind(),
+            launch_editor(&missing, None, None).unwrap_err().kind(),
             std::io::ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn new_windows_pass_only_the_selected_file_and_the_current_parent_geometry() {
+        use std::ffi::OsStr;
+        let executable = std::env::current_exe().unwrap();
+        let selected = Path::new("中文 空格 '引号'\n日志.txt");
+        let placement = "-1400,120,1800,1200,1,-1800,24,0,1160";
+        for file in [None, Some(selected)] {
+            for geometry in [None, Some(placement)] {
+                let command = editor_command(&executable, file, geometry);
+                assert_eq!(command.get_program(), executable.as_os_str());
+                assert!(command.get_args().eq(file.into_iter().map(Path::as_os_str)));
+                assert_eq!(
+                    command.get_envs().collect::<Vec<_>>(),
+                    [(OsStr::new(NEW_WINDOW_ENV), geometry.map(OsStr::new))]
+                );
+            }
+        }
     }
 
     fn sizes(

@@ -357,7 +357,7 @@ fn gutter_clicks_leave_the_view_and_selection_in_place_and_wheel_still_scrolls()
             assert!(
                 !painted_text(&ctx, &mut reader)
                     .iter()
-                    .any(|(text, _)| text == "Open File…")
+                    .any(|(text, _)| text == "Open File")
             );
         }
         scroll_frame(

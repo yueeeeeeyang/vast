@@ -22,7 +22,7 @@ fn toggle_format(ctx: &egui::Context, reader: &mut Reader, checked: bool) {
             .1
     };
     let format = position(FORMAT);
-    let open = position("Open File…");
+    let open = position("Open File");
     assert!(format.y < open.y && open.y < position("New Window").y);
     let frame = scroll_frame(ctx, reader, WINDOW, vec![]);
     assert!(
@@ -177,7 +177,7 @@ fn other_json_highlight_extensions_keep_their_source_menu() {
         let source = markdown_modes::await_label(&ctx, &mut reader, line);
         click(&ctx, &mut reader, source, PointerButton::Secondary);
         let labels = painted_text(&ctx, &mut reader);
-        assert!(labels.iter().any(|(label, _)| label == "Open File…"));
+        assert!(labels.iter().any(|(label, _)| label == "Open File"));
         assert!(labels.iter().all(|(label, _)| label != FORMAT), "{name}");
     }
 }

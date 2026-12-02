@@ -46,7 +46,7 @@ static void launchEditorWindow(NSBundle *bundle, NSString *path, NSString *place
 }
 
 // 以主屏左上为全局原点传递原窗口和可用桌面，保留副屏的负坐标并避开菜单栏与 Dock。
-static void launchBlankWindow(NSBundle *bundle, NSRect sourceFrame, NSScreen *screen) {
+static void launchCascadedWindow(NSBundle *bundle, NSString *path, NSRect sourceFrame, NSScreen *screen) {
     NSString *placement = nil;
     if (screen) {
         CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
@@ -56,13 +56,19 @@ static void launchBlankWindow(NSBundle *bundle, NSRect sourceFrame, NSScreen *sc
                      NSWidth(screen.frame), NSHeight(screen.frame),
                      NSMinX(work), top - NSMaxY(work), NSMaxX(work), top - NSMinY(work)];
     }
-    launchEditorWindow(bundle, nil, placement);
+    launchEditorWindow(bundle, path, placement);
 }
 
 // 菜单和 Finder 共用同一启动方式，确保新增窗口也使用当前应用包的身份。
-void vast_open_new_window(void) {
+bool vast_open_new_window(const char *filePath) {
+    NSString *path = nil;
+    if (filePath != NULL) {
+        path = [NSFileManager.defaultManager stringWithFileSystemRepresentation:filePath length:strlen(filePath)];
+        if (!path) return false;
+    }
     NSWindow *source = NSApp.keyWindow ?: NSApp.mainWindow;
-    launchBlankWindow(NSBundle.mainBundle, source.frame, source.screen);
+    launchCascadedWindow(NSBundle.mainBundle, path, source.frame, source.screen);
+    return true;
 }
 
 @implementation VastDocumentEvents

@@ -15,6 +15,11 @@ use super::{Reader, dialog};
 
 pub(super) const UNTITLED_NAME: &str = "Untitled";
 
+pub(super) enum OpenTarget {
+    CurrentWindow,
+    NewWindow,
+}
+
 fn filename(path: Option<&Path>) -> Cow<'_, str> {
     path.map_or(Cow::Borrowed(UNTITLED_NAME), |path| {
         path.file_name()
@@ -88,6 +93,33 @@ impl FileActions {
 }
 
 impl Reader {
+    /// 两个打开入口使用同一个系统选择器，只有选定文件后才替换文档或启动窗口。
+    pub(super) fn choose_file(&mut self, ctx: &egui::Context, target: OpenTarget) {
+        let path = rfd::FileDialog::new().set_title("Open File").pick_file();
+        self.open_chosen_file(ctx, target, path, |path| {
+            crate::window::open_new_window(ctx, Some(path))
+        });
+    }
+
+    /// 当前窗格沿用未保存确认；独立窗口只接收所选路径，启动失败时在原窗格提示。
+    fn open_chosen_file(
+        &mut self,
+        ctx: &egui::Context,
+        target: OpenTarget,
+        path: Option<PathBuf>,
+        launch_window: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) {
+        let Some(path) = path else { return };
+        match target {
+            OpenTarget::CurrentWindow => self.open(ctx, path),
+            OpenTarget::NewWindow => {
+                if let Err(error) = launch_window(&path) {
+                    self.notice = Some(format!("无法在新窗口打开 {}：{error}", path.display()));
+                }
+            }
+        }
+    }
+
     /// 未写盘的空白文档也允许首次保存，离开未编辑过的空白文档则直接放行。
     pub(super) fn document_needs_save(&self) -> bool {
         self.source_session()

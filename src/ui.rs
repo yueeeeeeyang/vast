@@ -21,6 +21,7 @@ use std::{path::PathBuf, time::Duration};
 use eframe::egui::{self, Align2, FontId, Key, Modifiers, Pos2, Rect, Sense, Vec2};
 use vast::{Navigation, Row, Session, TextEncoding, WindowOffset};
 
+use file_actions::OpenTarget;
 use navigation::{parse_jump, scroll_steps};
 
 const FONT_SIZE: f32 = 14.0;
@@ -188,13 +189,6 @@ impl Reader {
         self.waiting_since = None;
     }
 
-    /// 调用系统文件选择器，仅在用户选定路径后替换会话。
-    fn choose_file(&mut self, ctx: &egui::Context) {
-        if let Some(path) = rfd::FileDialog::new().set_title("Open File").pick_file() {
-            self.open(ctx, path);
-        }
-    }
-
     /// 将跳转目标和最新视口大小一起提交，保留尺寸变化前的提示和标记。
     fn navigate(&mut self, target: Navigation) {
         if let Some(session) = &mut self.session {
@@ -267,13 +261,21 @@ impl Reader {
         let source_visible = self.markdown.mode != markdown::Mode::Reading;
         let can_navigate =
             source_visible && self.session.as_ref().and_then(Session::length).is_some();
-        if ui.button("Open File…").clicked() {
-            ui.close();
-            self.choose_file(ui.ctx());
-        }
+        ui.menu_button("Open File", |ui| {
+            for (label, target) in [
+                ("Current", OpenTarget::CurrentWindow),
+                ("New Window", OpenTarget::NewWindow),
+            ] {
+                if ui.button(label).clicked() {
+                    egui::Popup::close_all(ui.ctx());
+                    ui.close();
+                    self.choose_file(ui.ctx(), target);
+                }
+            }
+        });
         if ui.button("New Window").clicked() {
             ui.close();
-            if let Err(error) = crate::window::open_new_window(ui.ctx()) {
+            if let Err(error) = crate::window::open_new_window(ui.ctx(), None) {
                 self.notice = Some(format!("无法打开新窗口：{error}"));
             }
         }
@@ -475,11 +477,10 @@ impl Reader {
     fn jump_dialog(&mut self, ctx: &egui::Context, length: u64, bounds: Rect) {
         let id = egui::Id::new("跳转浮层");
         let response = egui::Modal::new(id)
-            .area(
-                egui::Modal::default_area(id)
-                    .constrain_to(bounds)
-                    .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 10.0)),
-            )
+            .area(egui::Modal::default_area(id).constrain_to(bounds).anchor(
+                Align2::RIGHT_TOP,
+                Vec2::new(-dialog::NAVIGATION_RIGHT_INSET, 10.0),
+            ))
             .backdrop_color(egui::Color32::TRANSPARENT)
             .frame(egui::Frame::popup(&ctx.style()))
             .show(ctx, |ui| {
@@ -500,7 +501,10 @@ impl Reader {
                         if !enter && ui.memory(|memory| memory.focused().is_none()) {
                             input.request_focus();
                         }
-                        let go = egui::Button::new("Go").min_size(ui.spacing().interact_size);
+                        let go = egui::Button::new("Go").min_size(egui::vec2(
+                            ui.spacing().interact_size.x,
+                            input.rect.height(),
+                        ));
                         let response = ui.add(go).on_hover_cursor(egui::CursorIcon::PointingHand);
                         response.clicked() || enter
                     })
@@ -1157,7 +1161,7 @@ impl Reader {
         if let Some(path) = dropped {
             self.open(ctx, path);
         } else if open {
-            self.choose_file(ctx);
+            self.choose_file(ctx, OpenTarget::CurrentWindow);
         }
         self.poll_file_tasks(ctx);
         self.notifications(ctx, bounds, pane_id);
@@ -1898,7 +1902,7 @@ mod tests {
         assert!(
             painted_text(&ctx, &mut reader)
                 .iter()
-                .any(|(label, _)| label == "Open File…"),
+                .any(|(label, _)| label == "Open File"),
             "同一次右击应打开原有正文菜单"
         );
     }
@@ -2172,7 +2176,7 @@ mod tests {
         );
         let menu = painted_text(&ctx, &mut reader);
         assert!(
-            menu.iter().any(|(label, _)| label == "Open File…"),
+            menu.iter().any(|(label, _)| label == "Open File"),
             "{menu:?}"
         );
         let target = menu.iter().find(|(label, _)| label == "Go to…").unwrap().1;
@@ -2338,7 +2342,8 @@ mod tests {
         click(&ctx, &mut reader, point, egui::PointerButton::Secondary);
         let menu = painted_text(&ctx, &mut reader);
         for label in [
-            "Open File…",
+            "Open File",
+            "New Window",
             "Save",
             concat!("Vast v", env!("CARGO_PKG_VERSION")),
         ] {

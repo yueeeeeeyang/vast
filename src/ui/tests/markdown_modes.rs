@@ -16,7 +16,7 @@ fn menu_choice(ctx: &egui::Context, reader: &mut Reader, at: Pos2, title: &str) 
     };
     assert!(position(READING).y < position(SPLIT).y);
     let split = position(SPLIT);
-    let open = position("Open File…");
+    let open = position("Open File");
     let version = position(concat!("Vast v", env!("CARGO_PKG_VERSION")));
     assert!(
         version.y > position("Save Encoded Copy").y,
@@ -137,7 +137,7 @@ fn markdown_modes_are_local_to_the_open_file_and_independent_of_highlighting() {
         PointerButton::Secondary,
     );
     let labels = painted_text(&ctx, &mut reader);
-    assert!(labels.iter().any(|(s, _)| s == "Open File…"));
+    assert!(labels.iter().any(|(s, _)| s == "Open File"));
     assert!(labels.iter().all(|(s, _)| s != READING && s != SPLIT));
     reader.open(&ctx, path);
     ready(&ctx, &mut reader);

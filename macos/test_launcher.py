@@ -25,7 +25,7 @@ PROBE = r"""
 #import "launcher.m"
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc != 4) return 1;
+        if (argc != 4 && argc != 5) return 1;
         NSString *identifier = @(argv[1]), *path = @(argv[2]), *action = @(argv[3]);
         NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
             kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
@@ -54,7 +54,8 @@ int main(int argc, const char *argv[]) {
                 rect.origin.y = NSMaxY(NSScreen.screens.firstObject.frame) - NSMaxY(rect);
                 for (NSScreen *screen in NSScreen.screens) {
                     if (NSPointInRect(NSMakePoint(NSMidX(rect), NSMidY(rect)), screen.frame)) {
-                        launchBlankWindow([NSBundle bundleWithURL:app.bundleURL], rect, screen);
+                        NSString *document = argc == 5 ? @(argv[4]) : nil;
+                        launchCascadedWindow([NSBundle bundleWithURL:app.bundleURL], document, rect, screen);
                         // 保持异步启动请求的事件循环，直至测试端确认新窗口已出现。
                         [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:25]];
                         return 5;
@@ -198,11 +199,21 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(tty.strip(), "??")
 
     def test_new_window_keeps_the_original_document_in_its_own_process(self):
+        self.check_new_window()
+
+    def test_selected_file_opens_in_its_own_cascaded_window(self):
+        selected, = self.files("新文档 '中文'\n记录.txt")
+        self.check_new_window(selected)
+
+    def check_new_window(self, selected=None):
         document, = self.files("已有的文档.txt")
         self.open(document)
         original = self.windows(1)
         self.assert_documents([document], original)
-        with subprocess.Popen([self.probe, self.identifier, self.bundle, "new-window"]) as request:
+        command = [self.probe, self.identifier, self.bundle, "new-window"]
+        if selected:
+            command.append(selected)
+        with subprocess.Popen(command) as request:
             try:
                 both = self.windows(2)
             finally:
@@ -211,6 +222,8 @@ class LauncherTests(unittest.TestCase):
         self.assertTrue(original < both)
         self.assert_documents([document], both)
         self.assert_documents([document], original)
+        if selected:
+            self.assert_documents([selected], both - original)
 
         def staggered():
             bounds = [app["bounds"] for app in self.inspect() if app["windows"] == 1]

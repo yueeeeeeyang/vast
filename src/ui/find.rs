@@ -8,6 +8,7 @@ use std::{ops::Range, time::Duration};
 use eframe::egui::{self, Align2, Key, Vec2};
 use vast::{MAX_QUERY_BYTES, SearchCounts, SearchOptions, SearchStatus, SelectionTask, Session};
 
+use super::dialog;
 use toolbar::{Counter, Toolbar, mode_button};
 
 const TYPE_DELAY: Duration = Duration::from_millis(180);
@@ -171,7 +172,7 @@ impl FindBar {
         };
         let output = egui::Area::new(egui::Id::new(AREA_ID))
             .pivot(anchor)
-            .anchor(anchor, Vec2::new(-16.0, inset))
+            .anchor(anchor, Vec2::new(-dialog::NAVIGATION_RIGHT_INSET, inset))
             .constrain_to(pane_bounds)
             .movable(false)
             .order(egui::Order::Foreground)
@@ -192,7 +193,7 @@ impl FindBar {
 
     /// 先处理修改和提交，再领取结果，避免旧命中在用户修改输入的同一帧触发跳转。
     fn controls(&mut self, ui: &mut egui::Ui, session: &mut Session, current: u64) -> Action {
-        ui.set_max_width((ui.clip_rect().width() - 36.0).max(1.0));
+        ui.set_max_width(dialog::navigation_content_width(ui));
         let bar = Toolbar::layout(ui, session.length().unwrap_or(0));
         self.focus_field(ui);
         let selection_start = if ui.is_visible() {
