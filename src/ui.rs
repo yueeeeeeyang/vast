@@ -9,6 +9,7 @@ mod grid;
 mod json;
 mod markdown;
 mod navigation;
+mod notifications;
 mod scrollbar;
 mod split;
 mod status;
@@ -18,13 +19,14 @@ mod workspace;
 use workspace::PaneCommand;
 pub(crate) use workspace::Workspace;
 
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 
 use eframe::egui::{self, Align2, FontId, Key, Modifiers, Pos2, Rect, Vec2};
 use vast::{Navigation, Session, TextEncoding};
 
 use file_actions::OpenTarget;
-use navigation::parse_jump;
+use navigation::{JumpMark, JumpState, parse_jump};
+use notifications::PaneNotifications;
 
 const FONT_SIZE: f32 = 14.0;
 const STATUS_BAR_HEIGHT: f32 = 24.0;
@@ -70,29 +72,14 @@ pub struct Reader {
     markdown: markdown::MarkdownView,
     files: file_actions::FileActions,
     copy_job: Option<vast::TranscodeTask>,
-    copy_status: Option<String>,
     status: status::CaretStatus,
     show_line_numbers: bool,
     word_wrap: bool,
     find: Option<find::FindBar>,
-    jump_input: String,
-    jump_open: bool,
-    jump_error: Option<&'static str>,
-    notice: Option<String>,
-    font_notice: Option<String>,
-    dismissed_error: Option<String>,
-    waiting_since: Option<f64>,
+    jump: JumpState,
+    notifications: PaneNotifications,
     dimensions: (usize, usize),
     scroll: document_view::ScrollState,
-    jump_mark: Option<JumpMark>,
-    jump_caret_pending: bool,
-}
-
-/// 行号跳转只在精确行号就绪后显示标记，避免把估算行号作为查找起点。
-#[derive(Clone, Copy)]
-enum JumpMark {
-    Byte(u64),
-    Line(u64),
 }
 
 impl Reader {
@@ -110,7 +97,10 @@ impl Reader {
     /// 初始化字体与编辑区，直接启动时创建未命名文档，带路径时打开指定文件。
     fn new(ctx: &egui::Context, initial_file: Option<PathBuf>) -> Self {
         let mut reader = Self {
-            font_notice: fonts::install_fonts(ctx).err().map(|err| err.to_string()),
+            notifications: PaneNotifications {
+                font_warning: fonts::install_fonts(ctx).err().map(|err| err.to_string()),
+                ..Default::default()
+            },
             ..Self::default()
         };
         if let Some(path) = initial_file {
@@ -133,7 +123,7 @@ impl Reader {
             }
             Err(error) => {
                 let message = format!("无法创建未命名文档：{error}");
-                self.notice = Some(match self.notice.take() {
+                self.notifications.message = Some(match self.notifications.message.take() {
                     Some(previous) => format!("{previous}\n{message}"),
                     None => message,
                 });
@@ -148,9 +138,12 @@ impl Reader {
         {
             Ok(session) => {
                 self.use_session(ctx, session, encoding.is_some());
-                self.notice = None;
+                self.notifications.message = None;
             }
-            Err(error) => self.notice = Some(format!("Could not open {}: {error}", path.display())),
+            Err(error) => {
+                self.notifications.message =
+                    Some(format!("Could not open {}: {error}", path.display()))
+            }
         }
     }
 
@@ -173,32 +166,30 @@ impl Reader {
         self.status = status::CaretStatus::default();
         self.dimensions = (0, 0);
         self.scroll = Default::default();
-        self.jump_mark = None;
-        self.jump_caret_pending = false;
-        self.jump_input.clear();
         self.close_jump(ctx);
-        self.dismissed_error = None;
-        self.waiting_since = None;
+        self.jump = JumpState::default();
+        self.notifications.dismissed_error = None;
+        self.notifications.waiting_since = None;
     }
 
     /// 将跳转目标和最新视口大小一起提交，保留尺寸变化前的提示和标记。
     fn navigate(&mut self, target: Navigation) {
         if let Some(session) = self.documents.display_mut() {
             let (rows, columns) = self.dimensions;
-            self.jump_mark = match target {
+            self.jump.mark = match target {
                 Navigation::Byte(offset) | Navigation::CenterByte(offset) => {
                     Some(JumpMark::Byte(offset))
                 }
                 Navigation::CenterLine(number) => Some(JumpMark::Line(number)),
-                Navigation::Refresh => self.jump_mark,
+                Navigation::Refresh => self.jump.mark,
                 _ => None,
             };
             self.scroll.on_navigation(target);
             session.navigate(target, rows.max(1), columns.max(1));
             if target != Navigation::Refresh {
-                self.jump_caret_pending = false;
+                self.jump.caret_pending = false;
                 self.editor.reveal = false;
-                self.notice = None;
+                self.notifications.message = None;
             }
         }
     }
@@ -321,18 +312,18 @@ impl Reader {
     fn open_jump(&mut self, ctx: &egui::Context) {
         self.editor.blur();
         self.close_find(ctx);
-        self.jump_input.clear();
-        self.jump_error = None;
-        self.jump_open = true;
+        self.jump.input.clear();
+        self.jump.error = None;
+        self.jump.is_open = true;
         ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(JUMP_FIELD_ID)));
     }
 
     fn close_jump(&mut self, ctx: &egui::Context) {
-        if !self.jump_open {
+        if !self.jump.is_open {
             return;
         }
-        self.jump_open = false;
-        self.jump_error = None;
+        self.jump.is_open = false;
+        self.jump.error = None;
         ctx.memory_mut(|memory| memory.surrender_focus(egui::Id::new(JUMP_FIELD_ID)));
     }
 
@@ -369,7 +360,7 @@ impl Reader {
 
     /// 根据已确认的顶行行号，把跳转标记解析为逻辑字节，供定位绘制和后续搜索复用。
     fn marked_byte(&self) -> Option<u64> {
-        match self.jump_mark? {
+        match self.jump.mark? {
             JumpMark::Byte(offset) => Some(offset),
             JumpMark::Line(number) => {
                 let view = self.documents.display()?.view()?;
@@ -399,7 +390,7 @@ impl Reader {
             find::Action::Close => self.close_find(ctx),
             find::Action::Reveal(offset) => {
                 self.navigate(Navigation::CenterByte(offset));
-                self.jump_mark = None;
+                self.jump.mark = None;
                 ctx.request_repaint();
             }
             find::Action::None => {}
@@ -435,10 +426,10 @@ impl Reader {
                         let input = dialog::jump_field(
                             ui,
                             egui::Id::new(JUMP_FIELD_ID),
-                            &mut self.jump_input,
+                            &mut self.jump.input,
                         );
                         if input.changed() {
-                            self.jump_error = None;
+                            self.jump.error = None;
                         }
                         let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         // 浮层首次测量时控件暂时不可见，待文本框注册后再确认焦点。
@@ -453,7 +444,7 @@ impl Reader {
                         response.clicked() || enter
                     })
                     .inner;
-                if let Some(error) = self.jump_error {
+                if let Some(error) = self.jump.error {
                     ui.set_max_width(ui.min_size().x);
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
@@ -462,104 +453,18 @@ impl Reader {
         if response.should_close() {
             self.close_jump(ctx);
         } else if response.inner {
-            match parse_jump(&self.jump_input, length) {
+            match parse_jump(&self.jump.input, length) {
                 Ok(target) => {
-                    self.dismissed_error = None;
+                    self.notifications.dismissed_error = None;
                     self.close_jump(ctx);
                     self.navigate(target);
-                    self.jump_caret_pending = true;
+                    self.jump.caret_pending = true;
                 }
                 Err(error) => {
-                    self.jump_error = Some(error);
+                    self.jump.error = Some(error);
                     ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(JUMP_FIELD_ID)));
                 }
             }
-        }
-    }
-
-    /// 提示浮于正文之上。快速滚动不闪烁加载提示，较慢的定位可以看到索引进度。
-    fn notifications(&mut self, ctx: &egui::Context, bounds: Rect, pane_id: split::PaneId) {
-        const WAIT_DELAY: f64 = 0.25;
-        const EDGE_INSET: f32 = 12.0;
-        let highlight_error = self.documents.display().and_then(Session::highlight_error);
-        let session_error = self.documents.display().and_then(Session::error);
-        let message = session_error.or(highlight_error.as_deref());
-        if message.is_none() {
-            self.dismissed_error = None;
-        }
-        let error = message.filter(|&text| Some(text) != self.dismissed_error.as_deref());
-        let selection_pending = self.editor.selection_pending();
-        let copying = self.editor.clipboard_read_pending();
-        let waiting = if (selection_pending
-            || copying
-            || self.documents.display().is_some_and(Session::is_loading))
-            && session_error.is_none()
-        {
-            let now = ctx.input(|input| input.time);
-            let remaining = WAIT_DELAY - (now - *self.waiting_since.get_or_insert(now));
-            if remaining > 0.0 {
-                ctx.request_repaint_after(Duration::from_secs_f64(remaining));
-            }
-            remaining <= 0.0
-        } else {
-            self.waiting_since = None;
-            false
-        };
-        let has_notice = self.notice.is_some()
-            || error.is_some()
-            || self.font_notice.is_some()
-            || self.copy_status.is_some();
-        if !has_notice && !waiting {
-            return;
-        }
-        let id = egui::Id::new(("临时提示", pane_id));
-        let previous_rect = ctx.memory(|memory| memory.area_rect(id));
-        let popup = egui::Area::new(id)
-            .constrain_to(bounds)
-            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-EDGE_INSET, -EDGE_INSET))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                let popup = egui::Frame::popup(ui.style());
-                let width = bounds.width() - 2.0 * EDGE_INSET - popup.total_margin().sum().x;
-                popup
-                    .show(ui, |ui| {
-                        ui.set_max_width(width.clamp(1.0, 480.0));
-                        for message in [self.notice.as_deref(), error].into_iter().flatten() {
-                            ui.colored_label(ui.visuals().error_fg_color, message);
-                        }
-                        if let Some(warning) = &self.font_notice {
-                            ui.colored_label(ui.visuals().warn_fg_color, warning);
-                        }
-                        if let Some(status) = &self.copy_status {
-                            ui.label(status);
-                        }
-                        if waiting && selection_pending {
-                            ui.label("Resolving selection…");
-                        } else if waiting && copying {
-                            ui.label("Copying selection…");
-                        } else if waiting && let Some(session) = self.documents.display() {
-                            let progress = session.progress();
-                            if let Some(length) = session.length().filter(|_| !progress.complete) {
-                                let percent =
-                                    100.0 * progress.scanned as f64 / length.max(1) as f64;
-                                ui.label(format!("Locating… Line index {percent:.1}% complete"));
-                            } else {
-                                ui.label("Locating…");
-                            }
-                        }
-                        has_notice && ui.small_button("Dismiss").clicked()
-                    })
-                    .inner
-            });
-        // Area 按上次尺寸贴右下角。短进度变成长错误时，在同一帧重新定位文字和关闭按钮。
-        if previous_rect.is_some_and(|rect| rect.size() != popup.response.rect.size()) {
-            ctx.request_discard("通知尺寸变化，重新定位右下角");
-        }
-        if popup.inner {
-            self.dismissed_error = message.map(str::to_owned);
-            self.font_notice = None;
-            self.notice = None;
-            self.copy_status = None;
         }
     }
 
@@ -573,7 +478,7 @@ impl Reader {
             }
             if !session.is_loading() {
                 self.scroll.requested_column = None;
-                if std::mem::take(&mut self.jump_caret_pending)
+                if std::mem::take(&mut self.jump.caret_pending)
                     && !self.editor.active
                     && session.error().is_none()
                     && let Some(byte) = self.marked_byte()
@@ -598,7 +503,7 @@ impl Reader {
                 .filter(|session| session.path().is_some() && session.length().is_none())
                 .and_then(Session::error)
         {
-            self.notice = Some(error.to_owned());
+            self.notifications.message = Some(error.to_owned());
             self.documents.close();
             self.start_untitled(ctx);
         }
@@ -641,7 +546,7 @@ impl Reader {
         if source_navigation && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
             self.open_find(ctx);
         }
-        if self.jump_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if self.jump.is_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.close_jump(ctx);
         }
         if self.find.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
@@ -650,7 +555,7 @@ impl Reader {
         if self.is_active {
             self.find_bar(ctx, bounds);
         }
-        if self.jump_open || self.files.has_dialog() {
+        if self.jump.is_open || self.files.has_dialog() {
             ui.disable();
         }
         self.document_panes(ui);
@@ -664,8 +569,8 @@ impl Reader {
             self.choose_file(ctx, OpenTarget::CurrentWindow);
         }
         self.poll_file_tasks(ctx);
-        self.notifications(ctx, bounds, pane_id);
-        if self.jump_open
+        self.show_notifications(ctx, bounds, pane_id);
+        if self.jump.is_open
             && let Some(length) = length
         {
             self.jump_dialog(ctx, length, bounds);
@@ -673,7 +578,7 @@ impl Reader {
         if let Some(session) = self.documents.display()
             && let Err(error) = self.editor.poll_clipboard(ctx, session)
         {
-            self.notice = Some(error.to_string());
+            self.notifications.message = Some(error.to_string());
             ctx.request_repaint();
         }
     }

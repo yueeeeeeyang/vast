@@ -214,7 +214,7 @@ impl Workspace {
             Pane::Document(_) => {
                 let mut reader = Reader::default();
                 reader.start_untitled(ctx);
-                if let Some(error) = reader.notice.take() {
+                if let Some(error) = reader.notifications.message.take() {
                     self.report_error(ctx, error);
                     return;
                 }
@@ -242,7 +242,7 @@ impl Workspace {
 
     fn report_error(&mut self, ctx: &egui::Context, error: String) {
         match self.active_pane() {
-            Pane::Document(reader) => reader.notice = Some(error),
+            Pane::Document(reader) => reader.notifications.message = Some(error),
             Pane::Terminal(_) => self.terminal_notice = Some(error),
         }
         ctx.request_repaint();
@@ -486,7 +486,7 @@ impl Workspace {
                     let bar = bounds.with_min_y(bottom);
                     match self.active_pane() {
                         Pane::Document(reader) => {
-                            if reader.jump_open || reader.files.has_dialog() {
+                            if reader.jump.is_open || reader.files.has_dialog() {
                                 ui.disable();
                             }
                             reader.show_status_bar(ui, bar);

@@ -188,10 +188,7 @@ fn open_file_submenu_lists_current_then_new_window_alongside_the_blank_window_ac
     let submenu = ctx.layer_id_at(current).unwrap();
     assert_ne!(submenu, parent_layer);
     // 顶级菜单与子菜单各有一个 New Window，只检查子菜单实际绘制的两行。
-    let items: Vec<_> = expanded
-        .iter()
-        .filter(|(_, pos)| ctx.layer_id_at(*pos) == Some(submenu))
-        .collect();
+    let items = layer_text(&ctx, &mut reader, submenu);
     assert_eq!(
         items
             .iter()

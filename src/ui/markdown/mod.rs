@@ -201,7 +201,7 @@ impl Reader {
         preview.shrink_clip_rect(bounds);
         let area = preview.interact(bounds, preview.id().with("菜单"), Sense::hover());
         if let Some(notice) = self.markdown.show(&mut preview, session) {
-            self.notice = Some(notice);
+            self.notifications.message = Some(notice);
         }
         let open = preview.is_enabled()
             && preview.rect_contains_pointer(bounds)

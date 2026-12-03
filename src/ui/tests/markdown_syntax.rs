@@ -63,7 +63,7 @@ fn save_as_refreshes_relative_images_in_both_markdown_views_and_restores_source_
             assert!(
                 Instant::now() < deadline,
                 "另存为纯文本超时：{:?}",
-                reader.notice
+                reader.notifications.message
             );
             thread::sleep(Duration::from_millis(1));
         }

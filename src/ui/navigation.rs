@@ -1,6 +1,22 @@
 use eframe::egui::{self, Key, Modifiers};
 use vast::Navigation;
 
+#[derive(Default)]
+pub(super) struct JumpState {
+    pub(super) input: String,
+    pub(super) is_open: bool,
+    pub(super) error: Option<&'static str>,
+    pub(super) mark: Option<JumpMark>,
+    pub(super) caret_pending: bool,
+}
+
+/// 行号跳转只在精确行号就绪后显示标记，避免把估算行号作为查找起点。
+#[derive(Clone, Copy)]
+pub(super) enum JumpMark {
+    Byte(u64),
+    Line(u64),
+}
+
 /// 解析零基字节、十六进制字节、以冒号开头的一基行号或百分比，拒绝越界和歧义输入。
 pub(super) fn parse_jump(input: &str, length: u64) -> Result<Navigation, &'static str> {
     let input = input.trim();

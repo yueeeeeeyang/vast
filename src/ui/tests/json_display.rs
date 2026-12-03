@@ -242,7 +242,7 @@ fn saving_from_formatted_utf16_json_keeps_source_encoding_bom_and_crlf() {
         assert!(
             Instant::now() < deadline,
             "保存原编码的源文档超时：{:?}",
-            reader.notice
+            reader.notifications.message
         );
         thread::sleep(Duration::from_millis(1));
     }

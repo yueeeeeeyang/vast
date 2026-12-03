@@ -222,7 +222,7 @@ impl Reader {
             ) {
                 Ok(scroll) => scroll,
                 Err(error) => {
-                    self.notice = Some(error.to_string());
+                    self.notifications.message = Some(error.to_string());
                     Vec2::ZERO
                 }
             }
@@ -261,7 +261,7 @@ impl Reader {
             self.editor.reveal = false;
             if !feedback.caret_visible && pane.has_focus() {
                 self.navigate(Navigation::CenterByte(self.editor.cursor.head));
-                self.jump_mark = None;
+                self.jump.mark = None;
             }
         }
         if let Some(column) = dragged_column {
@@ -317,13 +317,13 @@ impl Reader {
                 let revision = session.revision();
                 let input = self.editor.keyboard(ui, pane, session, initial);
                 if revision != session.revision() {
-                    self.jump_mark = None;
-                    self.notice = None;
+                    self.jump.mark = None;
+                    self.notifications.message = None;
                     self.scroll.requested_column = None;
                     self.scroll.widest_visible_line = 0;
                 }
                 if let Err(error) = input {
-                    self.notice = Some(error.to_string());
+                    self.notifications.message = Some(error.to_string());
                 }
                 if self.editor.reveal {
                     ui.ctx().request_repaint();

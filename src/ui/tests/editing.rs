@@ -24,7 +24,7 @@ fn wait_for(ctx: &egui::Context, reader: &mut Reader, condition: impl Fn(&Reader
         assert!(
             Instant::now() < deadline,
             "等待编辑或保存完成超时，提示 {:?}",
-            reader.notice
+            reader.notifications.message
         );
         frame(ctx, reader, egui::RawInput::default());
         thread::sleep(Duration::from_millis(1));
@@ -403,7 +403,14 @@ fn rejected_paste_preserves_drag_selection_and_cut_returns_the_original_bytes() 
     );
     assert_eq!(reader.editor.cursor.selection(), 1..4);
     assert!(!reader.documents.display().unwrap().is_dirty());
-    assert!(reader.notice.as_ref().unwrap().contains("64 MiB"));
+    assert!(
+        reader
+            .notifications
+            .message
+            .as_ref()
+            .unwrap()
+            .contains("64 MiB")
+    );
     let cut = scroll_frame(
         &ctx,
         &mut reader,
@@ -532,7 +539,14 @@ fn oversized_file_uses_its_basename_as_title_and_stays_read_only() {
         ],
     );
     assert!(!reader.documents.display().unwrap().is_dirty());
-    assert!(reader.notice.as_ref().unwrap().contains("Read-only"));
+    assert!(
+        reader
+            .notifications
+            .message
+            .as_ref()
+            .unwrap()
+            .contains("Read-only")
+    );
     assert_eq!(fs::metadata(path).unwrap().len(), length);
 }
 
@@ -714,7 +728,7 @@ fn save_as_cancel_and_failure_keep_the_original_binding_and_unsaved_text() {
     let (directory, original, ctx, mut reader) = opened(b"base");
     find_input(&ctx, &mut reader, vec![Event::Text("X".into())]);
     reader.save_as_with_dialog(&ctx, || None);
-    assert!(reader.notice.is_none());
+    assert!(reader.notifications.message.is_none());
     let session = reader.documents.display().unwrap();
     assert!(session.is_dirty());
     assert_eq!(session.path(), Some(original.as_path()));
@@ -723,7 +737,8 @@ fn save_as_cancel_and_failure_keep_the_original_binding_and_unsaved_text() {
     let target = directory.path().join("缺少目录").join("副本.txt");
     reader.save_as_with_dialog(&ctx, || Some(target.clone()));
     wait_for(&ctx, &mut reader, |r| {
-        r.notice
+        r.notifications
+            .message
             .as_deref()
             .is_some_and(|text| text.contains("Could not save the file"))
     });

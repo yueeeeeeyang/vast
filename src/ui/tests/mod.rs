@@ -19,7 +19,7 @@ mod utf16_benchmark;
 mod window_menu;
 mod word_wrap;
 use super::Workspace as Reader;
-use super::document_view::paint::target_character;
+use super::document_view::paint::target_column;
 use super::*;
 use std::{
     io::Write,
@@ -101,6 +101,39 @@ fn painted_text(ctx: &egui::Context, reader: &mut Reader) -> Vec<(String, Pos2)>
             }
         })
         .collect()
+}
+
+/// 从指定浮层尚未合并的绘制列表取文字，避免把浮层背后的终端字形也计为菜单项。
+fn layer_text(
+    ctx: &egui::Context,
+    reader: &mut Reader,
+    layer: egui::LayerId,
+) -> Vec<(String, Pos2)> {
+    let mut labels = Vec::new();
+    let input = egui::RawInput {
+        screen_rect: Some(ctx.content_rect()),
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        reader.show(ctx);
+        labels = ctx.graphics(|graphics| {
+            graphics
+                .get(layer)
+                .expect("菜单图层应可见")
+                .all_entries()
+                .filter_map(|item| {
+                    let egui::Shape::Text(text) = &item.shape else {
+                        return None;
+                    };
+                    Some((
+                        text.galley.text().to_owned(),
+                        text.pos + text.galley.size() / 2.0,
+                    ))
+                })
+                .collect()
+        });
+    });
+    labels
 }
 
 fn click(ctx: &egui::Context, reader: &mut Reader, pos: Pos2, button: egui::PointerButton) {
@@ -859,7 +892,7 @@ fn normal_view_has_a_status_bar_and_escape_restores_it_after_invalid_input() {
             ..Default::default()
         },
     );
-    assert!(reader.jump_open);
+    assert!(reader.jump.is_open);
     frame(
         &ctx,
         &mut reader,
@@ -899,7 +932,7 @@ fn normal_view_has_a_status_bar_and_escape_restores_it_after_invalid_input() {
             ..Default::default()
         },
     );
-    assert!(!reader.jump_open);
+    assert!(!reader.jump.is_open);
     assert_eq!(painted_text(&ctx, &mut reader), plain);
     click(
         &ctx,
@@ -914,7 +947,7 @@ fn normal_view_has_a_status_bar_and_escape_restores_it_after_invalid_input() {
     );
     let target = menu.iter().find(|(label, _)| label == "Go to…").unwrap().1;
     click(&ctx, &mut reader, target, egui::PointerButton::Primary);
-    assert!(reader.jump_open);
+    assert!(reader.jump.is_open);
     assert!(ctx.memory(|memory| memory.has_focus(egui::Id::new(JUMP_FIELD_ID))));
 }
 
@@ -1020,10 +1053,10 @@ fn long_notification_wraps_above_the_status_bar_in_a_narrow_window() {
     let mut reader = Reader::new(&ctx, None);
     ready(&ctx, &mut reader);
     let message = "这是一条用于核对窗口换行的复制提示。".repeat(3);
-    reader.copy_status = Some("复制中".into());
+    reader.notifications.copy_status = Some("复制中".into());
     let size = egui::vec2(300.0, 280.0);
     scroll_frame(&ctx, &mut reader, size, vec![]);
-    reader.copy_status = Some(message.clone());
+    reader.notifications.copy_status = Some(message.clone());
     let output = scroll_frame(&ctx, &mut reader, size, vec![]);
     let popup = ctx
         .memory(|m| m.area_rect(egui::Id::new(("临时提示", split::PaneId::ROOT))))
@@ -1414,7 +1447,7 @@ fn both_thumbs_follow_editor_hover_without_changing_the_text_layout() {
             key_event(Key::G, Modifiers::COMMAND),
         ],
     );
-    assert!(reader.jump_open);
+    assert!(reader.jump.is_open);
     assert_eq!(painted_thumb_areas(&output), [None; 2]);
     scroll_frame(
         &ctx,
@@ -2448,6 +2481,58 @@ fn horizontal_input_scrolls_long_lines_below_a_short_first_line() {
 }
 
 #[test]
+fn byte_targets_use_rendered_columns_for_tabs_wide_glyphs_and_line_endings() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all("中\te\u{301}界\r\n\n".as_bytes()).unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(file.path().into()));
+    ready(&ctx, &mut reader);
+    let rows = &reader.documents.display().unwrap().view().unwrap().rows;
+    let next = rows[1].start;
+    for (byte, column) in [
+        (0, 0),
+        (2, 0),
+        (3, 2),
+        (4, 4),
+        (5, 5),
+        (6, 5),
+        (7, 5),
+        (9, 5),
+        (10, 7),
+        (11, 7),
+    ] {
+        assert_eq!(
+            target_column(&rows[0], Some(next), byte),
+            Some(column),
+            "文档字节 {byte}"
+        );
+    }
+    assert_eq!(target_column(&rows[0], Some(next), next), None);
+    assert_eq!(target_column(&rows[1], None, next), Some(0));
+    assert_eq!(target_column(&rows[1], None, next - 1), None);
+}
+
+#[test]
+fn utf16_byte_targets_inside_a_surrogate_pair_share_its_start_column() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    let utf16 = "\u{feff}A\t😀中"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    file.write_all(&utf16).unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(file.path().into()));
+    ready(&ctx, &mut reader);
+    let row = &reader.documents.display().unwrap().view().unwrap().rows[0];
+    assert_eq!(row.text, "A   😀中");
+    for byte in 4..8 {
+        assert_eq!(target_column(row, None, byte), Some(4));
+    }
+    assert_eq!(target_column(row, None, 9), Some(6));
+    assert_eq!(target_column(row, None, 10), Some(8));
+}
+
+#[test]
 fn dropped_file_keyboard_and_jump_use_the_same_document() {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all("A\t中\r\nB\nC".as_bytes()).unwrap();
@@ -2467,8 +2552,8 @@ fn dropped_file_keyboard_and_jump_use_the_same_document() {
     ready(&ctx, &mut reader);
     let first = &reader.documents.display().unwrap().view().unwrap().rows[0];
     assert_eq!(first.text, "A   中");
-    assert_eq!(target_character(first, Some(7), 3), Some(4));
-    assert_eq!(target_character(first, Some(7), 6), Some(5));
+    assert_eq!(target_column(first, Some(7), 3), Some(4));
+    assert_eq!(target_column(first, Some(7), 6), Some(6));
     frame(&ctx, &mut reader, wheel_input(-4.0));
     ready(&ctx, &mut reader);
     assert_eq!(reader.scroll.displayed_inset, 4.0);

@@ -190,7 +190,7 @@ fn find_and_jump_share_menu_styling_and_roomy_fields_in_both_themes() {
             Pos2::new(20.0, 200.0),
             egui::PointerButton::Primary,
         );
-        assert!(!reader.jump_open);
+        assert!(!reader.jump.is_open);
     }
 }
 

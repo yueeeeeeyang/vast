@@ -135,9 +135,9 @@ impl Reader {
         }) {
             Ok(task) => {
                 self.copy_job = Some(task);
-                self.copy_status = Some(format!("Saving {} copy…", encoding.name()));
+                self.notifications.copy_status = Some(format!("Saving {} copy…", encoding.name()));
             }
-            Err(error) => self.notice = Some(error.to_string()),
+            Err(error) => self.notifications.message = Some(error.to_string()),
         }
     }
 
@@ -152,11 +152,11 @@ impl Reader {
 
     /// 主动取消显示在状态栏；读写故障保留在当前窗格或待处理的离开对话框中。
     fn show_copy_result(&mut self, result: std::io::Result<()>) {
-        self.copy_status = None;
+        self.notifications.copy_status = None;
         match result {
-            Ok(()) => self.copy_status = Some("Encoded copy saved.".to_owned()),
+            Ok(()) => self.notifications.copy_status = Some("Encoded copy saved.".to_owned()),
             Err(error) if TranscodeTask::is_cancellation(&error) => {
-                self.copy_status = Some("Encoded copy cancelled.".to_owned());
+                self.notifications.copy_status = Some("Encoded copy cancelled.".to_owned());
             }
             Err(error) => {
                 let message = format!("无法保存编码副本：{error}");
@@ -168,7 +168,7 @@ impl Reader {
                 {
                     self.files.failure = Some(message);
                 } else {
-                    self.notice = Some(message);
+                    self.notifications.message = Some(message);
                 }
             }
         }
@@ -188,9 +188,9 @@ mod tests {
             "副本写入被中断",
         )));
         assert_eq!(
-            reader.notice.as_deref(),
+            reader.notifications.message.as_deref(),
             Some("无法保存编码副本：副本写入被中断")
         );
-        assert!(reader.copy_status.is_none());
+        assert!(reader.notifications.copy_status.is_none());
     }
 }

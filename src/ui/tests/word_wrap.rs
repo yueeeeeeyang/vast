@@ -19,6 +19,8 @@ fn wrapped_rows_share_line_number_and_selection_keeps_the_original_bytes() {
     let session = reader.documents.display().unwrap();
     let rows = &session.view().unwrap().rows;
     let wrap_byte = rows[1].start;
+    assert_eq!(target_column(&rows[0], Some(wrap_byte), wrap_byte), None);
+    assert_eq!(target_column(&rows[1], None, wrap_byte), Some(0));
     assert_eq!(edit_cursor::row_cursor(&rows[0], wrap_byte), None);
     assert_eq!(edit_cursor::row_cursor(&rows[1], wrap_byte).unwrap().0, 0);
     let size = ctx.content_rect().size();

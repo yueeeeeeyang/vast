@@ -10,7 +10,8 @@ fn new_terminal_window_keeps_an_editable_draft_if_startup_fails() {
     ready(&ctx, &mut window);
     assert!(
         window
-            .notice
+            .notifications
+            .message
             .as_deref()
             .unwrap()
             .contains("不存在的终端目录")
@@ -606,9 +607,8 @@ fn choose_current_terminal(ctx: &egui::Context, workspace: &mut Workspace, point
     find_input(ctx, workspace, vec![Event::PointerMoved(open)]);
     let current = label_position(ctx, workspace, "Current");
     let layer = ctx.layer_id_at(current).unwrap();
-    let choices: Vec<_> = painted_text(ctx, workspace)
+    let choices: Vec<_> = layer_text(ctx, workspace, layer)
         .into_iter()
-        .filter(|(_, pos)| ctx.layer_id_at(*pos) == Some(layer))
         .map(|(label, _)| label)
         .collect();
     assert_eq!(choices, ["Current", "New Window"]);
@@ -708,7 +708,14 @@ fn failed_terminal_start_leaves_the_current_document_available() {
         Some(path.as_path())
     );
     assert_eq!(active_text(&workspace), "正文");
-    assert!(workspace.notice.as_deref().unwrap().contains("终端"));
+    assert!(
+        workspace
+            .notifications
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("终端")
+    );
 }
 
 #[test]

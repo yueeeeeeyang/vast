@@ -61,7 +61,7 @@ impl Workspace {
             TerminalAction::OpenFile(path) => {
                 let mut reader = Reader::default();
                 reader.load_file(ctx, path, None);
-                if let Some(error) = reader.notice.take() {
+                if let Some(error) = reader.notifications.message.take() {
                     self.report_error(ctx, error);
                 } else {
                     self.opening_terminal_file = Some(Box::new(reader));

@@ -212,7 +212,7 @@ fn utf16_reopen_from_menu_edits_graphemes_and_exports_the_unsaved_version() {
         reader.editor.cursor.selection(),
         0..20,
         "全选 {:?}",
-        reader.notice
+        reader.notifications.message
     );
     find_input(
         &ctx,
@@ -223,7 +223,7 @@ fn utf16_reopen_from_menu_edits_graphemes_and_exports_the_unsaved_version() {
         reader.editor.cursor.selection(),
         20..20,
         "光标右移 {:?}",
-        reader.notice
+        reader.notifications.message
     );
 
     find_input(
@@ -236,7 +236,7 @@ fn utf16_reopen_from_menu_edits_graphemes_and_exports_the_unsaved_version() {
         reader.editor.cursor.head,
         16,
         "删除后提示 {:?}，文件长度 {:?}，选区 {:?}",
-        reader.notice,
+        reader.notifications.message,
         reader.documents.display().unwrap().length(),
         reader.editor.cursor.selection()
     );
@@ -330,7 +330,7 @@ fn gb_menu_edits_and_saves_with_the_selected_encoding() {
             reader.editor.cursor.selection(),
             prefix.len() as u64..prefix.len() as u64,
             "{:?}",
-            reader.notice
+            reader.notifications.message
         );
         let new_text = if encoding == TextEncoding::Gbk {
             "海"
@@ -351,7 +351,11 @@ fn gb_menu_edits_and_saves_with_the_selected_encoding() {
             assert!(
                 Instant::now() < deadline,
                 "{}",
-                reader.notice.as_deref().unwrap_or("保存超时")
+                reader
+                    .notifications
+                    .message
+                    .as_deref()
+                    .unwrap_or("保存超时")
             );
             thread::yield_now();
         }

@@ -62,7 +62,7 @@ fn wait_for(ctx: &egui::Context, reader: &mut Reader, condition: impl Fn(&Reader
                 .display()
                 .and_then(Session::view)
                 .map(|v| (v.anchor, v.horizontal_offset)),
-            reader.notice
+            reader.notifications.message
         );
         scroll_frame(ctx, reader, WINDOW, vec![]);
         thread::sleep(Duration::from_millis(1));
@@ -604,7 +604,14 @@ fn oversized_copy_keeps_the_clipboard_and_starts_no_background_read() {
         reader.editor.cursor.place(length, true);
         reader.editor.active = true;
         let output = scroll_frame(&ctx, &mut reader, WINDOW, vec![Event::Copy]);
-        assert!(reader.notice.as_deref().unwrap().contains("64 MiB"));
+        assert!(
+            reader
+                .notifications
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("64 MiB")
+        );
         assert_eq!(reader.editor.cursor.selection(), 0..length);
         assert!(!reader.editor.clipboard_read_pending());
         assert!(
@@ -677,7 +684,11 @@ fn copying_an_unindexed_gb_range_leaves_the_ui_free_and_only_delivers_the_latest
             .iter()
             .any(|c| matches!(c, egui::OutputCommand::CopyText(_)))
     );
-    assert!(reader.notice.is_none(), "{:?}", reader.notice);
+    assert!(
+        reader.notifications.message.is_none(),
+        "{:?}",
+        reader.notifications.message
+    );
 }
 
 #[test]

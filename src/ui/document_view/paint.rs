@@ -77,15 +77,9 @@ impl Reader {
                 text_painter.rect_filled(highlight, 0.0, ui.visuals().selection.bg_fill);
             }
             if let Some(offset) = marked_byte
-                && let Some(index) =
-                    target_character(row, view.rows.get(index + 1).map(|next| next.start), offset)
+                && let Some(column) =
+                    target_column(row, view.rows.get(index + 1).map(|next| next.start), offset)
             {
-                let column: usize = row
-                    .text
-                    .chars()
-                    .take(index)
-                    .map(vast::display_columns)
-                    .sum();
                 let x = origin.x + column as f32 * layout.cell;
                 text_painter.line_segment(
                     [Pos2::new(x, y), Pos2::new(x, y + layout.font_height)],
@@ -140,12 +134,7 @@ fn match_bounds(
         let at = hit.start;
         let end = row.document_offset(WindowOffset(row.text.len()))?.0;
         let column = if (row.start..=end).contains(&at) {
-            let index = target_character(row, None, at)?;
-            row.text
-                .chars()
-                .take(index)
-                .map(vast::display_columns)
-                .sum()
+            target_column(row, None, at)?
         } else {
             row.project_range(&(at..at.checked_add(1)?))?.1.start
         };
@@ -166,8 +155,8 @@ fn match_bounds(
     ))
 }
 
-/// 求精确跳转落在的显示字符。若给定字节位于多字节字符内部，则定位到该字符。
-pub(in crate::ui) fn target_character(
+/// 将跳转或零宽命中的文档字节映射为片段内的显示列，多字节字符内部取该字符起始列。
+pub(in crate::ui) fn target_column(
     row: &Row,
     next_start: Option<u64>,
     target: u64,
@@ -186,18 +175,17 @@ pub(in crate::ui) fn target_character(
     if !(row.start..=right_edge).contains(&target) {
         return None;
     }
-    Some(
-        row.text
-            .char_indices()
-            .map(|(byte, _)| byte)
-            .chain([row.text.len()])
-            .enumerate()
-            .filter_map(|(index, byte)| {
-                row.document_offset(WindowOffset(byte))
-                    .map(|position| (index, position.0))
-            })
-            .take_while(|&(_, offset)| offset <= target)
-            .last()?
-            .0,
-    )
+    let mut column = 0;
+    let mut boundary_column = 0;
+    for (at, glyph) in row.text.char_indices() {
+        column += vast::display_columns(glyph);
+        // 展开制表符的中间空格没有源字节边界，只在整个字符结束后推进定位列。
+        if let Some(end) = row.document_offset(WindowOffset(at + glyph.len_utf8())) {
+            if end.0 > target {
+                break;
+            }
+            boundary_column = column;
+        }
+    }
+    Some(boundary_column)
 }

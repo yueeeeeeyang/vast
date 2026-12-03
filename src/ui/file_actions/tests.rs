@@ -35,7 +35,7 @@ fn opening_in_a_new_window_preserves_the_draft_while_replacing_it_requires_confi
     });
     assert_eq!(launched.as_ref(), Some(&path));
     assert!(!pane.files.has_dialog());
-    assert!(pane.notice.is_none());
+    assert!(pane.notifications.message.is_none());
 
     pane.open_chosen_file(&ctx, OpenTarget::CurrentWindow, Some(path.clone()), |_| {
         panic!("在当前窗格打开文件时不能启动新窗口")
@@ -53,7 +53,7 @@ fn cancelling_the_picker_or_failing_to_launch_keeps_the_current_document() {
     let mut pane = Reader::new(&ctx, Some(file.path().into()));
     for target in [OpenTarget::CurrentWindow, OpenTarget::NewWindow] {
         pane.open_chosen_file(&ctx, target, None, |_| panic!("取消选取后不能启动窗口"));
-        assert!(pane.notice.is_none() && !pane.files.has_dialog());
+        assert!(pane.notifications.message.is_none() && !pane.files.has_dialog());
         assert_eq!(pane.documents.display().unwrap().path(), Some(file.path()));
     }
     let path = Path::new("另一个文档.txt");
@@ -61,7 +61,7 @@ fn cancelling_the_picker_or_failing_to_launch_keeps_the_current_document() {
         Err(std::io::Error::other("启动失败"))
     });
     assert_eq!(
-        pane.notice.as_deref(),
+        pane.notifications.message.as_deref(),
         Some("无法在新窗口打开 另一个文档.txt：启动失败")
     );
     assert_eq!(pane.documents.display().unwrap().path(), Some(file.path()));

@@ -128,7 +128,8 @@ impl Reader {
             OpenTarget::CurrentWindow => self.open(ctx, path),
             OpenTarget::NewWindow => {
                 if let Err(error) = launch_window(&path) {
-                    self.notice = Some(format!("无法在新窗口打开 {}：{error}", path.display()));
+                    self.notifications.message =
+                        Some(format!("无法在新窗口打开 {}：{error}", path.display()));
                 }
             }
         }
@@ -236,7 +237,7 @@ impl Reader {
         } else if session.is_dirty() {
             self.start_save(ctx, None);
         } else if let Some(reason) = session.read_only_reason() {
-            self.notice = Some(format!("Read-only: {reason}"));
+            self.notifications.message = Some(format!("Read-only: {reason}"));
         }
     }
 
@@ -291,7 +292,7 @@ impl Reader {
         if self.files.pending.is_some() {
             self.files.failure = Some(message);
         } else {
-            self.notice = Some(message);
+            self.notifications.message = Some(message);
         }
         self.files.save_before_leaving = false;
         self.files.save_again = false;

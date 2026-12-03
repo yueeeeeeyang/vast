@@ -100,7 +100,7 @@ impl Reader {
             if !self.json.enabled {
                 self.restore_json_source(ui.ctx());
             }
-            self.notice = None;
+            self.notifications.message = None;
             ui.close();
             ui.ctx().request_repaint();
         }
@@ -142,7 +142,7 @@ impl Reader {
     fn json_failed(&mut self, ctx: &egui::Context, error: impl std::fmt::Display) {
         self.restore_json_source(ctx);
         self.json.enabled = false;
-        self.notice = Some(format!("无法格式化 JSON，已显示原文。{error}"));
+        self.notifications.message = Some(format!("无法格式化 JSON，已显示原文。{error}"));
         ctx.request_repaint();
     }
 
