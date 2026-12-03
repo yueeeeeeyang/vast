@@ -93,6 +93,121 @@ fn highlighted(ctx: &egui::Context, reader: &mut Reader, text: &str) -> egui::Fu
 }
 
 #[test]
+fn editing_keeps_highlighted_tokens_on_the_same_and_following_lines_in_every_frame() {
+    use std::sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    let file = tempfile::Builder::new().suffix(".java").tempfile().unwrap();
+    let before = "int count = 42;";
+    let intermediate = "int counte = 42;";
+    let after = "int counter = 42;";
+    let next = "return true; // coast";
+    std::fs::write(file.path(), format!("{before}\n{next}{}", "\n".repeat(7))).unwrap();
+    let gate = Arc::new(RwLock::new(()));
+    let paused = gate.read().unwrap();
+    let worker_gate = Arc::clone(&gate);
+    let edited = Arc::new(AtomicBool::new(false));
+    let pending_view = Arc::clone(&edited);
+    let (delivered, views) = mpsc::channel();
+    // 首次着色先发布结果，再调用通知。让视口线程照常交付编辑后的正文，
+    // 直到检查完首帧才允许着色线程处理下一版，避免靠线程调度碰巧复现。
+    let session = Session::open(file.path().into(), move || match thread::current().name() {
+        Some("vast-highlight") => drop(worker_gate.write().unwrap()),
+        Some("vast-reader") if pending_view.swap(false, Ordering::AcqRel) => {
+            delivered.send(()).unwrap();
+        }
+        _ => {}
+    })
+    .unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, None);
+    reader.show_line_numbers = true;
+    reader.use_session(&ctx, session, true);
+    ready(&ctx, &mut reader);
+    let first = highlighted(&ctx, &mut reader, before);
+    let inks = |head: &egui::epaint::TextShape, tail: &egui::epaint::TextShape| {
+        [
+            color(head, "int"),
+            color(head, "42"),
+            color(tail, "true"),
+            color(tail, "//"),
+        ]
+    };
+    let initial = run(&first, before);
+    let expected = inks(initial, run(&first, next));
+    assert!(expected.iter().all(|&ink| ink != color(initial, "count")));
+
+    let check = |frame: &egui::FullOutput| {
+        let head = frame
+            .shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                egui::Shape::Text(shape)
+                    if [before, intermediate, after].contains(&shape.galley.text()) =>
+                {
+                    Some(shape)
+                }
+                _ => None,
+            })
+            .expect("每一帧都应绘制完整的编辑行");
+        assert_eq!(
+            inks(head, run(frame, next)),
+            expected,
+            "绘制 {:?} 时词元变色",
+            head.galley.text()
+        );
+        head.galley.text() == after && run(frame, next).pos.y > run(&first, next).pos.y
+    };
+
+    click(
+        &ctx,
+        &mut reader,
+        initial.pos + egui::vec2(3.0, 5.0),
+        egui::PointerButton::Primary,
+    );
+    reader.editor.cursor.place("int count".len() as u64, false);
+    let original_columns = reader.dimensions.1;
+    for (input, text, deliveries) in [
+        (egui::Event::Text("e".into()), intermediate, 1),
+        (egui::Event::Text("r".into()), after, 1),
+        (key_event(Key::Enter, Modifiers::NONE), after, 2),
+    ] {
+        // 第十行令行号栏变宽，编辑后的视口和按新列数重排的视口分别触发一次通知。
+        if deliveries == 2 {
+            reader.editor.cursor.place(after.len() as u64, false);
+        }
+        edited.store(true, Ordering::Release);
+        check(&scroll_frame(&ctx, &mut reader, WINDOW, vec![input]));
+        for remaining in (0..deliveries).rev() {
+            views
+                .recv_timeout(Duration::from_secs(5))
+                .expect("编辑后的视口应已交付邮箱");
+            edited.store(remaining > 0, Ordering::Release);
+            check(&scroll_frame(&ctx, &mut reader, WINDOW, vec![]));
+        }
+        assert_eq!(
+            reader
+                .documents
+                .display()
+                .unwrap()
+                .read_text(0..text.len() as u64)
+                .unwrap(),
+            text
+        );
+    }
+    assert!(reader.dimensions.1 < original_columns);
+    drop(paused);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !check(&scroll_frame(&ctx, &mut reader, WINDOW, vec![])) {
+        assert!(Instant::now() < deadline, "未绘制编辑后的高亮正文");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
 fn java_styles_theme_and_plain_text_toggle_preserve_the_display_grid() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Tide.Java");

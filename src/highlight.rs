@@ -293,6 +293,7 @@ struct RequestedPage {
 struct Mailbox {
     request: Option<Arc<Job>>,
     spans: Arc<[SyntaxSpan]>,
+    complete: bool,
     error: Option<String>,
     unchanged_prefix: Option<u64>,
     stop: bool,
@@ -358,6 +359,10 @@ impl HighlightWorker {
             // 直接换文档时旧色全部失效。编辑已撤回请求，只留下经前看边界验证的前缀。
             mailbox.spans = Arc::default();
         }
+        mailbox.complete = pages.is_empty();
+        if mailbox.complete {
+            mailbox.spans = Arc::default();
+        }
         mailbox.error = None;
         mailbox.request = Some(Arc::new(Job { document, pages }));
         self.shared.wake();
@@ -377,6 +382,7 @@ impl HighlightWorker {
             mailbox.spans = Arc::from(&mailbox.spans[..keep]);
         }
         mailbox.request = None;
+        mailbox.complete = false;
         mailbox.error = None;
         mailbox.unchanged_prefix = Some(
             mailbox
@@ -394,6 +400,15 @@ impl HighlightWorker {
             .expect("高亮邮箱锁已损坏")
             .spans
             .clone()
+    }
+
+    /// 已交付全部请求页或扫描已失败。完整结果可能没有任何需要着色的词元。
+    pub(crate) fn is_complete(&self) -> bool {
+        self.shared
+            .mailbox
+            .lock()
+            .expect("高亮邮箱锁已损坏")
+            .complete
     }
 
     /// 读取最新请求的扫描错误。取消或修改目标后旧错误同时清除。
@@ -489,7 +504,7 @@ impl Shared {
             cache.use_snapshot(&job.document, prefix, self.language.lookahead());
             let result = self.color_pages(serial, &job, &mut cache, &mut buffer);
             if let Err(error) = result {
-                self.publish(serial, Arc::default(), Some(error.to_string()));
+                self.publish(serial, Arc::default(), true, Some(error.to_string()));
             }
         }
     }
@@ -498,10 +513,17 @@ impl Shared {
         self.serial.load(Ordering::Acquire) == serial
     }
 
-    fn publish(&self, serial: u64, spans: Arc<[SyntaxSpan]>, error: Option<String>) {
+    fn publish(
+        &self,
+        serial: u64,
+        spans: Arc<[SyntaxSpan]>,
+        complete: bool,
+        error: Option<String>,
+    ) {
         let mut mailbox = self.mailbox.lock().expect("高亮邮箱锁已损坏");
         if self.current(serial) && !mailbox.stop {
             mailbox.spans = spans;
+            mailbox.complete = complete;
             mailbox.error = error;
             drop(mailbox);
             (self.notify)();
@@ -549,7 +571,7 @@ impl Shared {
                 if (recover_long_line || Instant::now() >= next_publish)
                     && ready.iter().any(Option::is_some)
                 {
-                    self.publish(serial, merge_pages(&ready), None);
+                    self.publish(serial, merge_pages(&ready), false, None);
                     next_publish = Instant::now() + PUBLISH_INTERVAL;
                 }
                 if self.language.restarts_at_line_break() {
@@ -632,12 +654,12 @@ impl Shared {
             ready[index] = Some(spans);
             if Instant::now() >= next_publish && !pending.is_empty() {
                 job.document.validate()?;
-                self.publish(serial, merge_pages(&ready), None);
+                self.publish(serial, merge_pages(&ready), false, None);
                 next_publish = Instant::now() + PUBLISH_INTERVAL;
             }
         }
         job.document.validate()?;
-        self.publish(serial, merge_pages(&ready), None);
+        self.publish(serial, merge_pages(&ready), true, None);
         Ok(())
     }
 

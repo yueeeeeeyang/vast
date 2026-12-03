@@ -18,7 +18,7 @@ pub(super) struct CaretStatus {
 
 impl CaretStatus {
     /// 位置按文档版本和字节缓存，滚动或打开浮层时仍显示原来的光标。
-    fn update(&mut self, session: &Session, byte: u64) {
+    pub(super) fn update(&mut self, session: &Session, byte: u64) {
         let key = (session.revision(), byte);
         if self.key != Some(key) {
             *self = Self {
@@ -206,7 +206,8 @@ impl Reader {
             return;
         };
         let format = self.documents.source().and_then(Session::file_format);
-        if format.is_some() {
+        // 阅读模式单独绘制 Markdown，仍可报告原文插入点。
+        if format.is_some() && self.markdown.mode == super::markdown::Mode::Reading {
             self.status.update(session, self.caret_byte());
         }
         let mut strip = status_strip(ui, bar);

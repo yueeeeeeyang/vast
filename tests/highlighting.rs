@@ -260,7 +260,7 @@ fn editing_keeps_only_unchanged_line_colors_in_the_new_view() {
     assert_eq!(previous.rows[3].text, "(甲乙)");
     assert!(colors.iter().any(|span| span.range.contains(&name)));
 
-    // 先只接收正文结果，将新视口早于词法扫描到达的间隙固定下来。
+    // 移除左括号后，前一行的普通名称不能沿用旧函数色。
     settle(&mut session);
     let (current, colors) = session.view_for_paint().unwrap();
     assert_eq!(current.rows[3].text, ";甲乙)");
@@ -278,6 +278,181 @@ fn editing_keeps_only_unchanged_line_colors_in_the_new_view() {
     assert!(session.view_for_paint().unwrap().1.is_empty());
     settle(&mut session);
     assert!(session.view_for_paint().unwrap().1.is_empty());
+}
+
+/// 固定新正文已送到、着色线程仍停在旧版通知的时刻，再交给测试执行后续操作。
+fn with_pending_plain_edit(check: impl FnOnce(&mut Session, std::sync::RwLockReadGuard<'_, ()>)) {
+    use std::sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("Pending.java");
+    let original = "// colored\nreturn true;\n// tail";
+    fs::write(&path, original).unwrap();
+    let gate = Arc::new(RwLock::new(()));
+    let pause = gate.read().unwrap();
+    let worker_gate = gate.clone();
+    let after_edit = Arc::new(AtomicBool::new(false));
+    let notify_edit = after_edit.clone();
+    let (sent, received) = mpsc::channel();
+    let consumer = thread::current();
+    let mut session = Session::open(path, move || {
+        consumer.unpark();
+        match thread::current().name() {
+            Some("vast-highlight") => drop(worker_gate.write().unwrap()),
+            Some("vast-reader") if notify_edit.swap(false, Ordering::AcqRel) => {
+                sent.send(()).unwrap();
+            }
+            _ => {}
+        }
+    })
+    .unwrap();
+    session.navigate(Navigation::Byte(0), 3, 80);
+    assert_colors(
+        &mut session,
+        &[(3, SyntaxKind::Comment), (11, SyntaxKind::Keyword)],
+    );
+    let original_colors = session.view_for_paint().unwrap().1;
+    after_edit.store(true, Ordering::Release);
+    session
+        .replace(0..original.len() as u64, ";\n+\n-")
+        .unwrap();
+    received.recv_timeout(Duration::from_secs(5)).unwrap();
+    session.poll();
+    let (view, colors) = session.view_for_paint().unwrap();
+    assert_eq!(view.rows[0].text, "// colored");
+    assert_eq!(colors, original_colors);
+    assert!(session.is_loading());
+    check(&mut session, pause);
+}
+
+#[test]
+fn an_edit_with_no_colored_tokens_is_delivered_on_completion_or_highlight_disable() {
+    for disable in [false, true] {
+        with_pending_plain_edit(|session, pause| {
+            if disable {
+                session.set_highlight_enabled(false);
+            } else {
+                drop(pause);
+                settle(session);
+            }
+            let (view, colors) = session.view_for_paint().unwrap();
+            assert_eq!(view.rows[0].text, ";");
+            assert!(colors.is_empty());
+            assert!(!session.is_loading());
+        });
+    }
+}
+
+#[test]
+fn an_edited_frame_waits_for_the_last_visible_syntax_page() {
+    use std::sync::{Arc, Once, RwLock, mpsc};
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("Pages.java");
+    let original = "class Original {}";
+    fs::write(&path, original).unwrap();
+    let gate = Arc::new(RwLock::new(()));
+    let worker_gate = gate.clone();
+    let first = Once::new();
+    let (published, reports) = mpsc::channel();
+    let consumer = thread::current();
+    let mut session = Session::open(path, move || {
+        consumer.unpark();
+        if thread::current().name() == Some("vast-highlight") {
+            drop(worker_gate.write().unwrap());
+            first.call_once(|| published.send(()).unwrap());
+        }
+    })
+    .unwrap();
+    session.navigate(Navigation::Byte(0), 3, 80);
+    settle(&mut session);
+    session.request_highlight(3);
+    reports.recv_timeout(Duration::from_secs(5)).unwrap();
+    let original_colors = session.view_for_paint().unwrap().1;
+    assert!(
+        original_colors
+            .iter()
+            .any(|s| s.range.contains(&0) && s.kind == SyntaxKind::Keyword)
+    );
+
+    // 窄视口内的首、末行分属不同页；注释跨过巨行，最后一页也要变为注释色。
+    let edited = format!("/* changed\n{}\nreturn true;", " ".repeat(8192));
+    let last = edited.find("return").unwrap() as u64;
+    let pause = gate.read().unwrap();
+    session.replace(0..original.len() as u64, &edited).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        session.poll();
+        let partial = session.highlight_spans();
+        if partial
+            .iter()
+            .any(|s| s.range.contains(&0) && s.kind == SyntaxKind::Comment)
+        {
+            assert!(partial.iter().all(|s| !s.range.contains(&last)));
+            break;
+        }
+        assert!(Instant::now() < deadline, "未取得首个可见页的配色");
+        thread::park_timeout(Duration::from_millis(10));
+    }
+    session.poll();
+    let (shown, colors) = session.view_for_paint().unwrap();
+    assert_eq!(shown.rows[0].text, original);
+    assert_eq!(colors, original_colors);
+    assert!(session.is_loading());
+
+    drop(pause);
+    settle(&mut session);
+    let (shown, colors) = session.view_for_paint().unwrap();
+    assert_eq!(shown.rows[0].text, "/* changed");
+    assert_eq!(shown.rows[2].text, "return true;");
+    for position in [0, last] {
+        assert!(
+            colors
+                .iter()
+                .any(|s| s.range.contains(&position) && s.kind == SyntaxKind::Comment)
+        );
+    }
+}
+
+#[test]
+fn navigation_and_undo_supersede_a_view_waiting_for_syntax() {
+    for undo in [false, true] {
+        with_pending_plain_edit(|session, pause| {
+            let expected = if undo {
+                assert!(session.undo().unwrap().is_some());
+                "// colored"
+            } else {
+                session.navigate(Navigation::ScrollToLine(3), 1, 80);
+                "-"
+            };
+            drop(pause);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                session.poll();
+                let (view, colors) = session.view_for_paint().unwrap();
+                assert_ne!(view.rows[0].text, ";", "已经被取代的编辑不能重新显示");
+                if !session.is_loading() {
+                    assert_eq!(view.rows[0].text, expected);
+                    if undo {
+                        assert!(
+                            colors
+                                .iter()
+                                .any(|s| s.range.contains(&3) && s.kind == SyntaxKind::Comment)
+                        );
+                    } else {
+                        assert!(colors.is_empty());
+                    }
+                    break;
+                }
+                assert!(Instant::now() < deadline, "最新视口未交付");
+                thread::park_timeout(Duration::from_millis(10));
+            }
+        });
+    }
 }
 
 #[test]

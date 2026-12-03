@@ -5,6 +5,7 @@ use std::sync::Arc;
 use super::Session;
 use crate::{
     Row, SyntaxSpan,
+    document::Document,
     highlight::{HighlightWorker, SyntaxLanguage},
 };
 
@@ -30,6 +31,26 @@ impl Highlighting {
         self.requested_rows = None;
         self.start_error = None;
     }
+
+    /// 为指定版本的可见行发起请求。新视口交付时也走同一页预算与错误处理。
+    pub(super) fn request(&mut self, document: Arc<Document>, rows: &[Row]) {
+        if self.requested_rows == Some(rows.len()) || self.start_error.is_some() {
+            return;
+        }
+        let ranges = rows
+            .iter()
+            .map(Row::visible_document_range)
+            .filter(|range| !range.is_empty())
+            .collect();
+        self.requested_rows = Some(rows.len());
+        if let Err(error) = self.worker.request(document, ranges) {
+            self.start_error = Some(error.to_string());
+        }
+    }
+
+    pub(super) fn is_complete(&self) -> bool {
+        self.start_error.is_some() || self.worker.is_complete()
+    }
 }
 
 impl Session {
@@ -53,9 +74,10 @@ impl Session {
         self.highlight_requested = enabled;
         if !enabled {
             self.highlight = None;
-            if let Some((_, spans)) = &mut self.previous_edit_view {
-                *spans = Arc::default();
+            if let Some(frame) = &mut self.edit_frame {
+                frame.colors = Arc::default();
             }
+            self.finish_edit_view();
         } else if self.highlight.is_none()
             && let Some(language) = self.highlight_language
         {
@@ -75,28 +97,14 @@ impl Session {
 
     /// 仅在可见片段变更后发布请求。各行分别提供文档范围，横向裁切和超长行之间的空隙不占用结果缓存。
     pub fn request_highlight(&mut self, visible_rows: usize) {
-        let Some(highlight) = self.highlight.as_ref() else {
-            return;
-        };
-        let Some(view) = self.view.as_ref() else {
-            return;
-        };
-        let count = visible_rows.min(view.rows.len());
-        if highlight.requested_rows == Some(count) || highlight.start_error.is_some() {
+        if self.highlight.is_none() {
             return;
         }
         let Some(document) = self.current_document().cloned() else {
             return;
         };
-        let ranges = view.rows[..count]
-            .iter()
-            .map(Row::visible_document_range)
-            .filter(|range| !range.is_empty())
-            .collect();
-        let highlight = self.highlight.as_mut().expect("当前会话已启用高亮");
-        highlight.requested_rows = Some(count);
-        if let Err(error) = highlight.worker.request(document, ranges) {
-            highlight.start_error = Some(error.to_string());
+        if let (Some(highlight), Some(view)) = (&mut self.highlight, &self.view) {
+            highlight.request(document, &view.rows[..visible_rows.min(view.rows.len())]);
         }
     }
 

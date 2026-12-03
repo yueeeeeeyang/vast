@@ -234,6 +234,10 @@ impl Reader {
         if current_view {
             self.editor.painted_cursor = self.editor.cursor.clone();
         }
+        // 键盘输入可能在本帧末尾发布新版本。状态栏跟随已绘制的光标，保留旧正文时也保留其行列。
+        if self.is_active && (current_view || session.view_for_paint().is_none()) {
+            self.status.update(session, self.caret_byte());
+        }
         let feedback = self.paint_document_rows(
             ui,
             &layout,

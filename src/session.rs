@@ -249,6 +249,14 @@ struct Shared {
     notify: Arc<dyn Fn() + Send + Sync>,
 }
 
+/// 旧正文只搭配其原有配色显示；新视口先到时，在这里等同一编辑请求的可见页全部完成。
+struct EditFrame {
+    previous: View,
+    colors: Arc<[crate::SyntaxSpan]>,
+    serial: u64,
+    pending: Option<View>,
+}
+
 /// 每次打开独立会话并持有自己的工作线程。切换文件时旧结果只会送回旧会话。
 pub struct Session {
     path: Option<PathBuf>,
@@ -260,7 +268,7 @@ pub struct Session {
     serial: u64,
     loading: bool,
     view: Option<View>,
-    previous_edit_view: Option<(View, Arc<[crate::SyntaxSpan]>)>,
+    edit_frame: Option<EditFrame>,
     error: Option<String>,
     drag_preview: Option<DragPreview>,
     vertical_scroll_target: Option<Navigation>,
@@ -361,7 +369,7 @@ impl Session {
             serial: 0,
             loading: true,
             view: None,
-            previous_edit_view: None,
+            edit_frame: None,
             error: None,
             drag_preview: None,
             vertical_scroll_target: None,
@@ -405,7 +413,15 @@ impl Session {
             return;
         }
         self.dimensions = (rows, columns);
-        self.serial += 1;
+        let next_serial = self.serial + 1;
+        if let Some(frame) = &mut self.edit_frame {
+            frame.pending = None;
+            // 行号变宽或窗口重排会刷新同一次编辑。真正的导航才优先交付新位置。
+            if action == Navigation::Refresh && frame.serial == self.serial {
+                frame.serial = next_serial;
+            }
+        }
+        self.serial = next_serial;
         self.drag_preview = match action {
             Navigation::ScrollToByte(_) | Navigation::ScrollToLine(_) => {
                 self.vertical_scroll_target = Some(action);
@@ -470,7 +486,7 @@ impl Session {
         if self.shared.failure.get().is_some() {
             self.loading = false;
             self.view = None;
-            self.previous_edit_view = None;
+            self.edit_frame = None;
             self.vertical_scroll_target = None;
             self.search.cancel();
             self.highlight = None;
@@ -504,7 +520,6 @@ impl Session {
             if let Some(drag) = &mut self.drag_preview {
                 drag.first_serial = serial;
             }
-            self.previous_edit_view = None;
             match result {
                 Ok(view) => {
                     self.loading = serial != self.serial || view.horizontal_pending;
@@ -512,18 +527,31 @@ impl Session {
                     if view.rows.iter().any(|row| !row.invalid.is_empty()) {
                         self.shared.index.mark_invalid_encoding();
                     }
-                    self.view = Some(view);
                     if let Some(highlight) = &mut self.highlight {
                         highlight.requested_rows = None;
                     }
+                    if let Some(frame) = &mut self.edit_frame
+                        && frame.serial == serial
+                        && !frame.colors.is_empty()
+                        && let Some(highlight) = &mut self.highlight
+                    {
+                        let document = self.edited_document.as_ref().expect("编辑视口已有快照");
+                        highlight.request(document.clone(), &view.rows);
+                        frame.pending = Some(view);
+                    } else {
+                        self.edit_frame = None;
+                        self.view = Some(view);
+                    }
                 }
                 Err(error) => {
+                    self.edit_frame = None;
                     self.loading = false;
                     self.error = Some(error.to_string());
                     self.vertical_scroll_target = None;
                 }
             }
         }
+        self.finish_edit_view();
         // 同一只读会话中，同一字节锚点的行号恒定。切换位置后旧补丁自然失效。
         if self.edited_document.is_none()
             && let Some((anchor, number)) = resolved_line
@@ -532,6 +560,19 @@ impl Session {
         {
             view.first_line_number = Some(number);
             view.estimated_first_line_number = None;
+        }
+    }
+
+    /// 一次切换正文和配色。无词元、关闭高亮或着色出错时都能继续显示新版正文。
+    fn finish_edit_view(&mut self) {
+        if let Some(frame) = self.edit_frame.take_if(|frame| {
+            frame.pending.is_some()
+                && self
+                    .highlight
+                    .as_ref()
+                    .is_none_or(highlighting::Highlighting::is_complete)
+        }) {
+            self.view = frame.pending;
         }
     }
 
@@ -558,9 +599,9 @@ impl Session {
         if let Some(view) = &self.view {
             return Some((view, self.highlight_spans()));
         }
-        self.previous_edit_view
+        self.edit_frame
             .as_ref()
-            .map(|(view, spans)| (view, spans.clone()))
+            .map(|frame| (&frame.previous, frame.colors.clone()))
     }
     /// 返回去除 BOM 的正文长度，打开完成前为空。
     pub fn length(&self) -> Option<u64> {
@@ -666,7 +707,7 @@ impl Session {
     }
     /// 当前最新请求是否仍在处理。
     pub fn is_loading(&self) -> bool {
-        self.loading
+        self.loading || self.edit_frame.is_some()
     }
     /// 累计视口缺页读取的字节数。行索引维护独立的顺序读取进度。
     pub fn viewport_bytes_read(&self) -> u64 {

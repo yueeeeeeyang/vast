@@ -1,5 +1,5 @@
 //! 小文件的编辑事务、保存基线及快照发布。导航和搜索始终读取已发布的版本。
-use super::{Mailbox, Navigation, Request, Session};
+use super::{EditFrame, Mailbox, Navigation, Request, Session};
 use crate::{
     FileFormat,
     document::{Document, PageCache, SCALAR_LOOKAHEAD},
@@ -321,16 +321,28 @@ impl Session {
         ));
         self.shared.editing.store(true, Ordering::Release);
         self.search.cancel();
+        self.serial += 1;
         if let Some(previous) = self.view.take() {
             self.edit_anchor = previous.anchor;
-            self.previous_edit_view = Some((previous, self.highlight_spans()));
+            self.edit_frame = Some(EditFrame {
+                previous,
+                colors: self.highlight_spans(),
+                serial: self.serial,
+                pending: None,
+            });
+        } else if let Some(frame) = &mut self.edit_frame {
+            // 连续输入时保留实际显示过的正文，未完成配色的中间版本不参与下一帧。
+            frame.serial = self.serial;
+            frame.pending = None;
         }
         if let Some(highlight) = &mut self.highlight {
             let unchanged_lines_end = self
-                .previous_edit_view
+                .edit_frame
                 .as_ref()
-                .and_then(|(view, _)| {
-                    view.rows
+                .and_then(|frame| {
+                    frame
+                        .previous
+                        .rows
                         .iter()
                         .find_map(|row| row.known_line_at(edit_start))
                 })
@@ -343,7 +355,6 @@ impl Session {
         self.edited_document = Some(document.clone());
         self.loading = true;
         self.error = None;
-        self.serial += 1;
         let (rows, columns) = self.dimensions;
         let mut request = Request::new(self.serial, rows, columns, self.word_wrap);
         request.push(Navigation::ScrollToByte(self.edit_anchor));

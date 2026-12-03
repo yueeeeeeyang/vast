@@ -2,12 +2,15 @@ use super::*;
 
 /// 只检查底部实际绘制的文字及位置，避免将正文中相同的字符串误作状态。
 fn drawn_fields(ctx: &egui::Context, reader: &mut Reader, size: Vec2) -> Vec<(String, Rect, bool)> {
-    let output = scroll_frame(ctx, reader, size, vec![]);
+    frame_fields(&scroll_frame(ctx, reader, size, vec![]), size)
+}
+
+fn frame_fields(output: &egui::FullOutput, size: Vec2) -> Vec<(String, Rect, bool)> {
     let mut items: Vec<_> = output
         .shapes
-        .into_iter()
+        .iter()
         .filter_map(|item| {
-            let egui::Shape::Text(text) = item.shape else {
+            let egui::Shape::Text(text) = &item.shape else {
                 return None;
             };
             let rect = text.galley.rect.translate(text.pos.to_vec2());
@@ -18,6 +21,145 @@ fn drawn_fields(ctx: &egui::Context, reader: &mut Reader, size: Vec2) -> Vec<(St
         .collect();
     items.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
     items
+}
+
+fn check_status_while_typing(suffix: &str) {
+    use std::sync::{
+        Arc, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let file = tempfile::Builder::new().suffix(suffix).tempfile().unwrap();
+    std::fs::write(file.path(), "// heading\nint n").unwrap();
+    let gate = Arc::new(RwLock::new(()));
+    let paused = gate.read().unwrap();
+    let worker_gate = Arc::clone(&gate);
+    let views = Arc::new(AtomicUsize::new(0));
+    let delivered = Arc::clone(&views);
+    // Java 首次着色发布后暂停后台分析，普通文本始终只等视口。两者都在视口交付后再检查一帧。
+    let session = Session::open(file.path().into(), move || match thread::current().name() {
+        Some("vast-highlight") => drop(worker_gate.write().unwrap()),
+        Some("vast-reader") => {
+            delivered.fetch_add(1, Ordering::Release);
+        }
+        _ => {}
+    })
+    .unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, None);
+    reader.use_session(&ctx, session, true);
+    ready(&ctx, &mut reader);
+    let size = ctx.content_rect().size();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    if suffix == ".java" {
+        while reader
+            .documents
+            .display()
+            .unwrap()
+            .highlight_spans()
+            .is_empty()
+        {
+            scroll_frame(&ctx, &mut reader, size, vec![]);
+            assert!(Instant::now() < deadline, "等待初始着色超时");
+            thread::yield_now();
+        }
+    }
+    let (_, line) = painted_text(&ctx, &mut reader)
+        .into_iter()
+        .find(|(text, _)| text == "int n")
+        .unwrap();
+    click(
+        &ctx,
+        &mut reader,
+        line + egui::vec2(80.0, 0.0),
+        egui::PointerButton::Primary,
+    );
+    let initial = scroll_frame(&ctx, &mut reader, size, vec![]);
+    let original_fields = frame_fields(&initial, size);
+    let check = |frame: &egui::FullOutput| {
+        let body = frame
+            .shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                egui::Shape::Text(shape) if shape.galley.text().starts_with("int n") => {
+                    Some(shape.galley.text())
+                }
+                _ => None,
+            })
+            .expect("应绘制光标所在的第二行");
+        let fields = frame_fields(frame, size);
+        let position = &fields.last().unwrap().0;
+        assert_eq!(
+            position,
+            &format!("Ln2 Col{}", body.len() + 1),
+            "正文仍绘制 {body:?} 时的光标位置"
+        );
+        assert_eq!(
+            &fields[1..4],
+            &original_fields[1..4],
+            "等宽列号变化不应挪动模式、编码或行尾字段"
+        );
+        body == "int nxy"
+    };
+    check(&initial);
+    for input in ["x", "y"] {
+        let previous = views.load(Ordering::Acquire);
+        check(&scroll_frame(
+            &ctx,
+            &mut reader,
+            size,
+            vec![egui::Event::Text(input.into())],
+        ));
+        while views.load(Ordering::Acquire) == previous {
+            assert!(Instant::now() < deadline, "等待编辑后视口超时");
+            thread::sleep(Duration::from_millis(1));
+        }
+        check(&scroll_frame(&ctx, &mut reader, size, vec![]));
+    }
+    drop(paused);
+    while !check(&scroll_frame(&ctx, &mut reader, size, vec![])) {
+        assert!(Instant::now() < deadline, "未绘制最后一次输入");
+        thread::sleep(Duration::from_millis(1));
+    }
+    // 状态刚显示第二行，在同一帧点击第一行末并提交全宽汉字。
+    let (_, line) = painted_text(&ctx, &mut reader)
+        .into_iter()
+        .find(|(text, _)| text == "// heading")
+        .unwrap();
+    let pos = line + egui::vec2(80.0, 0.0);
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let frame = scroll_frame(
+        &ctx,
+        &mut reader,
+        size,
+        vec![
+            egui::Event::PointerMoved(pos),
+            button(true),
+            button(false),
+            egui::Event::Ime(egui::ImeEvent::Commit("中".into())),
+        ],
+    );
+    assert_eq!(frame_fields(&frame, size).last().unwrap().0, "Ln1 Col11");
+    ready(&ctx, &mut reader);
+    assert_eq!(
+        drawn_fields(&ctx, &mut reader, size).last().unwrap().0,
+        "Ln1 Col13"
+    );
+}
+
+#[test]
+fn status_follows_the_painted_caret_while_typing_plain_text() {
+    check_status_while_typing(".txt");
+}
+
+#[test]
+fn status_follows_the_painted_caret_while_edit_highlighting_is_pending() {
+    check_status_while_typing(".java");
 }
 
 fn fields(ctx: &egui::Context, reader: &mut Reader) -> Vec<String> {
