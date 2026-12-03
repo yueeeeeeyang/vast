@@ -3,8 +3,15 @@ use egui::{Event, ImeEvent};
 use std::{fs, path::Path};
 
 fn opened(contents: &[u8]) -> (tempfile::TempDir, PathBuf, egui::Context, Reader) {
+    opened_named("正文.txt", contents)
+}
+
+pub(super) fn opened_named(
+    name: &str,
+    contents: &[u8],
+) -> (tempfile::TempDir, PathBuf, egui::Context, Reader) {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("正文.txt");
+    let path = directory.path().join(name);
     fs::write(&path, contents).unwrap();
     let ctx = egui::Context::default();
     let mut reader = Reader::default();
@@ -13,7 +20,7 @@ fn opened(contents: &[u8]) -> (tempfile::TempDir, PathBuf, egui::Context, Reader
     (directory, path, ctx, reader)
 }
 
-fn contents(reader: &Reader) -> String {
+pub(super) fn contents(reader: &Reader) -> String {
     let session = reader.documents.display().unwrap();
     session.read_text(0..session.length().unwrap()).unwrap()
 }

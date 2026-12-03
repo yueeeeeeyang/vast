@@ -1,5 +1,7 @@
 //! 小文件使用共享 UTF-8 文本树。每个版本保留自己的树根，未修改的正文可跨版本复用。
+mod batch;
 mod gb_bytes;
+mod line_commands;
 
 use std::{
     collections::VecDeque,
@@ -270,6 +272,10 @@ impl EditSnapshot {
 struct HistoryStep {
     before: EditSnapshot,
     after: EditSnapshot,
+    change: HistoryChange,
+}
+
+struct HistoryChange {
     edit_start: u64,
     previous_caret: u64,
     next_caret: u64,
@@ -295,71 +301,8 @@ impl EditHistory {
         }
     }
 
-    /// 完成所有区间与容量检查才发布新树根，拒绝的粘贴保留原版本、撤销和重做历史。
-    pub(crate) fn replace(&mut self, range: Range<u64>, text: &str) -> io::Result<u64> {
-        let before = &self.current;
-        if range.start > range.end || range.end > before.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Edit range is outside the document",
-            ));
-        }
-        let start = before.char_index(range.start)?;
-        let end = before.char_index(range.end)?;
-        if before.char_offset(start) != range.start || before.char_offset(end) != range.end {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "The edit would split an encoded character",
-            ));
-        }
-        let previous = before.text.slice(start..end);
-        if previous == text {
-            // 相同文本可能有更短的规范写法。空操作保留原字节，同时保留正确的末端光标。
-            return Ok(range.end);
-        }
-        let removed = range.end - range.start;
-        let capacity =
-            EDIT_LIMIT_BYTES - u64::from(before.has_bom) * before.encoding.bom().len() as u64;
-        let available = capacity - (before.len() - removed);
-        let limit_error = || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "This edit would exceed the 64 MiB limit. The document is unchanged.",
-            )
-        };
-        // 一个源字节至多表示四个 UTF-8 字节，先排除明显超限的输入，避免按任意大小的粘贴分配。
-        if (text.len() as u64).div_ceil(4) > available {
-            return Err(limit_error());
-        }
-        let mut encoded = Vec::new();
-        let inserted = if before.encoding.is_gb() {
-            before.encoding.try_encode_into(text, &mut encoded)?;
-            encoded.len() as u64
-        } else {
-            before.encoding.try_encoded_len(text)?
-        };
-        if inserted > available {
-            return Err(limit_error());
-        }
-        let caret = range.start + inserted;
-        let mut after = before.clone();
-        if before.encoding.is_gb() {
-            after.gb = before.gb.replace(
-                range.start as usize..range.end as usize,
-                &encoded,
-                before.encoding,
-            );
-        }
-        for chunk in previous.chunks() {
-            let (lf, cr) = newline_bytes(chunk);
-            after.lf_bytes -= lf;
-            after.cr_bytes -= cr;
-        }
-        let (lf, cr) = newline_bytes(text);
-        after.lf_bytes += lf;
-        after.cr_bytes += cr;
-        after.text.remove(start..end);
-        after.text.insert(start, text);
+    /// 所有字节、编码及容量检查通过后才替换树根，单次输入和多行操作共用撤销预算。
+    fn commit(&mut self, mut after: EditSnapshot, change: HistoryChange) {
         after.revision = self.next_revision;
         self.next_revision += 1;
         while self.steps.len() > self.applied {
@@ -367,23 +310,14 @@ impl EditHistory {
                 .steps
                 .pop_back()
                 .expect("存在待移除的重做步骤")
+                .change
                 .changed_bytes;
         }
-        // GB 编辑还留存原始字节以保留别名，与 UTF-8 文本一起计入历史预算。
-        let changed_bytes = previous.len_bytes() as u64
-            + text.len() as u64
-            + if before.encoding.is_gb() {
-                removed + inserted
-            } else {
-                0
-            };
+        let changed_bytes = change.changed_bytes;
         self.steps.push_back(HistoryStep {
-            before: before.clone(),
+            before: self.current.clone(),
             after: after.clone(),
-            edit_start: range.start,
-            previous_caret: range.end,
-            next_caret: caret,
-            changed_bytes,
+            change,
         });
         self.retained_bytes += changed_bytes;
         // 即使一次替换占满预算，也保留最近一步，允许撤销整篇删除或粘贴。
@@ -394,11 +328,11 @@ impl EditHistory {
                 .steps
                 .pop_front()
                 .expect("保留了多个撤销步骤")
+                .change
                 .changed_bytes;
         }
         self.applied = self.steps.len();
         self.current = after;
-        Ok(caret)
     }
 
     /// 返回受影响范围的起点和恢复后的光标，用于局部失效和光标复位。
@@ -406,20 +340,30 @@ impl EditHistory {
         self.applied = self.applied.checked_sub(1)?;
         let step = &self.steps[self.applied];
         self.current = step.before.clone();
-        Some(step.edit_start..step.previous_caret)
+        Some(step.change.edit_start..step.change.previous_caret)
     }
 
     pub(crate) fn redo(&mut self) -> Option<Range<u64>> {
         let step = self.steps.get(self.applied)?;
         self.applied += 1;
         self.current = step.after.clone();
-        Some(step.edit_start..step.next_caret)
+        Some(step.change.edit_start..step.change.next_caret)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl EditHistory {
+        fn replace(&mut self, range: Range<u64>, text: &str) -> io::Result<u64> {
+            let end = range.end;
+            let edit = self.current.prepare_ranges([Ok((range, text))], end, end)?;
+            let caret = edit.positions.1;
+            edit.commit(self);
+            Ok(caret)
+        }
+    }
 
     #[test]
     fn edit_rejects_partial_characters_and_preserves_redo_on_no_change_or_failure() {

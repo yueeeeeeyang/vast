@@ -113,6 +113,21 @@ impl Reader {
             return;
         };
         let length = session.length();
+        let editor_id = ui.id().with("正文");
+        // 正文首次接收键盘时，egui 的焦点锁要下一帧才生效；这一帧的 Tab 也应交给缩进。
+        if self.is_active
+            && ui.is_enabled()
+            && self.find.is_none()
+            && session.is_editable()
+            && ui.input(|input| input.key_pressed(egui::Key::Tab))
+            && !egui::Popup::is_any_open(ui.ctx())
+        {
+            ui.memory_mut(|memory| {
+                if memory.focused().is_none_or(|id| id == editor_id) {
+                    memory.move_focus(egui::FocusDirection::None);
+                }
+            });
+        }
         let (layout, viewport) = DocumentLayout::allocate(ui, session, self.show_line_numbers);
         let editor_hovered = scrollbar::pane_hovered(ui, layout.bounds);
         let anchor = session.view().map_or(0, |view| view.anchor);
@@ -136,11 +151,7 @@ impl Reader {
         let Some(session) = self.documents.display() else {
             return;
         };
-        let pane = ui.interact(
-            layout.text_rect,
-            ui.id().with("正文"),
-            Sense::click_and_drag(),
-        );
+        let pane = ui.interact(layout.text_rect, editor_id, Sense::click_and_drag());
         let [horizontal_track, vertical_track] = scrollbar::tracks(layout.text_rect);
         let position = scrollbar::VerticalPosition::for_viewport(
             session,

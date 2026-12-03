@@ -186,7 +186,7 @@ impl GbBytes {
             })
     }
 
-    fn append_range(&self, range: Range<usize>, output: &mut Vec<u8>) {
+    pub(super) fn append_range(&self, range: Range<usize>, output: &mut Vec<u8>) {
         for part in self.slices(range) {
             output.extend_from_slice(part);
         }

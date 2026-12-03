@@ -98,6 +98,7 @@ impl Editor {
                             ..
                         } => {
                             (modifiers.command && matches!(key, Key::A | Key::Z | Key::Y))
+                                || is_comment_shortcut(*key, *modifiers)
                                 || (!modifiers.command
                                     && matches!(
                                         key,
@@ -132,7 +133,7 @@ impl Editor {
                         | Event::Text(_)
                         | Event::Ime(ImeEvent::Commit(_))
                         | Event::Key {
-                            key: Key::Backspace | Key::Delete | Key::Enter | Key::Tab,
+                            key: Key::Backspace | Key::Delete | Key::Enter | Key::Tab | Key::Slash,
                             ..
                         }
                 )
@@ -268,10 +269,20 @@ impl Editor {
                     }
                     Key::Enter if !modifiers.command => {
                         let newline = self.cursor.newline(session)?;
-                        self.replace(session, newline)?;
+                        self.replace(session, &newline)?;
                     }
-                    Key::Tab if !modifiers.command && !modifiers.shift => {
-                        self.replace(session, "\t")?
+                    Key::Tab if !modifiers.command && !modifiers.alt && !modifiers.ctrl => {
+                        let (anchor, head) = session.indent_lines(
+                            self.cursor.anchor,
+                            self.cursor.head,
+                            modifiers.shift,
+                        )?;
+                        self.set_edited_selection(session, anchor, head)?;
+                    }
+                    key if is_comment_shortcut(key, modifiers) => {
+                        let (anchor, head) =
+                            session.toggle_line_comment(self.cursor.anchor, self.cursor.head)?;
+                        self.set_edited_selection(session, anchor, head)?;
                     }
                     Key::Escape => self.cursor.place(self.cursor.head, false),
                     _ => {
@@ -294,6 +305,21 @@ impl Editor {
             _ => {}
         }
         Ok(())
+    }
+
+    /// 批量编辑保留选取方向，字符拼接产生新字素时仍将端点吸附到合法边界。
+    fn set_edited_selection(
+        &mut self,
+        session: &Session,
+        anchor: u64,
+        head: u64,
+    ) -> io::Result<()> {
+        if anchor == head {
+            self.cursor.after_edit(session, head)
+        } else {
+            self.cursor.place_at(session, anchor, false)?;
+            self.cursor.place_at(session, head, true)
+        }
     }
 
     fn replace(&mut self, session: &mut Session, value: &str) -> io::Result<()> {
@@ -356,4 +382,9 @@ impl Editor {
         }
         true
     }
+}
+
+fn is_comment_shortcut(key: Key, modifiers: egui::Modifiers) -> bool {
+    // egui 已按键盘布局解析斜杠；部分布局输入该字符本身就需要 Shift。
+    key == Key::Slash && modifiers.command && !modifiers.alt
 }

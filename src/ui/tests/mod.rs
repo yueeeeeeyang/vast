@@ -1,3 +1,4 @@
+mod code_editing;
 mod dialogs;
 mod editing;
 mod gutter;

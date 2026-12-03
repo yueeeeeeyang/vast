@@ -367,30 +367,41 @@ impl Session {
 
     /// 将字节选区原子替换成 UTF-8 文本，返回插入后光标。失败时保留原文和历史。
     pub fn replace(&mut self, range: Range<u64>, text: &str) -> io::Result<u64> {
-        // 首次发布与磁盘读取失败共用邮箱锁，避免旧任务在切换后关闭已经可编辑的会话。
+        let end = range.end;
+        self.replace_ranges([Ok((range, text))], end, end)
+            .map(|(_, head)| head)
+    }
+
+    /// 在当前版本一次提交按旧字节升序、不重叠的替换，返回保持方向的新选区端点。
+    /// 非空选区起点贴在插入文字左侧，其他端点随正文右移；区间无效、编码失败或超限时保留原版本和历史。
+    pub(crate) fn replace_ranges<'a>(
+        &mut self,
+        edits: impl IntoIterator<Item = io::Result<(Range<u64>, &'a str)>>,
+        anchor: u64,
+        head: u64,
+    ) -> io::Result<(u64, u64)> {
+        if let Some(message) = self.shared.failure.get() {
+            return Err(message.as_io_error());
+        }
+        let edit = self.current_text()?.prepare_ranges(edits, anchor, head)?;
+        let positions = edit.positions;
+        // 多行扫描和构建新树根不占用邮箱，发布前再与磁盘读取线程串行确认首个可编辑版本。
         let shared = self.shared.clone();
         let mut mailbox = shared.mailbox.lock().expect("请求邮箱已损坏");
         if let Some(message) = self.shared.failure.get() {
             return Err(message.as_io_error());
         }
         if self.edited_document.is_none() {
-            let snapshot = self.edit_snapshot()?;
             self.save_source()?.validate()?;
-            if self.history.is_none() {
-                self.history = Some(EditHistory::new(snapshot));
-            }
         }
-        let revision = self.revision();
-        let edit_start = range.start;
-        let caret = self
-            .history
-            .as_mut()
-            .expect("编辑前已取得文本快照")
-            .replace(range, text)?;
-        if self.revision() != revision {
+        if self.history.is_none() {
+            self.history = Some(EditHistory::new(self.edit_snapshot()?));
+        }
+        let history = self.history.as_mut().expect("已建立编辑历史");
+        if let Some(edit_start) = edit.commit(history) {
             self.publish_edit(&mut mailbox, edit_start);
         }
-        Ok(caret)
+        Ok(positions)
     }
 
     /// 恢复上一个版本和操作前位置；没有可撤销步骤时返回空值。

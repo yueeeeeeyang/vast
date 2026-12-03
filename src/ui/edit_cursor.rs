@@ -169,16 +169,9 @@ impl Cursor {
         }
     }
 
-    /// 新行沿用替换起点所在行的行尾；最后一行取前一行的行尾，没有样本时使用 LF。
-    pub(super) fn newline(&self, doc: &Session) -> io::Result<&'static str> {
-        let line = Line::containing(doc, self.selection().start)?;
-        if let Some(ending) = line.ending {
-            Ok(ending)
-        } else if line.start > 0 {
-            ending_before(doc, line.start)
-        } else {
-            Ok("\n")
-        }
+    /// 行尾和继承的缩进一起交给输入事务，使一次撤销能还原整次回车。
+    pub(super) fn newline(&self, doc: &Session) -> io::Result<String> {
+        doc.edit_snapshot()?.indented_newline(self.selection())
     }
 }
 
@@ -257,7 +250,6 @@ struct Line {
     count: u64,
     start: u64,
     end: u64,
-    ending: Option<&'static str>,
 }
 
 impl Line {
@@ -269,44 +261,19 @@ impl Line {
 
     fn by_number(doc: &Session, number: u64, count: u64) -> io::Result<Self> {
         let start = doc.line_start(number)?.ok_or_else(not_ready)?;
-        let (end, ending) = if number < count {
+        let snapshot = doc.edit_snapshot()?;
+        let end = if let Some(ending) = snapshot.line_ending(number)? {
             let next = doc.line_start(number + 1)?.ok_or_else(not_ready)?;
-            let ending = ending_before(doc, next)?;
-            (
-                next - doc.edit_snapshot()?.encoding().try_encoded_len(ending)?,
-                Some(ending),
-            )
+            next - snapshot.encoding().try_encoded_len(ending)?
         } else {
-            (length(doc)?, None)
+            snapshot.len()
         };
         Ok(Self {
             number,
             count,
             start,
             end,
-            ending,
         })
-    }
-}
-
-fn ending_before(doc: &Session, next: u64) -> io::Result<&'static str> {
-    let snapshot = doc.edit_snapshot()?;
-    let end = snapshot.utf8_offset(next)?;
-    let preceding = |distance| -> io::Result<Option<u8>> {
-        let Some(at) = end.checked_sub(distance) else {
-            return Ok(None);
-        };
-        let (chunk, base) = snapshot.utf8_chunk(at)?;
-        Ok(Some(chunk.as_bytes()[(at - base) as usize]))
-    };
-    match (preceding(2)?, preceding(1)?) {
-        (Some(b'\r'), Some(b'\n')) => Ok("\r\n"),
-        (_, Some(b'\n')) => Ok("\n"),
-        (_, Some(b'\r')) => Ok("\r"),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "The indexed line is missing its preceding line break.",
-        )),
     }
 }
 
@@ -500,7 +467,7 @@ mod tests {
         let (_file, doc) = open(text);
         let mut cursor = Cursor::default();
         cursor.place(4, false);
-        assert_eq!(cursor.newline(&doc).unwrap(), "\r\n");
+        assert_eq!(cursor.newline(&doc).unwrap(), "\r\n    ");
         cursor.move_by(&doc, Motion::Down, false).unwrap();
         assert_eq!(cursor.head, text.find("x\n").unwrap() as u64 + 1);
         assert_eq!(cursor.newline(&doc).unwrap(), "\n");

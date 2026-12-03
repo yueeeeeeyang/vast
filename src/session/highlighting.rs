@@ -54,6 +54,17 @@ impl Highlighting {
 }
 
 impl Session {
+    /// 返回当前语言的行注释前缀。没有行注释语法或尚未识别语言时返回空值，关闭着色不影响结果。
+    pub fn line_comment_prefix(&self) -> Option<&'static str> {
+        use SyntaxLanguage::*;
+        match self.highlight_language? {
+            Java | Jsonc | Rust => Some("//"),
+            Properties | Python | Shell => Some("#"),
+            Sql => Some("--"),
+            Html | Json | Log | Markdown | ThreadDump | Xml => None,
+        }
+    }
+
     /// 按文档格式启用 Markdown 视图，关闭源码着色后仍可阅读预览。
     pub fn is_markdown(&self) -> bool {
         self.highlight_language == Some(SyntaxLanguage::Markdown)
@@ -122,5 +133,38 @@ impl Session {
             .start_error
             .clone()
             .or_else(|| highlight.worker.error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn line_comment_prefix_follows_the_document_language_with_highlighting_disabled() {
+        let mut session = Session::untitled(|| {}).unwrap();
+        assert_eq!(session.line_comment_prefix(), None);
+        session.set_highlight_enabled(false);
+        for (filename, expected) in [
+            ("Main.java", Some("//")),
+            ("config.jsonc", Some("//")),
+            ("main.rs", Some("//")),
+            ("local.properties", Some("#")),
+            ("script.PY", Some("#")),
+            ("build.sh", Some("#")),
+            ("query.sql", Some("--")),
+            ("index.html", None),
+            ("config.json", None),
+            ("app.log", None),
+            ("README.md", None),
+            ("dump.jstack", None),
+            ("config.xml", None),
+            ("README", None),
+        ] {
+            session.select_highlight_language(SyntaxLanguage::from_path(Path::new(filename)));
+            assert_eq!(session.line_comment_prefix(), expected, "{filename}");
+            assert!(!session.is_highlight_enabled());
+        }
     }
 }
