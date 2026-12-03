@@ -1,5 +1,7 @@
 use super::*;
 
+mod progress;
+
 #[cfg(target_os = "macos")]
 #[path = "login_test.rs"]
 mod login;

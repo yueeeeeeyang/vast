@@ -2,11 +2,13 @@
 mod directory_report;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod locale;
+mod progress;
 mod reporting_pty;
 mod scrollback;
 mod search;
 pub mod settings;
 mod shell_activity;
+pub use progress::{TerminalProgress, TERMINAL_PROGRESS_TIMEOUT};
 pub use scrollback::Scrollback;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix_directory;
@@ -33,7 +35,8 @@ use std::io::Result;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 pub type TerminalMode = TermMode;
 #[derive(Debug)]
@@ -216,6 +219,7 @@ impl TerminalBackend {
             ))?
             .into();
         let event_proxy = EventProxy {
+            progress: Arc::default(),
             modified_return: Arc::default(),
             search_dirty: Arc::default(),
             context: app_context,
@@ -401,6 +405,18 @@ impl TerminalBackend {
 
     pub fn exited(&self) -> bool {
         self.events.exited.load(Ordering::Acquire)
+    }
+
+    /// 返回本窗格最近一次上报的进度和时间；清除、过期或会话退出后返回空值。
+    pub fn progress(&self) -> Option<(TerminalProgress, Instant)> {
+        if self.exited() {
+            return None;
+        }
+        self.events
+            .progress
+            .lock()
+            .expect("终端进度锁已损坏")
+            .active(Instant::now())
     }
 
     /// 已接入的 Shell 在执行和返回提示符时显式报告状态，其他 Shell 返回未知。
@@ -736,6 +752,7 @@ impl Drop for TerminalBackend {
 
 #[derive(Clone)]
 pub struct EventProxy {
+    progress: Arc<Mutex<progress::ProgressState>>,
     modified_return: Arc<AtomicBool>,
     search_dirty: Arc<AtomicBool>,
     context: egui::Context,

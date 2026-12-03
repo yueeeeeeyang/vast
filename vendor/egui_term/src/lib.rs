@@ -6,7 +6,10 @@ mod types;
 mod view;
 
 pub use backend::settings::BackendSettings;
-pub use backend::{BackendCommand, PtyEvent, Scrollback, TerminalBackend, TerminalMode};
+pub use backend::{
+    BackendCommand, PtyEvent, Scrollback, TerminalBackend, TerminalMode, TerminalProgress,
+    TERMINAL_PROGRESS_TIMEOUT,
+};
 pub use bindings::{Binding, BindingAction, InputKind, KeyboardBinding};
 pub use font::{FontSettings, TerminalFont};
 pub use theme::{ColorPalette, TerminalTheme};

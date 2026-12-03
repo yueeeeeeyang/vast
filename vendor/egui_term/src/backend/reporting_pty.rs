@@ -1,7 +1,7 @@
-//! 在同一条 PTY 读取链中接收 Alacritty 未公开的按键模式和 Windows 目录通知。
-use super::EventProxy;
+//! 在 PTY 读取链中接收按键模式、程序进度和 Windows 目录通知。
 #[cfg(windows)]
 use super::{directory_report::DirectoryReport, PtyEvent};
+use super::{progress::ProgressParser, EventProxy};
 use alacritty_terminal::event::{OnResize, WindowSize};
 use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite, Pty};
 use polling::{Event, PollMode, Poller};
@@ -19,6 +19,7 @@ pub(super) struct ReportingPty {
     #[cfg(unix)]
     master_replacement: Option<std::fs::File>,
     keys: ModifiedReturn,
+    progress: ProgressParser,
     #[cfg(windows)]
     reports: DirectoryReport,
     #[cfg(windows)]
@@ -37,6 +38,7 @@ impl ReportingPty {
             #[cfg(unix)]
             master_replacement: Some(master_replacement),
             keys: ModifiedReturn::default(),
+            progress: ProgressParser::default(),
             #[cfg(windows)]
             reports: DirectoryReport::default(),
             #[cfg(windows)]
@@ -63,6 +65,10 @@ impl Read for ReportingPty {
         #[cfg(target_os = "linux")]
         let read = read.or_else(|error| master_read_error(self.pty.file().as_fd(), error));
         let count = read?;
+        if let Some(progress) = self.progress.read(&buffer[..count]) {
+            *self.events.progress.lock().expect("终端进度锁已损坏") = progress;
+            self.events.context.request_repaint();
+        }
         if let Some(enabled) = self.keys.read(&buffer[..count]) {
             self.events
                 .modified_return

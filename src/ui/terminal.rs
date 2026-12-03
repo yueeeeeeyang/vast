@@ -4,6 +4,7 @@ mod bash;
 mod find;
 #[cfg(windows)]
 mod powershell;
+mod progress;
 #[cfg(unix)]
 mod unix_shell;
 
@@ -96,6 +97,7 @@ impl TerminalPane {
 
     /// 绘制当前终端并返回整个正文的响应，让文件菜单仍能由窗格统一提供。
     pub(super) fn show(&mut self, ui: &mut egui::Ui, active: bool) -> egui::Response {
+        let bounds = ui.available_rect_before_wrap();
         for event in self.events.try_iter() {
             match event {
                 PtyEvent::WorkingDirectory(path) => self.directory = path,
@@ -135,6 +137,9 @@ impl TerminalPane {
         }
         if let Some(thumb) = thumb {
             thumb.paint(ui);
+        }
+        if let Some((progress, reported_at)) = self.backend.progress() {
+            progress::paint(ui, bounds, progress, reported_at);
         }
         response
     }
