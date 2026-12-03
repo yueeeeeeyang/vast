@@ -102,19 +102,24 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    /// 每帧走生产输入与通知入口，超时报告最后的工作目录和进程状态。
+    /// 每帧走生产输入与通知入口，超时保留隔离会话的末屏，便于定位具体命令。
+    #[track_caller]
     fn wait_for(
         ctx: &egui::Context,
         terminal: &mut TerminalPane,
+        expected: &str,
         ready: impl Fn(&TerminalPane) -> bool,
     ) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !ready(terminal) {
             assert!(
                 Instant::now() < deadline,
-                "终端目录 {}，状态 {}",
+                "等待{expected}超时；目录 {}，标题 {:?}，任务 {:?}，状态 {}，末屏 {:?}",
                 terminal.directory().display(),
-                terminal.status().unwrap_or("运行中")
+                terminal.title(),
+                terminal.has_running_task(),
+                terminal.status().unwrap_or("运行中"),
+                screen_tail(terminal)
             );
             let _ = ctx.run(
                 egui::RawInput {
@@ -134,6 +139,18 @@ mod tests {
         }
     }
 
+    fn screen_tail(terminal: &TerminalPane) -> Vec<String> {
+        let content = terminal.backend.last_content();
+        let mut lines = Vec::new();
+        for row in content.cells.chunk_by(|a, b| a.point.line == b.point.line) {
+            let line: String = row.iter().map(|cell| cell.c).collect();
+            if !line.trim().is_empty() {
+                lines.push(line.trim_end().to_owned());
+            }
+        }
+        lines.split_off(lines.len().saturating_sub(6))
+    }
+
     /// 在真实 ConPTY 注入测试主题和读行配置，避免依赖当前用户的配置文件。
     fn start(ctx: &egui::Context, directory: &Path, setup: &str) -> TerminalPane {
         let mut args = interactive_args();
@@ -145,7 +162,7 @@ mod tests {
         let mut terminal =
             TerminalPane::start_shell(ctx, directory, Some(system_powershell().unwrap()), args)
                 .unwrap();
-        wait_for(ctx, &mut terminal, |term| {
+        wait_for(ctx, &mut terminal, "启动提示符 VAST-PROMPT>", |term| {
             term.backend
                 .last_content()
                 .cells
@@ -191,7 +208,8 @@ mod tests {
             ("Set-Location -LiteralPath ..", root.path()),
         ] {
             write(&mut terminal, command);
-            wait_for(&ctx, &mut terminal, |term| {
+            let expected_state = format!("标题 {command:?} 和目录 {}", expected.display());
+            wait_for(&ctx, &mut terminal, &expected_state, |term| {
                 same_file::is_same_file(term.directory(), expected).unwrap()
                     && term.title() == command
             });
@@ -201,9 +219,12 @@ mod tests {
         write(&mut terminal, command);
         assert!(terminal.has_running_task().unwrap());
         write(&mut terminal, "完成");
-        wait_for(&ctx, &mut terminal, |term| {
-            term.title() == command && !term.has_running_task().unwrap()
-        });
+        wait_for(
+            &ctx,
+            &mut terminal,
+            "Read-Host 完成并恢复空闲",
+            |term| term.title() == command && !term.has_running_task().unwrap(),
+        );
     }
 
     #[test]
@@ -225,26 +246,36 @@ mod tests {
         assert_eq!(terminal.title(), "Terminal");
         assert!(!terminal.has_running_task().unwrap());
         write(&mut terminal, "cancel");
-        wait_for(&ctx, &mut terminal, |term| {
-            term.backend
-                .last_content()
-                .cells
-                .iter()
-                .map(|cell| cell.c)
-                .collect::<String>()
-                .matches("VAST-PROMPT>")
-                .count()
-                >= 2
-        });
+        wait_for(
+            &ctx,
+            &mut terminal,
+            "读行取消后的第二个提示符",
+            |term| {
+                term.backend
+                    .last_content()
+                    .cells
+                    .iter()
+                    .map(|cell| cell.c)
+                    .collect::<String>()
+                    .matches("VAST-PROMPT>")
+                    .count()
+                    >= 2
+            },
+        );
         assert_eq!(terminal.title(), "Terminal");
         write(&mut terminal, "run");
-        wait_for(&ctx, &mut terminal, |term| term.title() == title);
+        wait_for(&ctx, &mut terminal, "读行返回的命令标题", |term| {
+            term.title() == title
+        });
         assert!(terminal.has_running_task().unwrap());
         assert!(!root.path().join("done").exists());
         write(&mut terminal, "回答");
-        wait_for(&ctx, &mut terminal, |term| {
-            root.path().join("done").is_file() && !term.has_running_task().unwrap()
-        });
+        wait_for(
+            &ctx,
+            &mut terminal,
+            "写入 done 文件并恢复空闲",
+            |term| root.path().join("done").is_file() && !term.has_running_task().unwrap(),
+        );
         assert_eq!(terminal.title(), title);
     }
 }
