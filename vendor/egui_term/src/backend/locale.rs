@@ -8,13 +8,39 @@ const POSIX_CATEGORIES: libc::c_int = libc::LC_COLLATE_MASK
     | libc::LC_NUMERIC_MASK
     | libc::LC_TIME_MASK;
 
-/// 只返回子进程需要覆盖的变量，同时保留日期、数值、排序和消息语言。
-pub(super) fn utf8_overrides() -> Result<HashMap<String, String>, &'static str> {
-    let variable = |name| {
-        std::env::var_os(name)
-            .filter(|value| !value.is_empty())
-            .map(|value| value.to_string_lossy().into_owned())
+/// 字符分类以外的类别可能各自指定地区；展开 LC_ALL 时也要保留 GNU 扩展类别。
+fn other_categories() -> impl Iterator<Item = &'static str> {
+    let categories = [
+        "LC_COLLATE",
+        "LC_MESSAGES",
+        "LC_MONETARY",
+        "LC_NUMERIC",
+        "LC_TIME",
+    ]
+    .into_iter();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let categories = categories.chain([
+        "LC_PAPER",
+        "LC_NAME",
+        "LC_ADDRESS",
+        "LC_TELEPHONE",
+        "LC_MEASUREMENT",
+        "LC_IDENTIFICATION",
+    ]);
+    categories
+}
+
+/// 从该窗格实际继承的环境推导覆盖项，同时保留日期、数值、排序和消息语言。
+pub(super) fn utf8_overrides(
+    settings: &HashMap<String, String>,
+) -> Result<HashMap<String, String>, &'static str> {
+    let inherited = |name: &str| {
+        settings
+            .get(name)
+            .cloned()
+            .or_else(|| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned()))
     };
+    let variable = |name: &str| inherited(name).filter(|value| !value.is_empty());
     let mut env = HashMap::new();
     let all = variable("LC_ALL");
     let ctype = variable("LC_CTYPE");
@@ -27,30 +53,19 @@ pub(super) fn utf8_overrides() -> Result<HashMap<String, String>, &'static str> 
         // LC_ALL 优先于 LC_CTYPE。将有效的全局设置展开，才能只替换字符类别。
         env.insert("LC_ALL".into(), String::new());
         if utf8 == Some(false) {
-            for category in [
-                "LC_COLLATE",
-                "LC_MESSAGES",
-                "LC_MONETARY",
-                "LC_NUMERIC",
-                "LC_TIME",
-            ] {
-                env.insert(category.into(), all.clone());
-            }
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            for category in [
-                "LC_PAPER",
-                "LC_NAME",
-                "LC_ADDRESS",
-                "LC_TELEPHONE",
-                "LC_MEASUREMENT",
-                "LC_IDENTIFICATION",
-            ] {
+            for category in other_categories() {
                 env.insert(category.into(), all.clone());
             }
             env.insert(
                 "LC_CTYPE".into(),
                 fallback_ctype([Some(all), ctype.as_ref(), lang.as_ref()])?,
             );
+            #[cfg(target_os = "linux")]
+            if let Some(neutral) = neutral_utf8(Some(all)) {
+                // uutils 会优先采用已设置的 LC_ALL，连空值也按 C 处理。
+                // 只在原本要求全局中性格式时使用其 UTF-8 版本。
+                env.insert("LC_ALL".into(), neutral.into());
+            }
             return Ok(env);
         }
     }
@@ -71,7 +86,46 @@ pub(super) fn utf8_overrides() -> Result<HashMap<String, String>, &'static str> 
             fallback_ctype([ctype.as_ref(), lang.as_ref(), None])?,
         );
     }
+    #[cfg(target_os = "linux")]
+    {
+        let default = lang.filter(|_| lang_utf8.is_some());
+        let effective = |category| variable(category).or_else(|| default.clone());
+        let collate = effective("LC_COLLATE");
+        if let Some(neutral) = neutral_utf8(collate.as_deref()) {
+            // 部分 ls 实现用排序类别决定文件名是否转义。中性 UTF-8 仍按字节排序，
+            // 只替换缺省或 POSIX 排序，显式的地区排序和其他类别继续独立生效。
+            if matches!(collate.as_deref(), None | Some("C" | "POSIX")) {
+                env.insert("LC_COLLATE".into(), neutral.into());
+            }
+            // uutils 将已存在的空 LC_ALL 也视为最高优先级。只有其他类别均为中性时，
+            // 才能赋予全局中性值；否则继续由各地区类别决定日期、金额等格式。
+            if inherited("LC_ALL").is_some()
+                && (ctype_utf8 != Some(true) || is_neutral(effective("LC_CTYPE").as_deref()))
+                && other_categories().all(|category| is_neutral(effective(category).as_deref()))
+            {
+                env.insert("LC_ALL".into(), neutral.into());
+            }
+        }
+    }
     Ok(env)
+}
+
+#[cfg(target_os = "linux")]
+fn neutral_utf8(original: Option<&str>) -> Option<&'static str> {
+    if !is_neutral(original) {
+        return None;
+    }
+    ["C.UTF-8", "C.utf8"]
+        .into_iter()
+        .find(|name| uses_utf8(name, POSIX_CATEGORIES) == Some(true))
+}
+
+#[cfg(target_os = "linux")]
+fn is_neutral(name: Option<&str>) -> bool {
+    matches!(name, None | Some("C" | "POSIX"))
+        || name.is_some_and(|name| {
+            name.eq_ignore_ascii_case("C.utf8") || name.eq_ignore_ascii_case("C.UTF-8")
+        })
 }
 
 /// 首选系统的中性 UTF-8 字符分类；较旧系统可能只安装了某些地区的 UTF-8 版本。

@@ -176,7 +176,7 @@ impl TerminalBackend {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let env = {
             let mut env = env;
-            match locale::utf8_overrides() {
+            match locale::utf8_overrides(&env) {
                 Ok(overrides) => env.extend(overrides),
                 Err(warning) => pty_event_proxy_sender
                     .send(PtyEvent::Error(warning.into()))
