@@ -149,7 +149,7 @@ mod unix {
         let mut terminal = start(
             &ctx,
             temp.path(),
-            "stty -echo && : > ready && IFS= read -r line && printf '%s' \"$line\" > result && stty size > size && exit 7",
+            "stty -echo && : > ready && IFS= read -r line && printf '%s' \"$line\" > result && stty size > size && printf finished && exit 7",
         );
         let size = egui::vec2(480.0, 260.0);
         wait_for(|| temp.path().join("ready").exists());
@@ -203,6 +203,14 @@ mod unix {
             frame(&ctx, &mut terminal, size, true, vec![]);
             terminal.status() == Some("终端 · 已退出（退出码 7）")
         });
+        let screen: String = terminal
+            .backend
+            .last_content()
+            .cells
+            .iter()
+            .map(|cell| cell.c)
+            .collect();
+        assert!(screen.contains("finished"), "{screen}");
         assert_eq!(
             fs::read_to_string(temp.path().join("result")).unwrap(),
             "A你好"
@@ -294,11 +302,12 @@ mod unix {
     fn dropping_terminal_reaps_shell_and_its_foreground_job() {
         let temp = tempfile::tempdir().unwrap();
         let ctx = egui::Context::default();
-        // 开启作业控制，让 sleep 拥有与 Shell 不同的前台进程组。
+        // 前台作业使用独立进程组。Shell 收到挂断后写出足以填满 PTY 的尾部输出，
+        // 即使读循环已经停止，窗格关闭仍须释放主端，让 Shell 能退出。
         let terminal = start(
             &ctx,
             temp.path(),
-            r#"set -m; /bin/sh -c 'printf "%s" "$$" > child; exec sleep 30'; :"#,
+            r#"trap 'printf "%65536s" 完; exit 0' HUP; set -m; /bin/sh -c 'printf "%s" "$$" > child; exec sleep 30'; IFS= read -r pending"#,
         );
         let shell = i32::try_from(terminal.backend.pty_id()).unwrap();
         let mut child = String::new();

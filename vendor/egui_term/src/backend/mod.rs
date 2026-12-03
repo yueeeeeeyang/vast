@@ -199,6 +199,8 @@ impl TerminalBackend {
         };
         let config = term::Config::default();
         let terminal_size = TerminalSize::default();
+        #[cfg(unix)]
+        let master_replacement = std::fs::File::open("/dev/null")?;
         let pty = tty::new(&pty_config, terminal_size.into(), std::process::id().into())?;
         #[cfg(unix)]
         let controller = pty.file().try_clone()?;
@@ -227,7 +229,12 @@ impl TerminalBackend {
         let term = Term::new(config, &terminal_size, event_proxy.clone());
         let initial_content = RenderableContent::default();
         let term = Arc::new(FairMutex::new(term));
-        let pty = reporting_pty::ReportingPty::new(pty, event_proxy.clone());
+        let pty = reporting_pty::ReportingPty::new(
+            pty,
+            event_proxy.clone(),
+            #[cfg(unix)]
+            master_replacement,
+        );
         let pty_event_loop = EventLoop::new(term.clone(), event_proxy.clone(), pty, true, false)?;
         event_proxy
             .commands

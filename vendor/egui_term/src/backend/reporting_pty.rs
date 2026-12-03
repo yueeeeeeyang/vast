@@ -16,6 +16,8 @@ use std::{
 
 pub(super) struct ReportingPty {
     pty: Pty,
+    #[cfg(unix)]
+    master_replacement: Option<std::fs::File>,
     keys: ModifiedReturn,
     #[cfg(windows)]
     reports: DirectoryReport,
@@ -25,15 +27,32 @@ pub(super) struct ReportingPty {
 }
 
 impl ReportingPty {
-    pub(super) fn new(pty: Pty, events: EventProxy) -> Self {
+    pub(super) fn new(
+        pty: Pty,
+        events: EventProxy,
+        #[cfg(unix)] master_replacement: std::fs::File,
+    ) -> Self {
         Self {
             pty,
+            #[cfg(unix)]
+            master_replacement: Some(master_replacement),
             keys: ModifiedReturn::default(),
             #[cfg(windows)]
             reports: DirectoryReport::default(),
             #[cfg(windows)]
             last_directory: PathBuf::new(),
             events,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReportingPty {
+    fn drop(&mut self) {
+        // 读循环已停止，Shell 在挂断处理里写满 PTY 后会等待主端读取。Darwin 在
+        // 退出时还会等待已有输出排空。先释放真正的主端，以便上游 Pty 可以等待 Shell。
+        if let Some(replacement) = self.master_replacement.take() {
+            drop(std::mem::replace(self.pty.reader(), replacement));
         }
     }
 }
