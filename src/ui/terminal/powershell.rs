@@ -3,21 +3,22 @@
 // 读行函数保留原有键位、补全和确认逻辑；缺少此函数时，从会话历史读取刚完成的命令。
 // 控制字符可能来自多行粘贴，不能让它们结束标题或开启下一条终端序列。
 const SHELL_INTEGRATION: &str = r#"
-function global:__VastReportCommand([string]$line) {
+$global:__VastReportId = 0
+function global:__VastReportShell([string]$phase, [string]$line) {
     $title = ($line -replace '[\p{Cc}\u2028\u2029]+', ' ').Trim()
-    if ($title.Length -gt 0) {
-        $title = $title.Replace('%', '%25').Replace(';', '%3B')
-        $Host.UI.Write(('{0}]2;vast-command:{1}{2}' -f [char]27, $title, [char]7))
-    }
+    $title = $title.Replace('%', '%25').Replace(';', '%3B')
+    $global:__VastReportId++
+    $Host.UI.Write(('{0}]2;vast-ps:{1}:{2}:{3}{4}' -f [char]27, $phase, $global:__VastReportId, $title, [char]7))
 }
 $global:__VastHasCommandReader = Microsoft.PowerShell.Management\Test-Path Function:\PSConsoleHostReadLine
 if ($global:__VastHasCommandReader) {
+    $global:__VastAcceptedCommand = ''
     $global:__VastOriginalReadLine = $function:PSConsoleHostReadLine
     function global:PSConsoleHostReadLine {
         $line = & $global:__VastOriginalReadLine
         if ($line -is [string] -and -not [string]::IsNullOrWhiteSpace($line)) {
-            $Host.UI.Write(('{0}]2;vast-shell:busy{1}' -f [char]27, [char]7))
-            __VastReportCommand $line
+            $global:__VastAcceptedCommand = $line
+            __VastReportShell 'busy' $line
         }
         $line
     }
@@ -27,14 +28,13 @@ $global:__VastOriginalPrompt = $function:prompt
 function global:prompt {
     $promptText = & $global:__VastOriginalPrompt
     if ($global:__VastHasCommandReader) {
-        $Host.UI.Write(('{0}]2;vast-shell:ready{1}' -f [char]27, [char]7))
+        __VastReportShell 'ready' $global:__VastAcceptedCommand
+        $global:__VastAcceptedCommand = ''
     } else {
-        $Host.UI.Write(('{0}]2;vast-shell:native-prompt{1}' -f [char]27, [char]7))
         $entry = Microsoft.PowerShell.Core\Get-History -Count 1
         $id = if ($entry) { $entry.Id } else { 0 }
-        if ($id -and $global:__VastHistoryId -ge 0 -and $id -ne $global:__VastHistoryId) {
-            __VastReportCommand $entry.CommandLine
-        }
+        $line = if ($id -and $global:__VastHistoryId -ge 0 -and $id -ne $global:__VastHistoryId) { $entry.CommandLine } else { '' }
+        __VastReportShell 'native-prompt' $line
         $global:__VastHistoryId = $id
     }
     $directory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
@@ -114,10 +114,11 @@ mod tests {
         while !ready(terminal) {
             assert!(
                 Instant::now() < deadline,
-                "等待{expected}超时；目录 {}，标题 {:?}，任务 {:?}，状态 {}，末屏 {:?}",
+                "等待{expected}超时；目录 {}，标题 {:?}，Shell 忙闲 {:?}，有子进程 {:?}，状态 {}，末屏 {:?}",
                 terminal.directory().display(),
                 terminal.title(),
-                terminal.has_running_task(),
+                terminal.backend.shell_is_busy(),
+                super::has_child_process(terminal.backend.pty_id()),
                 terminal.status().unwrap_or("运行中"),
                 screen_tail(terminal)
             );
@@ -216,15 +217,29 @@ mod tests {
         }
         // 原生读行没有执行前回调，Read-Host 也不启动子进程；提交时仍须保护该命令。
         let command = "Read-Host '确认' | Out-Null";
-        write(&mut terminal, command);
-        assert!(terminal.has_running_task().unwrap());
-        write(&mut terminal, "完成");
-        wait_for(
-            &ctx,
-            &mut terminal,
-            "Read-Host 完成并恢复空闲",
-            |term| term.title() == command && !term.has_running_task().unwrap(),
-        );
+        for _ in 0..2 {
+            write(&mut terminal, command);
+            assert!(terminal.has_running_task().unwrap());
+            write(&mut terminal, "完成");
+            wait_for(
+                &ctx,
+                &mut terminal,
+                "Read-Host 完成并恢复空闲",
+                |term| term.title() == command && !term.has_running_task().unwrap(),
+            );
+        }
+        // 空提交没有新历史记录，同一个提示符再次出现也必须解除关闭保护。
+        for _ in 0..2 {
+            write(&mut terminal, "");
+            assert!(terminal.has_running_task().unwrap());
+            wait_for(
+                &ctx,
+                &mut terminal,
+                "空提交后的原生提示符",
+                |term| !term.has_running_task().unwrap(),
+            );
+            assert_eq!(terminal.title(), command);
+        }
     }
 
     #[test]

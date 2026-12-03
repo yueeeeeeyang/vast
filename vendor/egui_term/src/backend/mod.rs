@@ -784,11 +784,8 @@ impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
         match event {
             Event::Title(title) => {
-                if self.shell_activity.report(&title) {
-                    return;
-                }
                 // 提示符及全屏程序也会设置普通标题，只有 Shell 命令通知参与窗口标题更新。
-                if let Some(command) = title.strip_prefix("vast-command:") {
+                if let Some(command) = self.shell_activity.report_title(&title) {
                     // OSC 用分号切分参数且有数量上限，Shell 在发送时转义了分号和百分号。
                     let command = command.replace("%3B", ";").replace("%25", "%");
                     let line = command.replace(
