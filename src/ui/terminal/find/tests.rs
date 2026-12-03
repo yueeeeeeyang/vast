@@ -332,29 +332,54 @@ read -r reply"#;
     assert!(!terminal.backend.has_search_match());
 }
 
+/// 直接检查已提交到可见网格的字符，避免以 Shell 写完或历史行数代替 PTY 消费完成。
+fn visible_grid_text(backend: &mut TerminalBackend) -> String {
+    backend.sync().cells.iter().map(|cell| cell.c).collect()
+}
+
 #[test]
 fn current_match_stays_highlighted_across_hundreds_of_soft_wrapped_rows() {
     let root = tempfile::tempdir().unwrap();
     let ctx = egui::Context::default();
     let mut workspace = Workspace::new(&ctx, None);
+    let script = r#"while [ ! -f release ]; do sleep 0.02; done
+printf 'BEGIN%024000d' 0
+while [ ! -f finish ]; do sleep 0.02; done
+printf 'END\n'
+read -r line"#;
     let terminal = TerminalPane::start_shell(
-        &ctx, root.path(), Some("/bin/sh".into()),
-        vec!["-c".into(), "while [ ! -f release ]; do sleep 0.02; done; printf 'BEGIN%024000dEND\\n' 0; read -r line".into()],
-    ).unwrap();
+        &ctx,
+        root.path(),
+        Some("/bin/sh".into()),
+        vec!["-c".into(), script.into()],
+    )
+    .unwrap();
     let id = workspace.active;
     workspace
         .panes
         .insert(id, Pane::Terminal(Box::new(terminal)));
     frame(&ctx, &mut workspace, vec![], Modifiers::NONE);
     fs::write(root.path().join("release"), []).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while pane(&workspace, id).backend.scrollback().history_rows < 150 {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
     let Pane::Terminal(terminal) = workspace.panes.get_mut(&id).unwrap() else {
         unreachable!()
     };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while terminal.backend.scrollback().history_rows < 150 {
+        assert!(Instant::now() < deadline, "终端未产生足够多的折行");
+        thread::sleep(Duration::from_millis(5));
+    }
+    terminal.backend.scroll_to_offset(usize::MAX);
+    assert!(visible_grid_text(&mut terminal.backend).contains("BEGIN0"));
+    // 150 行历史只证明前缀已入网格。暂缓发送末尾，确定缺少 END 时不会误报完整命中。
+    assert!(!terminal.backend.set_search("BEGIN0+END").unwrap());
+    terminal.backend.clear_search();
+    terminal.backend.scroll_to_offset(0);
+    fs::write(root.path().join("finish"), []).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !visible_grid_text(&mut terminal.backend).contains("END") {
+        assert!(Instant::now() < deadline, "PTY 输出的 END 未进入尾部网格");
+        thread::sleep(Duration::from_millis(5));
+    }
     assert!(terminal.backend.set_search("BEGIN0+END").unwrap());
     let output = frame(&ctx, &mut workspace, vec![], Modifiers::NONE);
     assert!(pane(&workspace, id).backend.has_search_match());

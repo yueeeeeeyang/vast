@@ -663,6 +663,7 @@ fn terminal_and_document_share_splits_and_cancelling_native_close_preserves_the_
     scroll_frame(&ctx, &mut workspace, egui::vec2(900.0, 600.0), vec![]);
     choose_split(&ctx, &mut workspace, left, "Right");
     find_input(&ctx, &mut workspace, vec![Event::Text("待保存".into())]);
+    assert_eq!(active_text(&workspace), "待保存");
     click(&ctx, &mut workspace, left, PointerButton::Primary);
     choose_current_terminal(&ctx, &mut workspace, left);
     assert_eq!(workspace.active, terminal_id);
@@ -672,6 +673,20 @@ fn terminal_and_document_share_splits_and_cancelling_native_close_preserves_the_
             .iter()
             .any(|(label, _)| label == directory.path().to_str().unwrap())
     );
+    // 启动中的 PowerShell 也受任务关闭保护。等到真实提示符空闲后，关闭请求才会询问另一侧的草稿。
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        frame(&ctx, &mut workspace, egui::RawInput::default());
+        let workspace::Pane::Terminal(terminal) = &workspace.panes[&terminal_id] else {
+            panic!("原窗格应已打开终端");
+        };
+        assert!(terminal.status().is_none(), "{:?}", terminal.status());
+        if !terminal.has_running_task().unwrap() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "等候终端启动并进入空闲状态超时");
+        thread::sleep(Duration::from_millis(10));
+    }
     let mut close = egui::RawInput::default();
     close
         .viewports
