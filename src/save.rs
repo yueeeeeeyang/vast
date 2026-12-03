@@ -255,7 +255,7 @@ fn write_version(
         .tempfile_in(parent)?
         .into_parts();
     #[cfg(windows)]
-    let (output, temp_path) = platform::prepare_output(original, &path, parent)?;
+    let (output, temp_path, identities) = platform::prepare_output(original, &path, parent)?;
     {
         let mut writer = BufWriter::new(&output);
         write(&mut writer)?;
@@ -290,7 +290,10 @@ fn write_version(
             "The destination file became read-only",
         ));
     }
+    #[cfg(unix)]
     platform::replace(temp_path, &path)?;
+    #[cfg(windows)]
+    platform::replace(temp_path, &path, identities)?;
     #[cfg(unix)]
     let sync_result = crate::storage::sync_published_directory(directory);
     #[cfg(windows)]
@@ -500,6 +503,7 @@ mod tests {
         let original = dir.path().join("原件");
         let target = dir.path().join("副本");
         let mut file = File::create(&original).unwrap();
+        crate::test_support::mark_sparse(&file);
         file.write_all(b"head\n").unwrap();
         file.seek(SeekFrom::Start(EDIT_LIMIT_BYTES)).unwrap();
         file.write_all(b"\ntail").unwrap();
@@ -516,8 +520,21 @@ mod tests {
         };
         wait(&mut session);
         assert!(!session.is_editable());
-        let saving = SaveTask::start_as(&session, target.clone(), || {}).unwrap();
-        await_save(saving, &mut session).unwrap();
+        let started = std::time::Instant::now();
+        let (notify, notified) = mpsc::channel();
+        let saving = SaveTask::start_as(&session, target.clone(), move || {
+            notify.send(()).expect("保存验收仍在等候完成通知");
+        })
+        .unwrap();
+        notified
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("等待大文件写完、同步、发布并通知超时");
+        eprintln!("大文件另存至完成通知耗时 {:?}", started.elapsed());
+        saving
+            .poll(&mut session)
+            .expect("通知到达时结果应已可领取")
+            .unwrap();
+        drop(saving);
         fs::remove_file(&original).unwrap();
         wait(&mut session);
         assert_eq!(session.path(), Some(target.as_path()));
@@ -530,6 +547,24 @@ mod tests {
                 .unwrap(),
             b"\ntail"
         );
+        assert_eq!(fs::metadata(&target).unwrap().len(), EDIT_LIMIT_BYTES + 5);
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+
+            let path: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
+            let mut high = 0;
+            // 路径以空字符结尾，high 在调用期间可写，核验空洞没有被写成实占的零字节。
+            let low = unsafe { GetCompressedFileSizeW(path.as_ptr(), &mut high) };
+            assert_ne!(
+                low,
+                u32::MAX,
+                "读取目标实际占用失败：{}",
+                io::Error::last_os_error()
+            );
+            assert!((u64::from(high) << 32 | u64::from(low)) < EDIT_LIMIT_BYTES / 4);
+        }
     }
 
     #[test]
@@ -707,57 +742,144 @@ mod tests {
         assert_eq!(fs::read(&original).unwrap(), b"old");
     }
 
+    /// 给测试文件设置指定的受保护 DACL，并检查实际调用设置成功。
+    #[cfg(windows)]
+    fn set_protected_test_dacl(target: &Path, sddl: &str) {
+        use std::{
+            os::windows::ffi::OsStrExt,
+            ptr::{null, null_mut},
+        };
+        use windows_sys::Win32::{
+            Foundation::LocalFree,
+            Security::{
+                Authorization::{
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+                    SE_FILE_OBJECT, SetNamedSecurityInfoW,
+                },
+                DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+                PROTECTED_DACL_SECURITY_INFORMATION,
+            },
+        };
+        let sddl: Vec<_> = sddl.encode_utf16().chain([0]).collect();
+        let mut descriptor = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let mut present = 0;
+        let mut acl = null_mut();
+        let mut defaulted = 0;
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted)
+            },
+            0
+        );
+        assert!(present != 0 && !acl.is_null());
+        let wide: Vec<_> = target.as_os_str().encode_wide().chain([0]).collect();
+        let error = unsafe {
+            SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                acl,
+                null(),
+            )
+        };
+        unsafe {
+            LocalFree(descriptor);
+        }
+        assert_eq!(error, 0, "设置测试文件 DACL 失败");
+    }
+
     #[test]
     #[cfg(windows)]
     fn replacing_the_default_stream_preserves_named_ntfs_streams() {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Security::{
-            DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl,
-            PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED, SetFileSecurityW,
-        };
         let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("正文.txt");
-        fs::write(&target, b"old").unwrap();
-        let mut stream = target.as_os_str().to_owned();
-        stream.push(":说明");
-        fs::write(&stream, b"attribute").unwrap();
-        let mut security = platform::security_descriptor(&File::open(&target).unwrap()).unwrap();
-        let wide = target
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect::<Vec<_>>();
-        // 给原件设置受保护的 DACL，以便检测保存时误用父目录继承权限的问题。
-        assert_ne!(
-            unsafe {
-                SetFileSecurityW(
-                    wide.as_ptr(),
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    security.as_mut_ptr().cast(),
-                )
-            },
-            0
-        );
+        for protected in [false, true] {
+            let target = directory.path().join(format!("正文-{protected}.txt"));
+            fs::write(&target, b"old").unwrap();
+            let mut stream = target.as_os_str().to_owned();
+            stream.push(":说明");
+            fs::write(&stream, b"attribute").unwrap();
+            if protected {
+                // 仅保留所有者和系统的显式 ACE，误继承父目录授权时即使保护位相同也会被检测出来。
+                set_protected_test_dacl(&target, "D:P(A;;FA;;;OW)(A;;FA;;;SY)");
+            }
+            let before = platform::security_descriptor(&File::open(&target).unwrap()).unwrap();
+            let expected = platform::FileAccess::from_descriptor(&before).unwrap();
+            assert_eq!(expected.protected, protected, "保存前的继承状态与夹具不符");
+            let source = Source::open(&target).unwrap();
+            let saved = write_version(&source, |writer| writer.write_all(b"new")).unwrap();
+            saved.sync_result.unwrap();
+            saved.source.validate().unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"new");
+            assert_eq!(fs::read(&stream).unwrap(), b"attribute");
+            let after = platform::security_descriptor(&File::open(&target).unwrap()).unwrap();
+            assert_eq!(
+                platform::FileAccess::from_descriptor(&after).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn tighter_permissions_during_save_keep_the_original_contents_and_dacl() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("正文");
+        fs::write(&target, b"original").unwrap();
         let source = Source::open(&target).unwrap();
-        let saved = write_version(&source, |writer| writer.write_all(b"new")).unwrap();
-        saved.sync_result.unwrap();
-        saved.source.validate().unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"new");
-        assert_eq!(fs::read(&stream).unwrap(), b"attribute");
-        let mut security = platform::security_descriptor(&File::open(&target).unwrap()).unwrap();
-        let mut control = 0;
-        let mut revision = 0;
-        assert_ne!(
-            unsafe {
-                GetSecurityDescriptorControl(
-                    security.as_mut_ptr().cast(),
-                    &mut control,
-                    &mut revision,
-                )
-            },
-            0
+        let result = write_version(&source, |writer| {
+            writer.write_all(b"edited")?;
+            set_protected_test_dacl(&target, "D:P(A;;FA;;;OW)(A;;FA;;;SY)");
+            Ok(())
+        });
+        assert_eq!(
+            result.err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
         );
-        assert_ne!(control & SE_DACL_PROTECTED, 0);
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        let after = platform::security_descriptor(&File::open(&target).unwrap()).unwrap();
+        assert!(
+            platform::FileAccess::from_descriptor(&after)
+                .unwrap()
+                .protected
+        );
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_denied_dacl_update_aborts_preparation_without_replacing_the_original() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("原件");
+        let pending = directory.path().join("临时文件");
+        fs::write(&target, b"original").unwrap();
+        fs::write(&pending, b"").unwrap();
+        // 拒绝所有主体变更 DACL。所有者权利 ACE 也取消所有者隐式获得 WRITE_DAC 的特例。
+        set_protected_test_dacl(&pending, "D:P(D;;WD;;;WD)(A;;FA;;;OW)(A;;FA;;;SY)");
+        let template = platform::security_descriptor(&File::open(&target).unwrap()).unwrap();
+        let temporary = File::open(&pending).unwrap();
+        let before = platform::security_descriptor(&temporary).unwrap();
+        let error = platform::preserve_access(&template, &temporary).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let after = platform::security_descriptor(&temporary).unwrap();
+        assert_eq!(
+            platform::FileAccess::from_descriptor(&before).unwrap(),
+            platform::FileAccess::from_descriptor(&after).unwrap()
+        );
+        assert_eq!(fs::read(target).unwrap(), b"original");
+        assert_eq!(temporary.metadata().unwrap().len(), 0);
     }
 
     #[test]

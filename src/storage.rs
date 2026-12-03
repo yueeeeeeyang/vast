@@ -1,3 +1,6 @@
+#[cfg(windows)]
+mod sparse;
+
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -175,19 +178,34 @@ impl Source {
         Ok(())
     }
 
-    /// 固定块复制原始快照，保留 BOM 和不可解码字节。源文件变化时终止临时文件的发布。
-    pub(crate) fn copy_to(&self, writer: &mut impl io::Write) -> io::Result<()> {
-        const BLOCK_BYTES: usize = 256 * 1024;
+    /// 从固定快照复制到空临时文件，保留 BOM、非法字节与逻辑长度。源文件变化时终止发布。
+    pub(crate) fn copy_to(&self, writer: &mut io::BufWriter<&File>) -> io::Result<()> {
+        const BLOCK_BYTES: usize = 1024 * 1024;
         self.validate()?;
-        let mut offset = 0;
         let mut block = vec![0; self.length.min(BLOCK_BYTES as u64) as usize];
-        while offset < self.length {
-            let count = (self.length - offset).min(block.len() as u64) as usize;
+        #[cfg(windows)]
+        if sparse::copy_if_sparse(self, writer, &mut block)? {
+            return self.validate();
+        }
+        self.copy_range(0..self.length, writer, &mut block)?;
+        self.validate()
+    }
+
+    /// 源句柄同时被索引和视口使用，按显式位置读取，目标连续写入。
+    fn copy_range(
+        &self,
+        range: std::ops::Range<u64>,
+        writer: &mut impl io::Write,
+        block: &mut [u8],
+    ) -> io::Result<()> {
+        let mut offset = range.start;
+        while offset < range.end {
+            let count = (range.end - offset).min(block.len() as u64) as usize;
             self.read_exact(SourceOffset(offset), &mut block[..count])?;
             writer.write_all(&block[..count])?;
             offset += count as u64;
         }
-        self.validate()
+        Ok(())
     }
 
     /// 从物理位置填满指定缓冲。系统短读会继续，提前结束表示快照已失效。
@@ -219,6 +237,83 @@ impl Source {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn dense_copy_publishes_every_block_after_file_sync() {
+        use std::{cell::Cell, io::Read, time::Instant};
+        const BLOCK: usize = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("连续原件");
+        let target = dir.path().join("连续副本");
+        let mut file = File::create(&original).unwrap();
+        let mut block = vec![0; BLOCK];
+        for number in 1..=64 {
+            block.fill(number);
+            file.write_all(&block).unwrap();
+        }
+        file.write_all(b"\ntail").unwrap();
+        drop(file);
+        let source = Source::open(&original).unwrap();
+        let start = Instant::now();
+        let written = Cell::new(start);
+        let (synced, directory_sync) = create_new_file(
+            &target,
+            |file| {
+                let mut output = io::BufWriter::new(file);
+                source.copy_to(&mut output)?;
+                output.flush()?;
+                written.set(Instant::now());
+                Ok(())
+            },
+            |_| Ok(Instant::now()),
+        )
+        .unwrap();
+        directory_sync.unwrap();
+        eprintln!(
+            "连续 64 MiB 副本：复制并刷新缓冲 {:?}，同步文件 {:?}，发布及目录同步 {:?}",
+            written.get() - start,
+            synced - written.get(),
+            synced.elapsed()
+        );
+        let mut copy = File::open(target).unwrap();
+        for number in 1..=64 {
+            copy.read_exact(&mut block).unwrap();
+            assert!(block.iter().all(|&b| b == number), "第 {number} 块内容不符");
+        }
+        let mut tail = Vec::new();
+        copy.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, b"\ntail");
+    }
+
+    #[test]
+    fn raw_copy_keeps_disjoint_data_ranges_and_an_unallocated_tail() {
+        use std::io::{Read, Seek, SeekFrom};
+        const STRIDE: u64 = 256 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("源");
+        let mut input = File::create(&path).unwrap();
+        crate::test_support::mark_sparse(&input);
+        for i in 1..=40 {
+            input.seek(SeekFrom::Start(i * STRIDE)).unwrap();
+            input.write_all(&[i as u8]).unwrap();
+        }
+        let length = 42 * STRIDE;
+        input.set_len(length).unwrap();
+        drop(input);
+        let source = Source::open(&path).unwrap();
+        let mut output = tempfile::tempfile().unwrap();
+        let mut writer = io::BufWriter::new(&output);
+        source.copy_to(&mut writer).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        assert_eq!(output.metadata().unwrap().len(), length);
+        for i in 1..=41 {
+            let mut bytes = [0; 3];
+            output.seek(SeekFrom::Start(i * STRIDE - 1)).unwrap();
+            output.read_exact(&mut bytes).unwrap();
+            assert_eq!(bytes, [0, if i == 41 { 0 } else { i as u8 }, 0]);
+        }
+    }
 
     #[test]
     fn new_file_is_published_only_after_the_last_validation_succeeds() {
