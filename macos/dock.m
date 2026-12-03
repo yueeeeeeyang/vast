@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <string.h>
 #import <unistd.h>
 
 // 已固定的 .app 保留书签和位置，只更新 Dock 用来发现插件的标记；旧可执行文件的书签不能复用。
@@ -56,10 +57,30 @@ static NSArray *pinnedApplications(NSArray *tiles, NSURL *application) {
     return updated;
 }
 
-// 仅持久化指定域的固定应用列表；格式异常或写盘失败时向安装器报告失败。
-static int updatePinnedApplications(CFStringRef domain) {
-    CFStringRef key = CFSTR("persistent-apps");
-    id current = CFBridgingRelease(CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser,
+static CFStringRef const dockIconDigestKey = CFSTR("DockIconSHA256");
+
+// shasum 输出固定长度的小写十六进制。命令参数和旧偏好使用同一规则校验。
+static BOOL isValidIconDigest(id digest) {
+    if (![digest isKindOfClass:NSString.class] || [digest length] != 64) return NO;
+    NSCharacterSet *hex = [NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"];
+    return [digest rangeOfCharacterFromSet:hex.invertedSet].location == NSNotFound;
+}
+
+// 按当前用户同步写入指定域，调用方根据返回值报告具体失败的操作。
+static BOOL savePreference(CFStringRef domain, CFStringRef key, CFPropertyListRef value) {
+    CFPreferencesSetValue(key, value, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    return CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+}
+
+// 准备固定项并报告是否要刷新。只有收到 confirm 才能认定 Dock 已经切换到新图标。
+static int prepareDockRefresh(CFStringRef dockDomain, CFStringRef installerDomain, NSString *digest) {
+    CFStringRef pinsKey = CFSTR("persistent-apps");
+    if (CFPreferencesAppValueIsForced(pinsKey, dockDomain)) {
+        fputs("Vast 安装：固定项目由设备管理策略控制，保留当前 Dock 设置。\n", stderr);
+        puts("unchanged");
+        return EXIT_SUCCESS;
+    }
+    id current = CFBridgingRelease(CFPreferencesCopyValue(pinsKey, dockDomain, kCFPreferencesCurrentUser,
                                                           kCFPreferencesAnyHost));
     if (current && ![current isKindOfClass:NSArray.class]) {
         fputs("Vast 安装失败：Dock 固定项目格式异常，无法更新。\n", stderr);
@@ -67,32 +88,54 @@ static int updatePinnedApplications(CFStringRef domain) {
     }
     NSURL *application = [NSURL fileURLWithPath:@"/Applications/Vast.app" isDirectory:YES];
     NSArray *updated = pinnedApplications(current, application);
-    if ([updated isEqual:current]) {
-        puts("unchanged");
-        return EXIT_SUCCESS;
+    id confirmedDigest = CFBridgingRelease(CFPreferencesCopyValue(dockIconDigestKey, installerDomain,
+                                               kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
+    if (confirmedDigest && !isValidIconDigest(confirmedDigest)) {
+        fputs("Vast 安装：上次 Dock 图标刷新记录格式异常，将重新刷新。\n", stderr);
     }
-    CFPreferencesSetValue(key, (__bridge CFArrayRef)updated, domain, kCFPreferencesCurrentUser,
-                          kCFPreferencesAnyHost);
-    if (!CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)) {
-        fputs("Vast 安装失败：无法保存当前用户的 Dock 固定项目。\n", stderr);
-        return EXIT_FAILURE;
+    BOOL isDigestConfirmed = [digest isEqual:confirmedDigest];
+    BOOL pinsChanged = ![updated isEqual:current];
+    if (pinsChanged) {
+        // 先作废已有确认，避免写入固定项后刷新失败时，重装因摘要相同而跳过。
+        if (isDigestConfirmed && !savePreference(installerDomain, dockIconDigestKey, NULL)) {
+            fputs("Vast 安装失败：无法清除当前用户的 Dock 图标刷新记录。\n", stderr);
+            return EXIT_FAILURE;
+        }
+        if (!savePreference(dockDomain, pinsKey, (__bridge CFArrayRef)updated)) {
+            fputs("Vast 安装失败：无法保存当前用户的 Dock 固定项目。\n", stderr);
+            return EXIT_FAILURE;
+        }
     }
-    puts("updated");
+    puts(pinsChanged || !isDigestConfirmed ? "updated" : "unchanged");
     return EXIT_SUCCESS;
 }
 
-int main(void) {
+// Dock 已收到刷新信号或尚未运行时，记录本次摘要供下次安装判断。
+static int confirmDockRefresh(CFStringRef installerDomain, NSString *digest) {
+    if (!savePreference(installerDomain, dockIconDigestKey, (__bridge CFStringRef)digest)) {
+        fputs("Vast 安装失败：无法保存当前用户的 Dock 图标刷新记录。\n", stderr);
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}
+
+int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (geteuid() == 0) {
             fputs("Vast 安装失败：不能为 root 写入 Dock 偏好。\n", stderr);
             return EXIT_FAILURE;
         }
-        CFStringRef domain = CFSTR("com.apple.dock");
-        if (CFPreferencesAppValueIsForced(CFSTR("persistent-apps"), domain)) {
-            fputs("Vast 安装：固定项目由设备管理策略控制，保留当前 Dock 设置。\n", stderr);
-            puts("unchanged");
-            return EXIT_SUCCESS;
+        NSString *digest = argc == 3 ? [NSString stringWithUTF8String:argv[2]] : nil;
+        if (!isValidIconDigest(digest)) {
+            fputs("Vast 安装失败：Dock 更新工具需要有效的图标 SHA-256 摘要。\n", stderr);
+            return EXIT_FAILURE;
         }
-        return updatePinnedApplications(domain);
+        CFStringRef installerDomain = CFSTR("io.github.yueeeeeeyang.vast.installer");
+        if (strcmp(argv[1], "prepare") == 0)
+            return prepareDockRefresh(CFSTR("com.apple.dock"), installerDomain, digest);
+        if (strcmp(argv[1], "confirm") == 0)
+            return confirmDockRefresh(installerDomain, digest);
+        fputs("Vast 安装失败：无法识别 Dock 更新工具操作。\n", stderr);
+        return EXIT_FAILURE;
     }
 }

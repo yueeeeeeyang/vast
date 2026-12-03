@@ -11,18 +11,30 @@ case "$console_user" in
 esac
 console_uid=$(/usr/bin/id -u "$console_user")
 
+icon=/Applications/Vast.app/Contents/PlugIns/VastDockTile.docktileplugin/Contents/Resources/vast.png
+checksum=$(/usr/bin/shasum -a 256 "$icon") || {
+    status=$?
+    echo 'Vast 安装失败：无法计算已安装的 Dock 图标摘要。' >&2
+    exit "$status"
+}
+digest=${checksum%% *}
+
 # 安装器的脚本目录可能仅 root 可遍历，降权前将工具复制到 root 独占创建的临时文件。
 tool=$(/usr/bin/mktemp /private/tmp/vast-dock.XXXXXXXX)
 trap '/bin/rm -f "$tool"' EXIT
 trap 'exit 1' HUP INT TERM
 /bin/cat "$(dirname "$0")/vast-dock" > "$tool"
 /bin/chmod 755 "$tool"
-result=$(/bin/launchctl asuser "$console_uid" /usr/bin/sudo -H -u "#$console_uid" "$tool")
+run_dock_helper() {
+    /bin/launchctl asuser "$console_uid" /usr/bin/sudo -H -u "#$console_uid" "$tool" "$1" "$digest"
+}
+result=$(run_dock_helper prepare)
 case "$result" in
     unchanged) exit 0 ;;
     updated)
         # Dock 尚未运行时会在下次启动读取新设置，其他用户的 Dock 不受影响。
         /usr/bin/pkill -TERM -U "$console_uid" -x Dock || { status=$?; [ "$status" -eq 1 ] || exit "$status"; }
+        run_dock_helper confirm
         ;;
     *) echo 'Vast 安装失败：Dock 更新工具返回了未知状态。' >&2; exit 1 ;;
 esac

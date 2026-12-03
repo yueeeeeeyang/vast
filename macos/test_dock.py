@@ -1,8 +1,10 @@
 """用独立的偏好样本和安装脚本替身验证 Dock 迁移，避免改动测试用户的 Dock。"""
 
+import hashlib
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +15,7 @@ MACOS = Path(__file__).resolve().parent
 APP = "file:///Applications/Vast.app/"
 HELPER = APP + "Contents/Helpers/vast-editor"
 APP_ATTRIBUTES = {"file-label": "Vast", "dock-extra": True}
+DIGEST = hashlib.sha256(b"Vast Dock").hexdigest()
 
 
 def tile(location, **attributes):
@@ -21,7 +24,7 @@ def tile(location, **attributes):
 
 
 @unittest.skipUnless(sys.platform == "darwin", "需要 macOS Foundation")
-class PinnedApplicationsTests(unittest.TestCase):
+class DockTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         temporary = tempfile.TemporaryDirectory()
@@ -29,12 +32,23 @@ class PinnedApplicationsTests(unittest.TestCase):
         root = Path(temporary.name)
         source = root / "样本.m"
         source.write_text(r'''
+#import <Foundation/Foundation.h>
+#define CFPreferencesAppValueIsForced(key, domain) (getenv("TEST_MANAGED_DOCK") != NULL)
 #define main vastDockMain
 #include "dock.m"
 #undef main
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc == 2) return updatePinnedApplications((__bridge CFStringRef)@(argv[1]));
+        if (argc == 3) {
+            NSDictionary *environment = NSProcessInfo.processInfo.environment;
+            CFStringRef dock = (__bridge CFStringRef)environment[@"TEST_DOCK_DOMAIN"];
+            CFStringRef installer = (__bridge CFStringRef)environment[@"TEST_INSTALLER_DOMAIN"];
+            if (!dock || !installer) return EXIT_FAILURE;
+            if (strcmp(argv[1], "prepare") == 0) return prepareDockRefresh(dock, installer, @(argv[2]));
+            if (strcmp(argv[1], "confirm") == 0) return confirmDockRefresh(installer, @(argv[2]));
+            return EXIT_FAILURE;
+        }
+        if (argc != 1) return EXIT_FAILURE;
         NSData *input = [NSFileHandle.fileHandleWithStandardInput readDataToEndOfFile];
         NSArray *tiles = [NSPropertyListSerialization propertyListWithData:input options:0 format:nil error:nil];
         NSURL *application = [NSURL fileURLWithPath:@"/Applications/Vast.app" isDirectory:YES];
@@ -49,6 +63,21 @@ int main(int argc, const char *argv[]) {
                         "-framework", "Foundation", "-I", str(MACOS), source, "-o", cls.executable],
                        check=True, timeout=60)
 
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.dock_plist = self.root / "dock.plist"
+        self.installer_plist = self.root / "installer.plist"
+        self.environment = {**os.environ, "TEST_DOCK_DOMAIN": str(self.dock_plist.with_suffix("")),
+                            "TEST_INSTALLER_DOMAIN": str(self.installer_plist.with_suffix(""))}
+
+    def preferences(self, action, digest=DIGEST, **settings):
+        return subprocess.run([self.executable, action, digest], env={**self.environment, **settings},
+                              capture_output=True, text=True, timeout=15)
+
+
+class PinnedApplicationsTests(DockTestCase):
     def apply(self, tiles):
         result = subprocess.run([self.executable], input=plistlib.dumps(tiles),
                                 capture_output=True, check=True, timeout=15)
@@ -78,63 +107,76 @@ int main(int argc, const char *argv[]) {
                          [other, pinned, malformed])
 
     def test_preferences_persist_only_pins_and_reinstall_skips_refresh(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            domain = Path(temporary).resolve() / "vast-dock-test"
-            plist = domain.with_suffix(".plist")
-            original = {"persistent-apps": [tile(HELPER, book=b"obsolete")], "unrelated": b"preserved"}
-            plist.write_bytes(plistlib.dumps(original))
-            for expected_status in ("updated", "unchanged"):
-                result = subprocess.run([self.executable, domain], capture_output=True, text=True, timeout=15)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.strip(), expected_status)
-                self.assertEqual(plistlib.loads(plist.read_bytes()), {
-                    **original, "persistent-apps": [tile(APP, **APP_ATTRIBUTES)]})
+        original = {"persistent-apps": [tile(HELPER, book=b"obsolete")], "unrelated": b"preserved"}
+        self.dock_plist.write_bytes(plistlib.dumps(original))
+        self.installer_plist.write_bytes(plistlib.dumps({"unrelated": "保留"}))
+        for expected_status in ("updated", "unchanged"):
+            result = self.preferences("prepare")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), expected_status)
+            self.assertEqual(plistlib.loads(self.dock_plist.read_bytes()), {
+                **original, "persistent-apps": [tile(APP, **APP_ATTRIBUTES)]})
+            self.assertEqual(self.preferences("confirm").returncode, 0)
+            self.assertEqual(plistlib.loads(self.installer_plist.read_bytes()), {
+                "unrelated": "保留", "DockIconSHA256": DIGEST})
 
     def test_existing_pin_refreshes_only_when_plugin_flag_needs_updating(self):
         for attributes in ({}, {"dock-extra": False}, {"dock-extra": True}):
-            with self.subTest(attributes=attributes), tempfile.TemporaryDirectory() as temporary:
-                domain = Path(temporary).resolve() / "vast-dock-test"
-                plist = domain.with_suffix(".plist")
+            with self.subTest(attributes=attributes):
                 first = tile("file:///Applications/First.app/", **{"dock-extra": False})
                 last = tile("file:///Applications/Last.app/")
                 pinned = dict(tile(APP, book=b"valid", **attributes), GUID=12)
                 original = {"persistent-apps": [first, pinned, last], "unrelated": b"preserved"}
-                plist.write_bytes(plistlib.dumps(original))
+                self.dock_plist.write_bytes(plistlib.dumps(original))
+                self.assertEqual(self.preferences("confirm").returncode, 0)
                 expected_pin = {**pinned, "tile-data": {**pinned["tile-data"], "dock-extra": True}}
                 expected = {**original, "persistent-apps": [first, expected_pin, last]}
                 first_status = "unchanged" if attributes.get("dock-extra") else "updated"
                 for status in (first_status, "unchanged"):
-                    result = subprocess.run([self.executable, domain], capture_output=True,
-                                            text=True, check=True, timeout=15)
+                    result = self.preferences("prepare")
+                    self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.strip(), status)
-                    self.assertEqual(plistlib.loads(plist.read_bytes()), expected)
+                    self.assertEqual(plistlib.loads(self.dock_plist.read_bytes()), expected)
+                    self.assertEqual(self.preferences("confirm").returncode, 0)
 
     def test_invalid_preference_is_rejected_without_overwriting_domain(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            domain = Path(temporary).resolve() / "vast-dock-test"
-            plist = domain.with_suffix(".plist")
-            original = plistlib.dumps({"persistent-apps": "invalid"})
-            plist.write_bytes(original)
-            result = subprocess.run([self.executable, domain], capture_output=True, text=True, timeout=15)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("格式异常", result.stderr)
-            self.assertEqual(plist.read_bytes(), original)
+        original = plistlib.dumps({"persistent-apps": "invalid"})
+        self.dock_plist.write_bytes(original)
+        result = self.preferences("prepare")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("格式异常", result.stderr)
+        self.assertEqual(self.dock_plist.read_bytes(), original)
+        self.assertFalse(self.installer_plist.exists())
+
+    def test_malformed_refresh_record_is_replaced_after_confirmation(self):
+        self.dock_plist.write_bytes(plistlib.dumps({"persistent-apps": [tile(APP, **APP_ATTRIBUTES)]}))
+        for former in ("invalid", 123):
+            with self.subTest(former=former):
+                self.installer_plist.write_bytes(plistlib.dumps({"DockIconSHA256": former}))
+                result = self.preferences("prepare")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "updated")
+                self.assertIn("格式异常", result.stderr)
+                self.assertEqual(self.preferences("confirm").returncode, 0)
+                self.assertEqual(self.preferences("prepare").stdout.strip(), "unchanged")
 
 
-@unittest.skipUnless(sys.platform == "darwin", "需要 macOS 安装脚本环境")
-class PostInstallTests(unittest.TestCase):
+class PostInstallTests(DockTestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        super().setUp()
         self.calls = self.root / "calls"
+        self.icon = self.root / "vast.png"
+        self.icon.write_bytes(b"Vast Dock")
         script = (MACOS / "postinstall").read_text(encoding="utf-8")
-        # 保留工具复制和权限设置的真实路径，只替换操作用户会话和进程的系统调用。
+        # 保留摘要计算、辅助工具调用及偏好持久化，只替换提权、用户会话和进程操作。
         commands = {
             "/usr/bin/stat": 'echo "${TEST_CONSOLE_USER:-dockuser}"',
             "/usr/bin/id": 'echo 501',
             "/bin/launchctl": 'printf "%s\\n" "$@" >> "$TEST_CALLS"\n'
-                              'echo "${TEST_DOCK_RESULT:-updated}"\nexit "${TEST_DOCK_STATUS:-0}"',
+                              'shift 6\n'
+                              'if [ "${TEST_DOCK_STATUS:-0}" -ne 0 ]; then exit "$TEST_DOCK_STATUS"; fi\n'
+                              'if [ "${TEST_DOCK_RESULT:-}" ]; then echo "$TEST_DOCK_RESULT"; exit 0; fi\n'
+                              'exec "$@"',
             "/usr/bin/pkill": 'printf "%s\\n" "$@" >> "$TEST_CALLS"\nexit "${TEST_PKILL_STATUS:-0}"',
         }
         for name, body in commands.items():
@@ -143,23 +185,29 @@ class PostInstallTests(unittest.TestCase):
             mock.chmod(0o755)
             script = script.replace(name, str(mock))
         script = script.replace("/private/tmp/vast-dock.XXXXXXXX", str(self.root / "vast-dock.XXXXXXXX"))
+        resource = "/Applications/Vast.app/Contents/PlugIns/VastDockTile.docktileplugin/Contents/Resources/vast.png"
+        self.assertIn(resource, script)
+        script = script.replace(resource, str(self.icon))
         self.script = self.root / "postinstall"
         self.script.write_text(script, encoding="utf-8")
-        (self.root / "vast-dock").write_text("测试工具", encoding="utf-8")
+        shutil.copyfile(self.executable, self.root / "vast-dock")
 
     def install(self, volume="/", **settings):
         return subprocess.run(["/bin/sh", self.script, "Vast.pkg", "/", volume],
-                              env={**os.environ, "TEST_CALLS": str(self.calls), **settings},
+                              env={**self.environment, "TEST_CALLS": str(self.calls), **settings},
                               capture_output=True, timeout=15)
 
     def test_current_user_context_and_scoped_refresh(self):
         self.assertEqual(self.install().returncode, 0)
         arguments = self.calls.read_text().splitlines()
-        self.assertEqual(arguments[:6], ["asuser", "501", "/usr/bin/sudo", "-H", "-u", "#501"])
+        context = ["asuser", "501", "/usr/bin/sudo", "-H", "-u", "#501"]
+        self.assertEqual(arguments[:6], context)
         self.assertFalse(Path(arguments[6]).exists())
-        self.assertEqual(arguments[7:], ["-TERM", "-U", "501", "-x", "Dock"])
+        self.assertEqual(arguments[7:], ["prepare", DIGEST, "-TERM", "-U", "501", "-x", "Dock",
+                                         *context, arguments[6], "confirm", DIGEST])
 
     def test_offline_volume_and_login_window_skip_user_changes(self):
+        self.icon.unlink()
         self.assertEqual(self.install("/Volumes/Other").returncode, 0)
         for account in ("root", "loginwindow", "_mbsetupuser"):
             self.assertEqual(self.install(TEST_CONSOLE_USER=account).returncode, 0)
@@ -171,7 +219,60 @@ class PostInstallTests(unittest.TestCase):
         self.assertNotEqual(self.install(TEST_DOCK_RESULT="invalid").returncode, 0)
         self.assertNotIn("Dock", self.calls.read_text().splitlines())
         self.assertEqual(self.install(TEST_PKILL_STATUS="1").returncode, 0)
+        self.assertEqual(plistlib.loads(self.installer_plist.read_bytes())["DockIconSHA256"], DIGEST)
+        self.icon.write_bytes(b"changed")
         self.assertEqual(self.install(TEST_PKILL_STATUS="3").returncode, 3)
+        self.assertEqual(plistlib.loads(self.installer_plist.read_bytes())["DockIconSHA256"], DIGEST)
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(plistlib.loads(self.installer_plist.read_bytes())["DockIconSHA256"],
+                         hashlib.sha256(self.icon.read_bytes()).hexdigest())
+
+    def test_upgrade_refreshes_loaded_plugin_once_per_icon_digest(self):
+        existing = dict(tile(APP, book=b"valid", **APP_ATTRIBUTES), GUID=12)
+        original = {"persistent-apps": [existing], "unrelated": "保留"}
+        self.dock_plist.write_bytes(plistlib.dumps(original))
+        for icon, refresh_count in ((b"Vast Dock", 1), (b"Vast Dock", 1), (b"changed", 2)):
+            self.icon.write_bytes(icon)
+            result = self.install()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.calls.read_text().splitlines().count("Dock"), refresh_count)
+            self.assertEqual(plistlib.loads(self.dock_plist.read_bytes()), original)
+            self.assertEqual(plistlib.loads(self.installer_plist.read_bytes())["DockIconSHA256"],
+                             hashlib.sha256(icon).hexdigest())
+
+    def test_failed_refresh_of_changed_pin_with_same_digest_can_be_retried(self):
+        self.assertEqual(self.preferences("confirm").returncode, 0)
+        self.dock_plist.write_bytes(plistlib.dumps({"persistent-apps": [tile(APP, **{"dock-extra": False})]}))
+        self.assertEqual(self.install(TEST_PKILL_STATUS="3").returncode, 3)
+        self.assertNotIn("confirm", self.calls.read_text().splitlines())
+        prepared = plistlib.loads(self.dock_plist.read_bytes())["persistent-apps"]
+        self.assertEqual(prepared, [tile(APP, **{"dock-extra": True})])
+        for _ in range(2):
+            result = self.install()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        actions = self.calls.read_text().splitlines()
+        self.assertEqual(actions.count("Dock"), 2)
+        self.assertEqual(actions.count("confirm"), 1)
+        self.assertEqual(plistlib.loads(self.installer_plist.read_bytes())["DockIconSHA256"], DIGEST)
+
+    def test_managed_dock_skips_pin_and_refresh(self):
+        original = plistlib.dumps({"persistent-apps": [tile(HELPER)]})
+        self.dock_plist.write_bytes(original)
+        result = self.install(TEST_MANAGED_DOCK="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("设备管理".encode(), result.stderr)
+        actions = self.calls.read_text().splitlines()
+        self.assertNotIn("Dock", actions)
+        self.assertNotIn("confirm", actions)
+        self.assertEqual(self.dock_plist.read_bytes(), original)
+        self.assertFalse(self.installer_plist.exists())
+
+    def test_unreadable_icon_rejects_install_before_changing_preferences(self):
+        self.icon.unlink()
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(self.dock_plist.exists())
+        self.assertFalse(self.installer_plist.exists())
 
 
 if __name__ == "__main__":
