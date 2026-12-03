@@ -66,6 +66,19 @@ def make_dock_tile_plugin(contents, version, dock_icon):
     return plugin
 
 
+def make_bundle_icon(source, destination):
+    """从 Dock 的透明画布生成 Finder 需要的标准和 Retina 图标，保留相同的留白与中心。"""
+    with tempfile.TemporaryDirectory() as temporary:
+        iconset = Path(temporary) / "Vast.iconset"
+        iconset.mkdir()
+        for points in (16, 32, 128, 256, 512):
+            for scale, suffix in ((1, ""), (2, "@2x")):
+                pixels = str(points * scale)
+                image = iconset / f"icon_{points}x{points}{suffix}.png"
+                run("/usr/bin/sips", "--resampleHeightWidth", pixels, pixels, source, "--out", image)
+        run("/usr/bin/iconutil", "--convert", "icns", "--output", destination, iconset)
+
+
 def make_app(payload, version, editors, dock_icon):
     contents = payload / "Applications/Vast.app/Contents"
     editor = contents / "MacOS/Vast"
@@ -79,8 +92,8 @@ def make_app(payload, version, editors, dock_icon):
     shutil.copyfile(ROOT / "assets/licenses/alacritty_terminal-Apache-2.0.txt",
                     contents / "Resources/alacritty_terminal-Apache-2.0.txt")
     run("/usr/bin/lipo", "-create", *editors, "-output", editor)
-    run("/usr/bin/sips", "-s", "format", "icns", ROOT / "assets/vast.png", "--out", icon)
     plugin = make_dock_tile_plugin(contents, version, dock_icon)
+    make_bundle_icon(plugin / "Contents/Resources/vast.png", icon)
     write_plist(contents / "Info.plist", {
         "CFBundleIdentifier": BUNDLE_ID,
         "CFBundleName": "Vast",
@@ -100,7 +113,7 @@ def make_app(payload, version, editors, dock_icon):
     })
     identity = os.environ.get("VAST_MAC_APP_IDENTITY", "-")
     timestamp = ["--timestamp"] if identity != "-" else []
-    # 先签名嵌套插件，再由外层签名封存它，确保安装后仍可严格校验。
+    # 先签名嵌套插件，再由外层签名封存它，确保安装包交付的应用通过严格校验。
     for bundle in (plugin, contents.parent):
         run("/usr/bin/codesign", "--force", "--options", "runtime", "--sign", identity,
             *timestamp, bundle)
@@ -108,12 +121,14 @@ def make_app(payload, version, editors, dock_icon):
 
 
 def make_installer_scripts(scripts):
-    """将 Dock 更新工具随安装脚本交付，使安装时无需额外的运行环境。"""
+    """随安装脚本交付两种架构的 Finder 和 Dock 图标工具。"""
     scripts.mkdir()
     shutil.copy2(ROOT / "macos/postinstall", scripts / "postinstall")
-    run("xcrun", "clang", "-arch", "arm64", "-arch", "x86_64", "-mmacosx-version-min=11.0",
-        "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-framework", "Foundation",
-        ROOT / "macos/dock.m", "-o", scripts / "vast-dock")
+    for source, executable, framework in (("dock.m", "vast-dock", "Foundation"),
+                                          ("finder_icon.m", "vast-finder-icon", "AppKit")):
+        run("xcrun", "clang", "-arch", "arm64", "-arch", "x86_64", "-mmacosx-version-min=11.0",
+            "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-framework", framework,
+            ROOT / "macos" / source, "-o", scripts / executable)
 
 
 def make_finder_action(payload):

@@ -74,6 +74,48 @@ class FinderPackageTests(unittest.TestCase):
         self.assertEqual(set(checked("/usr/bin/lipo", "-archs", editor).split()), {"arm64", "x86_64"})
         self.assertFalse((contents / "Helpers/vast-editor").exists())
 
+    def test_bundle_icon_matches_dock_pixels_at_every_standard_size(self):
+        """解开交付的 ICNS，逐像素核对每个尺寸的可见图案和透明留白。"""
+        contents = self.app / "Contents"
+        source = contents / "PlugIns" / self.app_info["NSDockTilePlugIn"] / "Contents/Resources/vast.png"
+        icon = contents / "Resources" / self.app_info["CFBundleIconFile"]
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            iconset = work / "bundle.iconset"
+            checked("/usr/bin/iconutil", "--convert", "iconset", "--output", iconset, icon)
+            for points in (16, 32, 128, 256, 512):
+                for scale, suffix in ((1, ""), (2, "@2x")):
+                    name = f"icon_{points}x{points}{suffix}.png"
+                    with self.subTest(size=name):
+                        pixels = points * scale
+                        expected = work / "dock.png"
+                        checked("/usr/bin/sips", "--resampleHeightWidth", str(pixels), str(pixels),
+                                source, "--out", expected)
+                        # macOS 的 32 位 BMP 保留透明度，比较解码像素可以排除 PNG 压缩和元数据的差异。
+                        buffers = []
+                        for image in (expected, iconset / name):
+                            self.assertTrue(image.is_file(), f"缺少图标尺寸 {image.name}")
+                            bmp = work / "pixels.bmp"
+                            checked("/usr/bin/sips", "-s", "format", "bmp", image, "--out", bmp)
+                            bitmap = bmp.read_bytes()
+                            start, = struct.unpack_from("<I", bitmap, 10)
+                            width, height, planes, bits = struct.unpack_from("<iiHH", bitmap, 18)
+                            self.assertEqual((width, abs(height), planes, bits), (pixels, pixels, 1, 32))
+                            bgra = bitmap[start:start + pixels * pixels * 4]
+                            self.assertEqual(len(bgra), pixels * pixels * 4)
+                            self.assertEqual(bgra[3], 0, "图标角落应完全透明")
+                            self.assertGreater(bgra[(pixels // 2 * pixels + pixels // 2) * 4 + 3], 240)
+                            buffers.append(bgra)
+                        reference, actual = buffers
+                        self.assertTrue(reference[3::4] == actual[3::4], f"{name} 的透明轮廓与 Dock 不一致")
+                        if scale == 1 and points in (16, 32):
+                            # 两种旧式图标把颜色与遮罩分开保存，重组时半透明像素会有舍入差异。
+                            self.assertTrue(all(reference[i:i+3] == actual[i:i+3]
+                                                for i in range(0, len(actual), 4) if reference[i+3] == 255),
+                                            f"{name} 的不透明图案与 Dock 不一致")
+                        else:
+                            self.assertTrue(reference == actual, f"{name} 的图案与 Dock 不一致")
+
     def test_pinned_dock_tile_draws_the_full_transparent_icon_after_quit(self):
         """从解包后的路径加载插件，防止只在源码目录或运行中的应用里读到正确图标。"""
         name = self.app_info["NSDockTilePlugIn"]
@@ -121,6 +163,77 @@ class FinderPackageTests(unittest.TestCase):
         updater = scripts / "vast-dock"
         self.assertTrue(updater.is_file() and os.access(updater, os.X_OK))
         self.assertEqual(set(checked("/usr/bin/lipo", "-archs", updater).split()), {"arm64", "x86_64"})
+
+    def test_installer_applies_and_updates_the_finder_icon_on_the_target_volume(self):
+        """从实际脚本执行新装、覆盖旧图标和重复安装，核对图标服务最终返回的像素。"""
+        scripts = self.expanded / "Scripts"
+        helper = scripts / "vast-finder-icon"
+        self.assertTrue(helper.is_file() and os.access(helper, os.X_OK))
+        self.assertEqual(set(checked("/usr/bin/lipo", "-archs", helper).split()), {"arm64", "x86_64"})
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory).resolve()
+            volume = work / "测试卷"
+            app = volume / "Applications/Vast.app"
+            shutil.copytree(self.app, app)
+            image = app / "Contents/PlugIns" / self.app_info["NSDockTilePlugIn"] / "Contents/Resources/vast.png"
+            probe = work / "finder-icon-test"
+            checked("xcrun", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-framework", "AppKit",
+                    ROOT / "macos/test_finder_icon.m", "-o", probe)
+            checked("/usr/bin/codesign", "--verify", "--deep", "--strict", app)
+            for stage in ("新装", "覆盖旧图标", "重复安装"):
+                with self.subTest(stage=stage):
+                    if stage == "覆盖旧图标":
+                        checked(probe, app, "--set-old-icon")
+                        with self.assertRaisesRegex(RuntimeError, "与 Dock 不一致"):
+                            checked(probe, app, image)
+                    checked(scripts / "postinstall", self.package, "/", volume)
+                    checked(probe, app, image)
+                    checked("/usr/bin/codesign", "--verify", "--deep", app)
+
+    def test_installer_reports_finder_icon_failures_on_the_target_volume(self):
+        """目标应用或图片不可读时，非启动卷也必须返回失败。"""
+        postinstall = self.expanded / "Scripts/postinstall"
+        with tempfile.TemporaryDirectory() as directory:
+            volume = Path(directory).resolve()
+            app = volume / "Applications/Vast.app"
+            image = app / "Contents/PlugIns" / self.app_info["NSDockTilePlugIn"] / "Contents/Resources/vast.png"
+            for problem in ("缺少应用", "缺少原图", "无效图片", "图片截断"):
+                with self.subTest(problem=problem):
+                    if problem == "缺少原图":
+                        shutil.copytree(self.app, app)
+                        image.unlink()
+                    elif problem == "无效图片":
+                        image.write_bytes(b"invalid PNG")
+                    elif problem == "图片截断":
+                        image.write_bytes((self.app / image.relative_to(app)).read_bytes()[:-12])
+                    failed = subprocess.run([postinstall, self.package, "/", volume],
+                                            capture_output=True, text=True, timeout=30)
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertTrue(failed.stderr.strip(), "安装错误需要给出原因")
+
+    def test_finder_icon_helper_rejects_a_different_bundle_and_invalid_icon_file(self):
+        """安装图标前应核实应用身份以及 Finder 图标文件的类型。"""
+        helper = self.expanded / "Scripts/vast-finder-icon"
+        with tempfile.TemporaryDirectory() as directory:
+            app = Path(directory).resolve() / "Applications/Vast.app"
+            shutil.copytree(self.app, app)
+            plist = app / "Contents/Info.plist"
+            original = plist.read_bytes()
+            properties = plistlib.loads(original)
+            properties["CFBundleIdentifier"] = "com.example.another-app"
+            plist.write_bytes(plistlib.dumps(properties))
+            with self.assertRaisesRegex(RuntimeError, "标识"):
+                checked(helper, app)
+            plist.write_bytes(original)
+            icon_file = app / "Icon\r"
+            # 已有图标可能指向应用以外的文件，安装失败时也要保留该文件。
+            outside = Path(directory) / "外部文件"
+            outside.write_bytes(b"original")
+            icon_file.symlink_to(outside)
+            with self.assertRaisesRegex(RuntimeError, "图标"):
+                checked(helper, app)
+            self.assertTrue(icon_file.is_symlink())
+            self.assertEqual(outside.read_bytes(), b"original")
 
     def test_app_includes_third_party_licenses(self):
         for installed, source in [("FiraCode-OFL.txt", "assets/fonts/OFL.txt"),

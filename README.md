@@ -37,9 +37,13 @@ cargo run --release --locked -- "/path/to/large-file.txt"
 
 两份安装包都需要管理员权限，右键入口对该电脑上的所有用户生效。已经有默认打开程序的文件会保留原关联。支持所有普通文件，包括可高亮的源码、`.log` 和无扩展名的 `README`。多选时每个文件单独开窗。
 
-在 Mac 上，安装器会将 `/Applications/Vast.app` 固定到当前登录用户的 Dock。点击图标即可打开编辑窗口。应用退出后，随包安装的 Dock 插件会继续显示同样大小、透明背景的复古电脑图案。覆盖安装会在原位置更新已有的 Vast 固定项，也会把旧的 `vast-editor`（显示为 `exec`）固定项原位替换为 Vast。首次安装或升级到新图标时，当前用户的 Dock 会短暂重启以加载图标。升级前请先保存文档并退出旧版。需要移除固定项时，可将 Vast 图标拖出 Dock。
+在 Mac 上，新装和覆盖安装都会把 Dock 使用的透明复古电脑图案设为 Vast 的 Finder 自定义图标，使应用列表和 Dock 的图案、轮廓与留白一致。设置对目标卷上安装的 Vast 生效，安装时可以没有登录用户。
+
+安装器会将 `/Applications/Vast.app` 固定到当前登录用户的 Dock。应用退出后，随包安装的 Dock 插件会继续显示同一图案。覆盖安装会原位更新已有固定项，也会替换旧的 `vast-editor` 固定项（显示为 `exec`）。首次安装或升级到新图标时，当前用户的 Dock 会短暂重启。升级前请先保存文档并退出旧版。需要移除固定项时，可将 Vast 图标拖出 Dock。
 
 默认构建的 Mac 应用采用临时签名，安装包没有发行者签名。可以用 `VAST_MAC_APP_IDENTITY` 和 `VAST_MAC_INSTALLER_IDENTITY` 分别指定已配置的 Developer ID Application 和 Installer 证书。脚本不包含 Apple 公证和 Windows 签名步骤。
+
+打包时会对应用和插件执行严格签名校验。安装后普通签名校验仍可通过，`codesign --verify --deep --strict` 会因 Finder 自定义图标的元数据而失败。需要恢复严格校验时，可在 Finder 中对 Vast 选择“显示简介”，选中左上角的小图标并按 Delete，再运行校验。下次安装会重新应用透明图标。
 
 升级时直接运行新版安装包。以前运行过开发版 Finder 快速操作脚本的用户，可将个人目录里的 `~/Library/Services/Open in Vast.workflow` 移到废纸篓，以免与系统入口重名。卸载 macOS 版时移除 `/Applications/Vast.app` 和 `/Library/Services/Open in Vast.workflow`。Windows 版可在“设置 → 应用”中卸载。需要回到旧版时，卸载后运行保留的旧版安装包。
 

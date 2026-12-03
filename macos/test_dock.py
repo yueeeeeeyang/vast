@@ -1,4 +1,4 @@
-"""用独立的偏好样本和安装脚本替身验证 Dock 迁移，避免改动测试用户的 Dock。"""
+"""用独立的偏好样本和安装脚本替身验证应用图标与 Dock 迁移。"""
 
 import hashlib
 import os
@@ -170,7 +170,7 @@ class PostInstallTests(DockTestCase):
         script = (MACOS / "postinstall").read_text(encoding="utf-8")
         # 保留摘要计算、辅助工具调用及偏好持久化，只替换提权、用户会话和进程操作。
         commands = {
-            "/usr/bin/stat": 'echo "${TEST_CONSOLE_USER:-dockuser}"',
+            "/usr/bin/stat": 'echo "console-user" >> "$TEST_CALLS"\necho "${TEST_CONSOLE_USER:-dockuser}"',
             "/usr/bin/id": 'echo 501',
             "/bin/launchctl": 'printf "%s\\n" "$@" >> "$TEST_CALLS"\n'
                               'shift 6\n'
@@ -191,6 +191,13 @@ class PostInstallTests(DockTestCase):
         self.script = self.root / "postinstall"
         self.script.write_text(script, encoding="utf-8")
         shutil.copyfile(self.executable, self.root / "vast-dock")
+        # 使用安装脚本同目录的替身，核对带空格的卷路径始终作为一个参数交付。
+        finder_icon = self.root / "vast-finder-icon"
+        finder_icon.write_text(
+            '#!/bin/sh\n[ "$#" -eq 1 ] || exit 64\n'
+            'printf "finder-icon\\n%s\\n" "$1" >> "$TEST_CALLS"\nexit "${TEST_FINDER_ICON_STATUS:-0}"\n',
+            encoding="utf-8")
+        finder_icon.chmod(0o755)
 
     def install(self, volume="/", **settings):
         return subprocess.run(["/bin/sh", self.script, "Vast.pkg", "/", volume],
@@ -201,17 +208,35 @@ class PostInstallTests(DockTestCase):
         self.assertEqual(self.install().returncode, 0)
         arguments = self.calls.read_text().splitlines()
         context = ["asuser", "501", "/usr/bin/sudo", "-H", "-u", "#501"]
-        self.assertEqual(arguments[:6], context)
-        self.assertFalse(Path(arguments[6]).exists())
-        self.assertEqual(arguments[7:], ["prepare", DIGEST, "-TERM", "-U", "501", "-x", "Dock",
-                                         *context, arguments[6], "confirm", DIGEST])
+        self.assertEqual(arguments[:3], ["finder-icon", "/Applications/Vast.app", "console-user"])
+        self.assertEqual(arguments[3:9], context)
+        self.assertFalse(Path(arguments[9]).exists())
+        self.assertEqual(arguments[10:], ["prepare", DIGEST, "-TERM", "-U", "501", "-x", "Dock",
+                                          *context, arguments[9], "confirm", DIGEST])
 
     def test_offline_volume_and_login_window_skip_user_changes(self):
         self.icon.unlink()
-        self.assertEqual(self.install("/Volumes/Other").returncode, 0)
+        self.assertEqual(self.install("/Volumes/Other System/").returncode, 0)
+        expected = ["finder-icon", "/Volumes/Other System/Applications/Vast.app"]
         for account in ("root", "loginwindow", "_mbsetupuser"):
             self.assertEqual(self.install(TEST_CONSOLE_USER=account).returncode, 0)
-        self.assertFalse(self.calls.exists())
+            expected.extend(["finder-icon", "/Applications/Vast.app", "console-user"])
+        self.assertEqual(self.calls.read_text().splitlines(), expected)
+
+    def test_finder_icon_error_stops_install_before_dock_or_user_lookup(self):
+        result = self.install(TEST_FINDER_ICON_STATUS="7")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls.read_text().splitlines(), ["finder-icon", "/Applications/Vast.app"])
+        self.assertFalse(self.dock_plist.exists())
+        self.assertFalse(self.installer_plist.exists())
+
+    def test_invalid_volume_is_rejected_before_any_icon_change(self):
+        for volume in ("", "Other System"):
+            with self.subTest(volume=volume):
+                result = self.install(volume)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("绝对路径".encode(), result.stderr)
+                self.assertFalse(self.calls.exists())
 
     def test_unchanged_pin_skips_refresh_and_errors_propagate(self):
         self.assertEqual(self.install(TEST_DOCK_RESULT="unchanged").returncode, 0)
@@ -231,11 +256,14 @@ class PostInstallTests(DockTestCase):
         existing = dict(tile(APP, book=b"valid", **APP_ATTRIBUTES), GUID=12)
         original = {"persistent-apps": [existing], "unrelated": "保留"}
         self.dock_plist.write_bytes(plistlib.dumps(original))
-        for icon, refresh_count in ((b"Vast Dock", 1), (b"Vast Dock", 1), (b"changed", 2)):
+        cases = ((b"Vast Dock", 1), (b"Vast Dock", 1), (b"changed", 2))
+        for installs, (icon, refresh_count) in enumerate(cases, start=1):
             self.icon.write_bytes(icon)
             result = self.install()
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(self.calls.read_text().splitlines().count("Dock"), refresh_count)
+            calls = self.calls.read_text().splitlines()
+            self.assertEqual(calls.count("/Applications/Vast.app"), installs)
+            self.assertEqual(calls.count("Dock"), refresh_count)
             self.assertEqual(plistlib.loads(self.dock_plist.read_bytes()), original)
             self.assertEqual(plistlib.loads(self.installer_plist.read_bytes())["DockIconSHA256"],
                              hashlib.sha256(icon).hexdigest())
@@ -270,7 +298,7 @@ class PostInstallTests(DockTestCase):
     def test_unreadable_icon_rejects_install_before_changing_preferences(self):
         self.icon.unlink()
         self.assertNotEqual(self.install().returncode, 0)
-        self.assertFalse(self.calls.exists())
+        self.assertEqual(self.calls.read_text().splitlines(), ["finder-icon", "/Applications/Vast.app", "console-user"])
         self.assertFalse(self.dock_plist.exists())
         self.assertFalse(self.installer_plist.exists())
 
