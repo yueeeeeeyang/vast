@@ -119,6 +119,29 @@ fn go(session: &mut Session, navigation: Navigation) {
 }
 
 #[test]
+fn an_open_failure_keeps_its_stage_path_and_original_io_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("不存在的文件.txt");
+    let mut session = open(&path);
+    settle(&mut session);
+    let message = session.error().unwrap().to_owned();
+    assert!(message.contains("打开文档") && message.contains("不存在的文件.txt"));
+    let error = session
+        .start_search("x", 0, Default::default())
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(error.to_string(), message);
+    let cause = error
+        .get_ref()
+        .unwrap()
+        .source()
+        .unwrap()
+        .downcast_ref::<std::io::Error>()
+        .unwrap();
+    assert!(cause.raw_os_error().is_some());
+}
+
+#[test]
 fn word_wrap_scrolls_by_display_rows_and_keeps_edits_and_physical_lines() {
     let consumer = thread::current();
     let mut session = Session::untitled(move || consumer.unpark()).unwrap();

@@ -113,7 +113,7 @@ impl<T: Send + 'static> MarkdownSource<T> {
             self.completed = None;
             self.checkpoints = None;
             self.settled = None;
-            return Err(error);
+            return Err(&error.message);
         }
         let key = PageKey {
             page,
@@ -352,7 +352,7 @@ pub(super) fn read_session_page(
                     ));
                 }
                 if let Some(error) = shared.failure.get() {
-                    return Err(io::Error::other(error.clone()));
+                    return Err(error.as_io_error());
                 }
                 thread::sleep(super::INDEX_WAKE_INTERVAL);
             }

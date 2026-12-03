@@ -19,7 +19,7 @@ pub use markdown_source::{MARKDOWN_PAGE_BYTES, MarkdownSource, markdown_page_cou
 pub use selection::{SelectionTask, SelectionUnit};
 
 use std::{
-    io,
+    fmt, io,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock,
@@ -212,11 +212,36 @@ impl DragPreview {
     }
 }
 
+/// 保留第一次后台失败。界面借用稳定的文案，后续操作可继续取得同一个底层错误。
+#[derive(Debug)]
+struct ReadFailure {
+    message: String,
+    cause: io::Error,
+}
+
+impl fmt::Display for ReadFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ReadFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+impl ReadFailure {
+    fn as_io_error(self: &Arc<Self>) -> io::Error {
+        io::Error::new(self.cause.kind(), self.clone())
+    }
+}
+
 struct Shared {
     mailbox: Mutex<Mailbox>,
     changed: Condvar,
     document_metrics: OnceLock<DocumentMetrics>,
-    failure: OnceLock<String>,
+    failure: OnceLock<Arc<ReadFailure>>,
     index: LineIndex,
     viewport_reads: AtomicU64,
     markdown_workers: AtomicUsize,
@@ -317,7 +342,12 @@ impl Session {
                 };
                 if let Err(error) = result {
                     let mailbox = worker.mailbox.lock().expect("请求邮箱已损坏");
-                    worker.fail(path, error, mailbox);
+                    let stage = if path.is_some() {
+                        "打开文档"
+                    } else {
+                        "读取视口"
+                    };
+                    worker.fail(stage, path, error, mailbox);
                 }
             })?;
         let highlight_language = path.as_deref().and_then(SyntaxLanguage::from_path);
@@ -561,9 +591,9 @@ impl Session {
         start: u64,
         options: SearchOptions,
     ) -> io::Result<()> {
-        if let Some(message) = self.shared.failure.get() {
+        if let Some(failure) = self.shared.failure.get() {
             self.search.cancel();
-            return Err(io::Error::other(message.clone()));
+            return Err(failure.as_io_error());
         }
         let document = self
             .current_document()
@@ -580,7 +610,7 @@ impl Session {
     /// 返回当前请求的进度或命中区间。源文件失效时优先返回会话错误。
     pub fn search_status(&self) -> SearchStatus {
         match self.shared.failure.get() {
-            Some(message) => SearchStatus::Failed(message.clone()),
+            Some(failure) => SearchStatus::Failed(failure.message.clone()),
             None => self.search.status(),
         }
     }
@@ -631,7 +661,7 @@ impl Session {
         self.shared
             .failure
             .get()
-            .map(String::as_str)
+            .map(|failure| failure.message.as_str())
             .or(self.error.as_deref())
     }
     /// 当前最新请求是否仍在处理。
@@ -700,10 +730,19 @@ fn recover_navigation(error: io::Error, scanned: u64) -> io::Result<NavigationIs
 
 impl Shared {
     /// 任一工作线程发现快照失效时同时停止两端，唤醒等待导航的界面。
-    fn fail(&self, path: Option<&Path>, error: io::Error, mut mailbox: MutexGuard<'_, Mailbox>) {
-        self.failure.get_or_init(|| match path {
-            Some(path) => format!("Could not read {}: {error}", path.display()),
-            None => format!("Could not read the untitled document: {error}"),
+    fn fail(
+        &self,
+        stage: &'static str,
+        path: Option<&Path>,
+        cause: io::Error,
+        mut mailbox: MutexGuard<'_, Mailbox>,
+    ) {
+        self.failure.get_or_init(|| {
+            let message = match path {
+                Some(path) => format!("{stage}失败（{}）：{cause}", path.display()),
+                None => format!("{stage}失败（未命名文档）：{cause}"),
+            };
+            Arc::new(ReadFailure { message, cause })
         });
         mailbox.stop = true;
         drop(mailbox);
@@ -724,7 +763,7 @@ impl Shared {
                             Document::Source { source, .. } => Some(source.path()),
                             Document::Edited(_) => None,
                         };
-                        worker.fail(path, error, mailbox);
+                        worker.fail("构建行索引", path, error, mailbox);
                     }
                 }
             })?;
@@ -856,7 +895,7 @@ impl Shared {
                 // 编辑或保存可能先于旧视口的读盘结束，新快照仍能独立处理已排队的导航。
                 document = replacement.clone();
             } else {
-                self.fail(Some(path), error, mailbox);
+                self.fail("读取视口", Some(path), error, mailbox);
                 return Ok(());
             }
         }

@@ -32,7 +32,7 @@ impl Session {
     /// 从当前快照中取得包含 byte 的词或逻辑行。坐标不含 BOM，文件尾表示最后一行的末端。
     pub fn select_unit(&self, byte: u64, unit: SelectionUnit) -> io::Result<SelectionTask> {
         if let Some(message) = self.shared.failure.get() {
-            return Err(io::Error::other(message.clone()));
+            return Err(message.as_io_error());
         }
         let identity = self.current_document().ok_or_else(Self::not_ready)?;
         if byte > identity.len() {
@@ -81,7 +81,7 @@ impl Session {
     /// 捕获此时的选区与版本，由后台解析字符边界及文本。释放任务或切换文档使结果失效。
     pub fn copy_selection(&self, range: Range<u64>) -> io::Result<SelectionTask<String>> {
         if let Some(error) = self.shared.failure.get() {
-            return Err(io::Error::other(error.clone()));
+            return Err(error.as_io_error());
         }
         let identity = self.current_document().ok_or_else(Self::not_ready)?;
         super::editing::validate_range(&range, identity.len())?;
@@ -114,7 +114,7 @@ impl<T> SelectionTask<T> {
 
     fn validate_session(&self, session: &Session) -> io::Result<()> {
         if let Some(error) = session.shared.failure.get() {
-            return Err(io::Error::other(error.clone()));
+            return Err(error.as_io_error());
         }
         if session
             .current_document()

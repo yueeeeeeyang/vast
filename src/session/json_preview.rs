@@ -34,7 +34,7 @@ impl JsonFormatTask {
     /// 从已就绪的当前快照启动。读盘、解析和写临时文件都在后台，错误通过 poll 交付。
     pub fn start(session: &Session) -> io::Result<Self> {
         if let Some(error) = session.shared.failure.get() {
-            return Err(io::Error::other(error.clone()));
+            return Err(error.as_io_error());
         }
         let document = session.selection_document()?;
         let path = session
@@ -87,7 +87,7 @@ impl JsonFormatTask {
         }
         if let Some(error) = session.shared.failure.get() {
             self.cancelled.store(true, Ordering::Release);
-            return Some(Err(io::Error::other(error.clone())));
+            return Some(Err(error.as_io_error()));
         }
         let file = crate::task::poll_result(&self.result, "JSON 格式化线程未返回结果")?;
         Some(file.and_then(|file| {

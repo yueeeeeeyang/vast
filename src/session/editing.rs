@@ -360,7 +360,7 @@ impl Session {
         let shared = self.shared.clone();
         let mut mailbox = shared.mailbox.lock().expect("请求邮箱已损坏");
         if let Some(message) = self.shared.failure.get() {
-            return Err(io::Error::other(message.clone()));
+            return Err(message.as_io_error());
         }
         if self.edited_document.is_none() {
             let snapshot = self.edit_snapshot()?;
