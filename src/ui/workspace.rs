@@ -4,6 +4,8 @@ mod divider;
 use departure::{TerminalAction, TerminalConfirmation};
 mod keyboard;
 mod menu;
+mod open;
+mod tree_actions;
 pub(super) use menu::{PaneCommand, scroll_menu, window_menu};
 
 use std::{
@@ -17,6 +19,7 @@ use vast::Session;
 use super::{
     Reader, STATUS_BAR_HEIGHT,
     file_actions::{self, OpenTarget},
+    folder_tree::FolderTree,
     split::{Direction, PaneId, SplitLayout},
     status,
     terminal::TerminalPane,
@@ -29,6 +32,16 @@ pub(super) enum Pane {
 }
 
 impl Pane {
+    /// 草稿创建失败时把错误留在原窗格，避免在布局中留下空分区。
+    fn new_untitled(ctx: &egui::Context) -> Result<Self, String> {
+        let mut reader = Reader::default();
+        reader.start_untitled(ctx);
+        match reader.notifications.message.take() {
+            Some(error) => Err(error),
+            None => Ok(Self::Document(Box::new(reader))),
+        }
+    }
+
     /// 在替换原窗格之前完成终端启动，失败时保留所选目录供界面提示。
     fn open_terminal(ctx: &egui::Context, directory: &std::path::Path) -> Result<Self, String> {
         TerminalPane::start(ctx, directory)
@@ -97,13 +110,6 @@ impl Pane {
             }
         }
     }
-
-    fn terminal_directory(&self) -> std::io::Result<PathBuf> {
-        match self {
-            Self::Document(reader) => reader.terminal_directory(),
-            Self::Terminal(terminal) => terminal.launch_directory(),
-        }
-    }
 }
 
 pub(crate) struct Workspace {
@@ -111,6 +117,9 @@ pub(crate) struct Workspace {
     pub(super) panes: BTreeMap<PaneId, Pane>,
     pub(super) layout: SplitLayout,
     pub(super) active: PaneId,
+    folder: Option<FolderTree>,
+    tree_task: Option<tree_actions::TreeTask>,
+    folder_divider: open::FolderDivider,
     // 原生退出依次询问有在途任务或修改的窗格；取消时所有文档仍在。
     remaining_on_quit: Option<VecDeque<PaneId>>,
     divider_drag: Option<divider::DividerDrag>,
@@ -118,7 +127,7 @@ pub(crate) struct Workspace {
     quit_confirmed: bool,
     terminal_notice: Option<String>,
     terminal_confirmation: Option<TerminalConfirmation>,
-    opening_terminal_file: Option<Box<Reader>>,
+    pending_file: Option<open::PendingFile>,
     displayed_terminal_title: Option<String>,
 }
 
@@ -126,13 +135,13 @@ impl Workspace {
     /// 在一个原生窗口中创建首个文档，并为整个窗口安装字体和主题。
     pub(crate) fn new_window(
         ctx: &egui::Context,
-        initial_file: Option<PathBuf>,
+        initial_path: Option<PathBuf>,
         startup: StartupWindow,
     ) -> Self {
         Reader::apply_theme(ctx, egui::ThemePreference::Dark);
         Self {
             startup,
-            ..Self::new(ctx, initial_file)
+            ..Self::new(ctx, initial_path)
         }
     }
 
@@ -161,8 +170,16 @@ impl Workspace {
         window
     }
 
-    pub(super) fn new(ctx: &egui::Context, initial_file: Option<PathBuf>) -> Self {
-        Self::with_pane(Pane::Document(Box::new(Reader::new(ctx, initial_file))))
+    pub(super) fn new(ctx: &egui::Context, initial_path: Option<PathBuf>) -> Self {
+        let (file, folder) = match initial_path {
+            Some(path) if path.is_dir() => (None, Some(path)),
+            file => (file, None),
+        };
+        let mut window = Self::with_pane(Pane::Document(Box::new(Reader::new(ctx, file))));
+        if let Some(folder) = folder {
+            window.open_folder(ctx, folder, None);
+        }
+        window
     }
 
     fn with_pane(pane: Pane) -> Self {
@@ -171,13 +188,16 @@ impl Workspace {
             panes: BTreeMap::from([(PaneId::ROOT, pane)]),
             layout: SplitLayout::default(),
             active: PaneId::ROOT,
+            folder: None,
+            tree_task: None,
+            folder_divider: Default::default(),
             remaining_on_quit: None,
             divider_drag: None,
             last_divider_click: None,
             quit_confirmed: false,
             terminal_notice: None,
             terminal_confirmation: None,
-            opening_terminal_file: None,
+            pending_file: None,
             displayed_terminal_title: None,
         }
     }
@@ -211,27 +231,21 @@ impl Workspace {
 
     fn split(&mut self, ctx: &egui::Context, direction: Direction) {
         let pane = match &self.panes[&self.active] {
-            Pane::Document(_) => {
-                let mut reader = Reader::default();
-                reader.start_untitled(ctx);
-                if let Some(error) = reader.notifications.message.take() {
-                    self.report_error(ctx, error);
-                    return;
-                }
-                Pane::Document(Box::new(reader))
-            }
-            Pane::Terminal(terminal) => match terminal
+            Pane::Document(_) => Pane::new_untitled(ctx),
+            Pane::Terminal(terminal) => terminal
                 .launch_directory()
                 .and_then(|directory| TerminalPane::start(ctx, &directory))
-            {
-                Ok(terminal) => Pane::Terminal(Box::new(terminal)),
-                Err(error) => {
-                    self.report_error(ctx, format!("无法拆分终端：{error}"));
-                    return;
-                }
-            },
+                .map(|terminal| Pane::Terminal(Box::new(terminal)))
+                .map_err(|error| format!("无法拆分终端：{error}")),
         };
-        // 先创建内容，再调整布局；目录已删除或启动 Shell 失败时保留原来的分区和焦点。
+        match pane {
+            Ok(pane) => self.insert_split(ctx, direction, pane),
+            Err(error) => self.report_error(ctx, error),
+        }
+    }
+
+    /// 只把就绪的内容插入活动窗格旁边，使取消或失败的打开操作保留原布局。
+    fn insert_split(&mut self, ctx: &egui::Context, direction: Direction, pane: Pane) {
         let id = self
             .layout
             .split(self.active, direction)
@@ -251,6 +265,39 @@ impl Workspace {
     /// 先建立新会话，只有成功后才释放原文档或原终端。
     pub(super) fn start_terminal(&mut self, ctx: &egui::Context, directory: PathBuf) {
         self.request_terminal_action(ctx, TerminalAction::OpenTerminal(directory));
+    }
+
+    /// 在打开位置分流前确定工作目录，四向分屏和独立窗口沿用同一选择。
+    fn terminal_directory(&self) -> std::io::Result<PathBuf> {
+        match &self.panes[&self.active] {
+            Pane::Document(reader) => {
+                reader.terminal_directory(self.folder.as_ref().map(FolderTree::root))
+            }
+            Pane::Terminal(terminal) => terminal.launch_directory(),
+        }
+    }
+
+    /// 从活动窗格启动终端，只有在当前位置打开时才需确认离开。
+    fn open_terminal(&mut self, ctx: &egui::Context, target: OpenTarget) {
+        let directory = match self.terminal_directory() {
+            Ok(directory) => directory,
+            Err(error) => {
+                self.report_error(ctx, format!("无法确定终端目录：{error}"));
+                return;
+            }
+        };
+        match target {
+            OpenTarget::CurrentWindow => self.start_terminal(ctx, directory),
+            OpenTarget::NewWindow => {
+                if let Err(error) = crate::window::open_terminal_window(ctx, &directory) {
+                    self.report_error(ctx, format!("无法打开独立终端窗口：{error}"));
+                }
+            }
+            OpenTarget::Split(direction) => match Pane::open_terminal(ctx, &directory) {
+                Ok(pane) => self.insert_split(ctx, direction, pane),
+                Err(error) => self.report_error(ctx, error),
+            },
+        }
     }
 
     fn replace_with_terminal(&mut self, ctx: &egui::Context, directory: PathBuf) {
@@ -281,48 +328,20 @@ impl Workspace {
                     self.request_terminal_action(ctx, TerminalAction::CloseSplit);
                 }
             }
-            PaneCommand::OpenTerminal | PaneCommand::NewTerminalWindow => {
-                match self.active_pane().terminal_directory() {
-                    Ok(directory) if matches!(command, PaneCommand::OpenTerminal) => {
-                        self.start_terminal(ctx, directory)
-                    }
-                    Ok(directory) => {
-                        if let Err(error) = crate::window::open_terminal_window(ctx, &directory) {
-                            self.report_error(ctx, format!("无法打开独立终端窗口：{error}"));
-                        }
-                    }
-                    Err(error) => self.report_error(ctx, format!("无法确定终端目录：{error}")),
-                }
-            }
+            PaneCommand::OpenTerminal(target) => self.open_terminal(ctx, target),
             PaneCommand::NewWindow => {
                 if let Err(error) = crate::window::open_new_window(ctx, None) {
                     self.report_error(ctx, format!("无法打开新窗口：{error}"));
                 }
             }
             PaneCommand::OpenFile(target) => {
-                if let Some(path) = file_actions::choose_open_path() {
-                    self.open_selected_file(ctx, target, path);
-                }
+                self.accept_picker(ctx, target, file_actions::choose_open_path());
             }
-        }
-    }
-
-    /// 文件选择器返回路径后，只有替换当前窗格才需要原终端授权。
-    pub(super) fn open_selected_file(
-        &mut self,
-        ctx: &egui::Context,
-        target: OpenTarget,
-        path: PathBuf,
-    ) {
-        match target {
-            OpenTarget::CurrentWindow => {
-                self.request_terminal_action(ctx, TerminalAction::OpenFile(path));
+            #[cfg(not(target_os = "macos"))]
+            PaneCommand::OpenFolder(target) => {
+                self.accept_picker(ctx, target, Ok(file_actions::choose_open_folder()));
             }
-            OpenTarget::NewWindow => {
-                if let Err(error) = crate::window::open_new_window(ctx, Some(&path)) {
-                    self.report_error(ctx, format!("无法在新窗口打开 {}：{error}", path.display()));
-                }
-            }
+            PaneCommand::OpenPath(path) => self.open_current_path(ctx, path),
         }
     }
 
@@ -416,7 +435,7 @@ impl Workspace {
     }
 
     pub(super) fn show(&mut self, ctx: &egui::Context) {
-        self.poll_terminal_file(ctx);
+        self.poll_open_file(ctx);
         for reader in self.panes.values_mut().filter_map(Pane::reader_mut) {
             reader.poll_document(ctx);
         }
@@ -429,18 +448,31 @@ impl Workspace {
                 let has_status = is_split
                     || match &self.panes[&self.active] {
                         Pane::Terminal(_) => true,
-                        Pane::Document(reader) => reader
-                            .documents
-                            .display()
-                            .and_then(Session::length)
-                            .is_some(),
+                        Pane::Document(reader) => {
+                            reader.documents.media().is_some()
+                                || reader
+                                    .documents
+                                    .display()
+                                    .and_then(Session::length)
+                                    .is_some()
+                        }
                     };
                 let bottom = if has_status {
                     (bounds.bottom() - STATUS_BAR_HEIGHT).max(bounds.top())
                 } else {
                     bounds.bottom()
                 };
-                let (rects, divider_input) = self.resize_panes(ctx, bounds.with_max_y(bottom));
+                // 先给公共状态栏留出整行，再划分目录树和窗格的绘制与交互区域。
+                let body = bounds.with_max_y(bottom);
+                let mut body_ui =
+                    ui.new_child(UiBuilder::new().id_salt("工作区内容").max_rect(body));
+                body_ui.shrink_clip_rect(body);
+                let folder_rect = self.show_folder(&mut body_ui).map(|folder| {
+                    command = folder.inner.map(PaneCommand::OpenPath);
+                    folder.response.rect
+                });
+                let content = body_ui.available_rect_before_wrap();
+                let (rects, divider_input) = self.resize_panes(ctx, content);
                 let keep_focus = if divider_input
                     && self.panes[&self.active]
                         .reader()
@@ -482,8 +514,15 @@ impl Workspace {
                 for divider in rects.dividers {
                     divider.show_handle(ui, self.divider_drag);
                 }
+                if let Some(rect) = folder_rect {
+                    self.folder_divider
+                        .show_handle(&body_ui, rect, !self.has_modal());
+                }
                 if has_status {
                     let bar = bounds.with_min_y(bottom);
+                    if has_window_modal {
+                        ui.disable();
+                    }
                     match self.active_pane() {
                         Pane::Document(reader) => {
                             if reader.jump.is_open || reader.files.has_dialog() {
@@ -502,6 +541,7 @@ impl Workspace {
         if let Some(command) = command {
             self.execute(ctx, command);
         }
+        self.update_tree_actions(ctx);
         self.handle_native_close(ctx);
         if let Some(reader) = self.active_pane().reader_mut() {
             reader.confirm_departure(ctx);
@@ -516,16 +556,19 @@ impl Workspace {
         for reader in self.panes.values_mut().filter_map(Pane::reader_mut) {
             reader.poll_json(ctx);
         }
-        match self.panes.get_mut(&self.active).expect("活动窗格必须存在") {
-            Pane::Document(reader) => {
-                self.displayed_terminal_title = None;
-                reader.update_title(ctx);
-            }
-            Pane::Terminal(terminal) => {
-                let title = terminal.title();
-                if self.displayed_terminal_title.as_deref() != Some(title) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.into()));
-                    self.displayed_terminal_title = Some(title.into());
+        // 目录窗口在切换根目录时设置标题；单独打开的文件和终端才跟随活动窗格。
+        if self.folder.is_none() {
+            match self.panes.get_mut(&self.active).expect("活动窗格必须存在") {
+                Pane::Document(reader) => {
+                    self.displayed_terminal_title = None;
+                    reader.update_title(ctx);
+                }
+                Pane::Terminal(terminal) => {
+                    let title = terminal.title();
+                    if self.displayed_terminal_title.as_deref() != Some(title) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.into()));
+                        self.displayed_terminal_title = Some(title.into());
+                    }
                 }
             }
         }

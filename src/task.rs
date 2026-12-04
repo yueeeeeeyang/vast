@@ -1,6 +1,7 @@
 use std::{
     io,
     panic::{self, AssertUnwindSafe},
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -9,8 +10,31 @@ use std::{
     thread,
 };
 
+/// 写入期间保存起始文档与实际输出的位置，用于协调回收文件或其上级目录。
+pub(crate) struct WritePaths {
+    pub(crate) source: Option<PathBuf>,
+    destination: PathBuf,
+}
+
+impl WritePaths {
+    pub(crate) fn new(source: Option<&Path>, destination: &Path) -> Self {
+        Self {
+            source: source.map(Path::to_owned),
+            destination: destination.to_owned(),
+        }
+    }
+
+    pub(crate) fn uses(&self, path: &Path) -> bool {
+        self.destination.starts_with(path)
+            || self
+                .source
+                .as_ref()
+                .is_some_and(|source| source.starts_with(path))
+    }
+}
+
 /// 一次性读取不阻塞界面，接收端释放时撤回后台工作。
-pub(crate) struct ReadTask<T> {
+pub struct ReadTask<T> {
     cancelled: Arc<AtomicBool>,
     result: Receiver<io::Result<T>>,
     disconnected: &'static str,
@@ -37,7 +61,7 @@ impl<T> ReadTask<T> {
     }
 
     /// 在线程中运行只读计算。启动失败同步返回，结果和意外退出均在通知后可领取。
-    pub(crate) fn spawn(
+    pub fn spawn(
         name: &'static str,
         disconnected: &'static str,
         notify: Arc<dyn Fn() + Send + Sync>,
@@ -60,7 +84,7 @@ impl<T> ReadTask<T> {
     }
 
     /// 未完成时返回空值；领取一次后调用者应释放任务。
-    pub(crate) fn poll(&self) -> Option<io::Result<T>> {
+    pub fn poll(&self) -> Option<io::Result<T>> {
         poll_result(&self.result, self.disconnected)
     }
 

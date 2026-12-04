@@ -156,6 +156,20 @@ impl Session {
         self.saved_revision != Some(self.revision())
     }
 
+    /// 文件被移到回收站后，将尚未保存的编辑保留为未命名草稿。返回是否解除了路径绑定。
+    /// 调用前应先领取在途保存结果，避免旧任务把草稿重新绑定到原路径。
+    pub fn detach_unsaved_file(&mut self) -> bool {
+        if !self.is_dirty() || self.path.is_none() {
+            return false;
+        }
+        // 保留快照和撤销栈。即使撤销回原文件的最后一次保存，磁盘上也没有这个草稿。
+        self.path = None;
+        self.saved_source = None;
+        self.saved_revision = None;
+        self.set_detected_language(None);
+        true
+    }
+
     /// 返回当前文档版本，初次打开的版本编号为零。
     pub fn revision(&self) -> u64 {
         self.history
@@ -215,7 +229,7 @@ impl Session {
                 }
             }
             self.path = Some(path);
-            self.select_highlight_language(target_language);
+            self.set_detected_language(target_language);
         }
         self.saved_source = Some(source);
         self.saved_revision = revision;
@@ -234,7 +248,7 @@ impl Session {
             Some(source),
             self.shared.notify.clone(),
         )?;
-        reopened.set_highlight_enabled(self.highlight_requested);
+        reopened.copy_highlight_settings(self);
         reopened.word_wrap = self.word_wrap;
         let (rows, columns) = self.dimensions;
         let anchor = self.view.as_ref().map_or(0, |view| view.anchor);

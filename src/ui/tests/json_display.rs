@@ -6,7 +6,7 @@ const FORMAT: &str = "Format JSON";
 const WINDOW: Vec2 = egui::vec2(900.0, 600.0);
 
 /// 通过实际绘制的勾选标记和分隔线检查菜单，然后切换显示模式。
-fn toggle_format(ctx: &egui::Context, reader: &mut Reader, checked: bool) {
+pub(super) fn toggle_format(ctx: &egui::Context, reader: &mut Reader, checked: bool) {
     click(
         ctx,
         reader,
@@ -40,6 +40,56 @@ fn toggle_format(ctx: &egui::Context, reader: &mut Reader, checked: bool) {
     });
     assert_eq!(checkmark, checked);
     click(ctx, reader, format, PointerButton::Primary);
+}
+
+#[test]
+fn moving_a_dirty_json_to_trash_preserves_source_undo_and_asks_for_a_new_save_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("草稿目录");
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("data.json");
+    fs::write(&path, r#"{"n":1}"#).unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(path.clone()));
+    // 在首帧前先改动已读入的文本，使默认格式化视图使用有修改的版本。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let source = reader.documents.source_mut().unwrap();
+    while !source.is_editable() {
+        source.poll();
+        assert!(
+            source.error().is_none() && Instant::now() < deadline,
+            "{:?}",
+            source.error()
+        );
+        thread::yield_now();
+    }
+    source.replace(5..6, "2").unwrap();
+    markdown_modes::await_label(&ctx, &mut reader, r#"  "n": 2"#);
+    // 用临时目录内的移动模拟系统回收成功的回调，正常测试不写入用户的回收站。
+    fs::rename(&folder, dir.path().join("已移走")).unwrap();
+    reader.on_tree_trashed(&ctx, &folder);
+    let source = reader.documents.display_mut().unwrap();
+    assert!(source.path().is_none() && source.is_editable() && source.is_dirty());
+    assert_eq!(source.read_text(0..7).unwrap(), r#"{"n":2}"#);
+    assert!(source.undo().unwrap().is_some());
+    assert_eq!(source.read_text(0..7).unwrap(), r#"{"n":1}"#);
+    assert!(source.is_dirty(), "失去原路径后，撤销仍要提示保存");
+    assert!(source.redo().unwrap().is_some());
+    reader.save_with_dialog(&ctx, || None);
+    assert!(!path.exists());
+    let new_path = dir.path().join("保留.txt");
+    reader.save_with_dialog(&ctx, || Some(new_path.clone()));
+    assert!(reader.has_write_under(&new_path));
+    assert!(!reader.has_write_under(&folder));
+    while reader.has_write_under(&new_path) {
+        frame(&ctx, &mut reader, Default::default());
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(reader.documents.path(), Some(new_path.as_path()));
+    assert!(!reader.has_write_under(&new_path));
+    assert_eq!(fs::read_to_string(new_path).unwrap(), r#"{"n":2}"#);
+    assert!(!path.exists());
 }
 
 #[test]

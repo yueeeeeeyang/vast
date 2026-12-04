@@ -1,4 +1,4 @@
-use super::{INVALID_IMAGE, PIXEL_LIMIT, check_cancelled, check_pixels, decode_error};
+use super::{INVALID_IMAGE, ImageSource, PIXEL_LIMIT, check_cancelled, check_pixels, decode_error};
 use eframe::egui::ColorImage;
 use resvg::{
     tiny_skia,
@@ -6,7 +6,7 @@ use resvg::{
 };
 use std::sync::atomic::AtomicBool;
 
-const UNBOUNDED_SVG: &str = "远程 SVG 含有无法限定像素开销的资源或效果。";
+const UNBOUNDED_SVG: &str = "SVG 含有无法限定像素开销的资源或效果。";
 const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
 const MAX_XML_NODES: u32 = 100_000;
 
@@ -90,6 +90,7 @@ pub(super) fn decode(
     bytes: &[u8],
     cancelled: &AtomicBool,
     limit: u64,
+    source: ImageSource,
 ) -> Result<ColorImage, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| INVALID_IMAGE)?;
     let doc = roxmltree::Document::parse_with_options(
@@ -107,6 +108,10 @@ pub(super) fn decode(
         check_cancelled(cancelled)?;
         if matches!(node.tag_name().name(), "image" | "feImage") {
             return Err(UNBOUNDED_SVG.into());
+        }
+        // 项目使用基础矢量栅格器，渲染器会跳过文字；文件预览应告知用户内容会缺失。
+        if matches!(source, ImageSource::File) && node.has_tag_name((SVG_NAMESPACE, "text")) {
+            return Err("此 SVG 包含预览暂不支持的文字元素，可从右键菜单查看源码。".into());
         }
     }
     let options = usvg::Options {

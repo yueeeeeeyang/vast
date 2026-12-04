@@ -6,7 +6,7 @@ use super::Session;
 use crate::{
     Row, SyntaxSpan,
     document::Document,
-    highlight::{HighlightWorker, SyntaxLanguage},
+    highlight::{HighlightWorker, LanguageMode, SyntaxLanguage},
 };
 
 pub(super) struct Highlighting {
@@ -57,22 +57,23 @@ impl Session {
     /// 返回当前语言的行注释前缀。没有行注释语法或尚未识别语言时返回空值，关闭着色不影响结果。
     pub fn line_comment_prefix(&self) -> Option<&'static str> {
         use SyntaxLanguage::*;
-        match self.highlight_language? {
-            Java | Jsonc | Rust => Some("//"),
-            Properties | Python | Shell => Some("#"),
+        match self.highlight_language()? {
+            C | CHeader | Cpp | Go | Java | JavaScript | Jsonc | ObjectiveC | Rust | Tsx
+            | TypeScript => Some("//"),
+            Properties | Python | Shell | Toml => Some("#"),
             Sql => Some("--"),
-            Html | Json | Log | Markdown | ThreadDump | Xml => None,
+            Css | Html | Json | Log | Markdown | ThreadDump | Xml => None,
         }
     }
 
     /// 按文档格式启用 Markdown 视图，关闭源码着色后仍可阅读预览。
     pub fn is_markdown(&self) -> bool {
-        self.highlight_language == Some(SyntaxLanguage::Markdown)
+        self.detected_language == Some(SyntaxLanguage::Markdown)
     }
 
-    /// 当前文件名或已识别的正文格式是否有关联的语法规则。
+    /// 文件自动识别或手选的当前语言是否有关联的语法规则。
     pub fn supports_highlighting(&self) -> bool {
-        self.highlight_language.is_some()
+        self.highlight_language().is_some()
     }
 
     /// 当前会话是否启用语法着色。
@@ -80,30 +81,63 @@ impl Session {
         self.highlight.is_some()
     }
 
-    /// 开关只影响当前文件，关闭时丢弃已有结果并通知后台停止。
-    pub fn set_highlight_enabled(&mut self, enabled: bool) {
-        self.highlight_requested = enabled;
-        if !enabled {
-            self.highlight = None;
-            if let Some(frame) = &mut self.edit_frame {
-                frame.colors = Arc::default();
-            }
-            self.finish_edit_view();
-        } else if self.highlight.is_none()
-            && let Some(language) = self.highlight_language
-        {
-            self.highlight = Some(Highlighting::new(language, self.shared.notify.clone()));
+    /// 返回综合用户选择和文件识别的实际语言，纯文本没有词法规则。
+    pub fn highlight_language(&self) -> Option<SyntaxLanguage> {
+        match self.language_mode {
+            LanguageMode::Auto => self.detected_language,
+            LanguageMode::PlainText => None,
+            LanguageMode::Manual(language) => Some(language),
         }
     }
 
-    /// 异步识别或另存为改变语法时，更换着色线程并保留用户选择的开关。
-    pub(super) fn select_highlight_language(&mut self, language: Option<SyntaxLanguage>) {
-        if self.highlight_language != language {
-            let requested = self.highlight_requested;
-            self.set_highlight_enabled(false);
-            self.highlight_language = language;
-            self.set_highlight_enabled(requested);
+    /// 返回当前文件的自动或手动选择，用于在菜单中标记选中项。
+    pub fn language_mode(&self) -> LanguageMode {
+        self.language_mode
+    }
+
+    /// 手选语言或恢复自动时立即应用着色，保留文档内容、光标和编辑历史。
+    pub fn set_language_mode(&mut self, mode: LanguageMode) {
+        self.language_mode = mode;
+        self.set_highlight_enabled(true);
+    }
+
+    /// 同一文档的重新解码或排版视图沿用用户设置，各自按自己的原文识别语言。
+    pub fn copy_highlight_settings(&mut self, source: &Session) {
+        self.language_mode = source.language_mode;
+        self.set_highlight_enabled(source.highlight_requested);
+    }
+
+    /// 开关只影响当前文件，关闭时丢弃已有结果并通知后台停止。
+    pub fn set_highlight_enabled(&mut self, enabled: bool) {
+        self.highlight_requested = enabled;
+        self.refresh_highlighter();
+    }
+
+    /// 后台取样和另存为更新自动识别结果，即使手选了其他语言也可随时恢复自动。
+    pub(super) fn set_detected_language(&mut self, language: Option<SyntaxLanguage>) {
+        self.detected_language = language;
+        self.refresh_highlighter();
+    }
+
+    fn refresh_highlighter(&mut self) {
+        let language = self
+            .highlight_language()
+            .filter(|_| self.highlight_requested && self.shared.failure.get().is_none());
+        if language
+            == self
+                .highlight
+                .as_ref()
+                .map(|highlight| highlight.worker.language())
+        {
+            return;
         }
+        self.highlight = None;
+        if let Some(frame) = &mut self.edit_frame {
+            frame.colors = Arc::default();
+        }
+        self.finish_edit_view();
+        self.highlight =
+            language.map(|language| Highlighting::new(language, self.shared.notify.clone()));
     }
 
     /// 仅在可见片段变更后发布请求。各行分别提供文档范围，横向裁切和超长行之间的空隙不占用结果缓存。
@@ -147,6 +181,16 @@ mod tests {
         assert_eq!(session.line_comment_prefix(), None);
         session.set_highlight_enabled(false);
         for (filename, expected) in [
+            ("main.c", Some("//")),
+            ("view.H", Some("//")),
+            ("main.cpp", Some("//")),
+            ("View.m", Some("//")),
+            ("theme.css", None),
+            ("main.go", Some("//")),
+            ("script.js", Some("//")),
+            ("Cargo.toml", Some("#")),
+            ("main.ts", Some("//")),
+            ("main.tsx", Some("//")),
             ("Main.java", Some("//")),
             ("config.jsonc", Some("//")),
             ("main.rs", Some("//")),
@@ -162,7 +206,7 @@ mod tests {
             ("config.xml", None),
             ("README", None),
         ] {
-            session.select_highlight_language(SyntaxLanguage::from_path(Path::new(filename)));
+            session.set_detected_language(SyntaxLanguage::from_path(Path::new(filename)));
             assert_eq!(session.line_comment_prefix(), expected, "{filename}");
             assert!(!session.is_highlight_enabled());
         }

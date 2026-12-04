@@ -174,6 +174,11 @@ impl MarkdownRenderer {
                 egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(SIDE_MARGIN, VERTICAL_MARGIN))
                     .show(ui, |ui| {
+                        if ui.visuals().dark_mode {
+                            // 正文沿用编辑区的近白色，链接和强调文字仍由各自的样式取色。
+                            let body = crate::ui::grid::editor_text_color(ui.visuals());
+                            ui.visuals_mut().widgets.noninteractive.fg_stroke.color = body;
+                        }
                         remote.paint(ui, |ui| {
                             for page in &mut pages {
                                 page.paint(ui, metrics.0);
@@ -198,7 +203,7 @@ impl MarkdownRenderer {
             start..end
         });
         let (drag, horizontal_thumb) =
-            crate::ui::scrollbar::preview_bars(ui, &mut area, document_window);
+            crate::ui::scrollbar::scroll_area_bars(ui, &mut area, document_window);
         self.horizontal_thumb = horizontal_thumb;
         let (top, pixels) = page_at_offset(&pages, area.state.offset.y);
         let previous = self.page;

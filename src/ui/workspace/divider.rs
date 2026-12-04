@@ -8,6 +8,30 @@ use crate::ui::split::{Axis, Divider, PaneId, PaneRects, SplitLayout};
 
 const HOVER_STROKE_BLEND: f32 = 0.25;
 
+/// 热区从线向右或向下展开，相邻窗格贴右、贴底的滚动条仍可拖动。
+pub(super) fn grip_rect(ui: &egui::Ui, line: Rect, parent: Rect, axis: Axis) -> Rect {
+    let axis = axis.index();
+    let mut grip = line;
+    let room = parent.max[axis] - grip.max[axis];
+    grip.max[axis] += (2.0 * ui.style().interaction.resize_grab_radius_side).min(room * 0.5);
+    grip
+}
+
+/// 在正文之后统一绘制分隔线并设置光标，避免编辑区覆盖悬停和拖动反馈。
+pub(super) fn paint_divider(ui: &egui::Ui, line: Rect, cursor: CursorIcon, highlighted: bool) {
+    let widgets = &ui.visuals().widgets;
+    let border = widgets.noninteractive.bg_stroke.color;
+    let color = if highlighted {
+        border.lerp_to_gamma(widgets.hovered.bg_stroke.color, HOVER_STROKE_BLEND)
+    } else {
+        border
+    };
+    ui.painter().rect_filled(line, 0, color);
+    if highlighted {
+        ui.ctx().set_cursor_icon(cursor);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct DividerDrag {
     id: PaneId,
@@ -77,11 +101,7 @@ impl Divider {
 
     /// 单独的交互层让菜单可以盖住分隔线，也让相邻的正文与滚动条识别这次按压的归属。
     pub(super) fn show_handle(self, ui: &egui::Ui, dragging: Option<DividerDrag>) {
-        // 热区从线向右或向下展开，使相邻窗格贴右、贴底的滚动条仍可拖动。
-        let axis = self.axis.index();
-        let mut grip = self.line;
-        let room = self.parent.max[axis] - grip.max[axis];
-        grip.max[axis] += (2.0 * ui.style().interaction.resize_grab_radius_side).min(room * 0.5);
+        let grip = grip_rect(ui, self.line, self.parent, self.axis);
         let layer = self.layer();
         let handle = egui::Area::new(layer.id)
             .order(layer.order)
@@ -92,19 +112,8 @@ impl Divider {
             .show(ui.ctx(), |ui| ui.set_min_size(grip.size()))
             .response;
         let held = dragging.is_some_and(|drag| drag.id == self.id);
-        let hovered = handle.hovered() && dragging.is_none();
-        let widgets = &ui.visuals().widgets;
-        let border = widgets.noninteractive.bg_stroke.color;
-        // 悬停与拖动只略微增强边线，长分隔线不会抢过正文或选区的视觉重点。
-        let color = if held || hovered {
-            border.lerp_to_gamma(widgets.hovered.bg_stroke.color, HOVER_STROKE_BLEND)
-        } else {
-            border
-        };
-        ui.painter().rect_filled(self.line, 0, color);
-        if held || hovered {
-            ui.ctx().set_cursor_icon(self.cursor());
-        }
+        let hovered = handle.hover_pos().is_some() && dragging.is_none();
+        paint_divider(ui, self.line, self.cursor(), held || hovered);
     }
 }
 

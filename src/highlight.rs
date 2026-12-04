@@ -1,8 +1,13 @@
 //! 语法高亮独立于视口读取。冷跳转在后台从当前语言的词法检查点续扫，界面只读取已就绪的颜色。
 
+mod c_family;
+mod css;
 mod detect;
+mod ecmascript;
+mod go;
 mod java;
 mod json;
+mod lexical;
 mod log;
 mod markdown;
 mod markup;
@@ -12,8 +17,13 @@ mod rust;
 mod shell;
 mod sql;
 mod thread_dump;
+mod toml;
 mod word;
 
+use c_family::CFamilyLexer;
+use css::CssLexer;
+use ecmascript::EcmaLexer;
+use go::GoLexer;
 use java::JavaLexer;
 use json::JsonLexer;
 use markdown::MarkdownLexer;
@@ -38,6 +48,7 @@ use std::{
 
 use crate::{document::Document, encoding::TextEncoding, position::DocumentOffset};
 use thread_dump::ThreadDumpLexer;
+use toml::TomlLexer;
 
 /// 与主题无关的词法类别，颜色由桌面端决定。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,49 +76,114 @@ fn scan_line_comment(
     len
 }
 
+/// 手动选择只覆盖当前文档的着色，保留自动识别结果以便随时恢复。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LanguageMode {
+    #[default]
+    Auto,
+    PlainText,
+    Manual(SyntaxLanguage),
+}
+
+/// 编辑器支持的词法规则，源码与排版预览共用。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SyntaxLanguage {
+pub enum SyntaxLanguage {
+    C,
+    CHeader,
+    Cpp,
+    Css,
+    Go,
     Html,
     Java,
+    JavaScript,
     Json,
     Jsonc,
     Log,
     Markdown,
+    ObjectiveC,
     Properties,
     Python,
     Rust,
     Shell,
     Sql,
     ThreadDump,
+    Toml,
+    Tsx,
+    TypeScript,
     Xml,
 }
 
 impl SyntaxLanguage {
+    const EXTENSIONS: &[(SyntaxLanguage, &[&str])] = &[
+        (SyntaxLanguage::C, &["c"]),
+        (SyntaxLanguage::CHeader, &["h"]),
+        (SyntaxLanguage::Cpp, &["cpp"]),
+        (SyntaxLanguage::Css, &["css"]),
+        (SyntaxLanguage::Go, &["go"]),
+        (SyntaxLanguage::Html, &["html"]),
+        (SyntaxLanguage::Java, &["java"]),
+        (SyntaxLanguage::JavaScript, &["js"]),
+        (
+            SyntaxLanguage::Json,
+            &["json", "jsonl", "ndjson", "geojson", "ipynb"],
+        ),
+        (SyntaxLanguage::Jsonc, &["jsonc"]),
+        (SyntaxLanguage::Log, &["log"]),
+        (SyntaxLanguage::Markdown, &["md"]),
+        (SyntaxLanguage::ObjectiveC, &["m"]),
+        (SyntaxLanguage::Properties, &["properties"]),
+        (SyntaxLanguage::Python, &["py", "pyi", "pyw"]),
+        (SyntaxLanguage::Rust, &["rs"]),
+        (SyntaxLanguage::Shell, &["sh"]),
+        (SyntaxLanguage::Sql, &["sql"]),
+        (
+            SyntaxLanguage::ThreadDump,
+            &["jstack", "tdump", "threaddump"],
+        ),
+        (SyntaxLanguage::Toml, &["toml"]),
+        (SyntaxLanguage::Tsx, &["tsx"]),
+        (SyntaxLanguage::TypeScript, &["ts"]),
+        (SyntaxLanguage::Xml, &["xml", "svg"]),
+    ];
+
+    /// 返回状态栏可选的全部语言，与文件名识别使用同一份清单。
+    pub fn all() -> impl Iterator<Item = Self> {
+        Self::EXTENSIONS.iter().map(|&(language, _)| language)
+    }
+
+    /// 返回编辑器展示的语言名称，独立于用于识别文件的扩展名。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::C => "C",
+            Self::CHeader => "C Header",
+            Self::Cpp => "C++",
+            Self::Css => "CSS",
+            Self::Go => "Go",
+            Self::Html => "HTML",
+            Self::Java => "Java",
+            Self::JavaScript => "JavaScript",
+            Self::Json => "JSON",
+            Self::Jsonc => "JSONC",
+            Self::Log => "Log",
+            Self::Markdown => "Markdown",
+            Self::ObjectiveC => "Objective-C",
+            Self::Properties => "Properties",
+            Self::Python => "Python",
+            Self::Rust => "Rust",
+            Self::Shell => "Shell",
+            Self::Sql => "SQL",
+            Self::ThreadDump => "JVM Thread Dump",
+            Self::Toml => "TOML",
+            Self::Tsx => "TSX",
+            Self::TypeScript => "TypeScript",
+            Self::Xml => "XML",
+        }
+    }
+
     /// 根据扩展名选择词法规则，忽略大小写。
     pub(crate) fn from_path(path: &Path) -> Option<Self> {
         let extension = path.extension()?;
-        const EXTENSIONS: &[(SyntaxLanguage, &[&str])] = &[
-            (SyntaxLanguage::Html, &["html"]),
-            (SyntaxLanguage::Java, &["java"]),
-            (
-                SyntaxLanguage::Json,
-                &["json", "jsonl", "ndjson", "geojson", "ipynb"],
-            ),
-            (SyntaxLanguage::Jsonc, &["jsonc"]),
-            (SyntaxLanguage::Log, &["log"]),
-            (SyntaxLanguage::Markdown, &["md"]),
-            (SyntaxLanguage::Properties, &["properties"]),
-            (SyntaxLanguage::Python, &["py", "pyi", "pyw"]),
-            (SyntaxLanguage::Rust, &["rs"]),
-            (SyntaxLanguage::Shell, &["sh"]),
-            (SyntaxLanguage::Sql, &["sql"]),
-            (
-                SyntaxLanguage::ThreadDump,
-                &["jstack", "tdump", "threaddump"],
-            ),
-            (SyntaxLanguage::Xml, &["xml"]),
-        ];
-        EXTENSIONS.iter().find_map(|(language, names)| {
+        Self::EXTENSIONS.iter().find_map(|(language, names)| {
             names
                 .iter()
                 .any(|name| extension.eq_ignore_ascii_case(name))
@@ -118,6 +194,7 @@ impl SyntaxLanguage {
     /// 前看仅供确认页尾词元，长度按最宽的 UTF-16 编码计。Java 名称可能等候调用括号，Rust 原始字符串最多含 255 个井号。
     fn lookahead(self) -> u64 {
         match self {
+            Self::C | Self::CHeader | Self::Cpp | Self::ObjectiveC => 2 * c_family::NAME_LOOKAHEAD,
             Self::Java => 2 * java::NAME_LOOKAHEAD,
             Self::Log | Self::ThreadDump => 2 * thread_dump::LINE_PREFIX_LIMIT,
             Self::Markdown => 2 * markdown::EMPHASIS_LOOKAHEAD,
@@ -163,6 +240,10 @@ struct LexerState {
 
 #[derive(Clone)]
 enum Lexer {
+    CFamily(CFamilyLexer),
+    Css(CssLexer),
+    EcmaScript(EcmaLexer),
+    Go(GoLexer),
     Java(JavaLexer),
     Json(JsonLexer),
     Log(ThreadDumpLexer),
@@ -173,15 +254,25 @@ enum Lexer {
     Rust(RustLexer),
     Shell(ShellLexer),
     Sql(SqlLexer),
+    Toml(TomlLexer),
 }
 
 impl LexerState {
     fn new(language: SyntaxLanguage) -> Self {
         let lexer = match language {
+            SyntaxLanguage::C
+            | SyntaxLanguage::CHeader
+            | SyntaxLanguage::Cpp
+            | SyntaxLanguage::ObjectiveC => Lexer::CFamily(CFamilyLexer::new(language)),
+            SyntaxLanguage::Css => Lexer::Css(CssLexer::default()),
+            SyntaxLanguage::Go => Lexer::Go(GoLexer::default()),
             SyntaxLanguage::Html | SyntaxLanguage::Xml => {
                 Lexer::Markup(MarkupLexer::new(language == SyntaxLanguage::Html))
             }
             SyntaxLanguage::Java => Lexer::Java(JavaLexer::default()),
+            SyntaxLanguage::JavaScript | SyntaxLanguage::TypeScript | SyntaxLanguage::Tsx => {
+                Lexer::EcmaScript(EcmaLexer::new(language))
+            }
             SyntaxLanguage::Json | SyntaxLanguage::Jsonc => {
                 Lexer::Json(JsonLexer::new(language == SyntaxLanguage::Jsonc))
             }
@@ -194,6 +285,7 @@ impl LexerState {
             SyntaxLanguage::Rust => Lexer::Rust(RustLexer::default()),
             SyntaxLanguage::Shell => Lexer::Shell(ShellLexer::default()),
             SyntaxLanguage::Sql => Lexer::Sql(SqlLexer::default()),
+            SyntaxLanguage::Toml => Lexer::Toml(TomlLexer::default()),
         };
         Self { lexer, gb_tail: 0 }
     }
@@ -209,6 +301,10 @@ impl Lexer {
         emit: impl FnMut(Range<u64>, SyntaxKind),
     ) {
         match self {
+            Self::CFamily(lexer) => lexer.scan(bytes, start, eof, emit),
+            Self::Css(lexer) => lexer.scan(bytes, start, eof, emit),
+            Self::EcmaScript(lexer) => lexer.scan(bytes, start, eof, emit),
+            Self::Go(lexer) => lexer.scan(bytes, start, eof, emit),
             Self::Java(lexer) => lexer.scan(bytes, start, eof, emit),
             Self::Json(lexer) => lexer.scan(bytes, start, eof, emit),
             Self::Log(lexer) => lexer.scan(bytes, start, eof, emit),
@@ -219,6 +315,7 @@ impl Lexer {
             Self::Rust(lexer) => lexer.scan(bytes, start, eof, emit),
             Self::Shell(lexer) => lexer.scan(bytes, start, eof, emit),
             Self::Sql(lexer) => lexer.scan(bytes, start, eof, emit),
+            Self::Toml(lexer) => lexer.scan(bytes, start, eof, emit),
         }
     }
 }
@@ -325,6 +422,11 @@ impl HighlightWorker {
             }),
             started: false,
         }
+    }
+
+    /// 返回此工作线程使用的语言，切换显示设置时据此判断是否需要更换词法缓存。
+    pub(crate) fn language(&self) -> SyntaxLanguage {
+        self.shared.language
     }
 
     /// 将可见正文片段合并为有界的页请求。重复请求复用相同快照已有的结果。

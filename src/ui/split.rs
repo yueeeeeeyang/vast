@@ -46,7 +46,7 @@ pub(super) struct Divider {
 }
 
 /// 极窄分区的分隔线随之缩小，确保其两侧仍有可用空间。
-fn divider_width(extent: f32) -> f32 {
+pub(super) fn divider_width(extent: f32) -> f32 {
     DIVIDER_WIDTH.min(extent * 0.5)
 }
 

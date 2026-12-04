@@ -28,6 +28,20 @@ fn click_menu(
     press(false)
 }
 
+fn visible_label(output: egui::FullOutput, label: &str) -> Pos2 {
+    output
+        .shapes
+        .iter()
+        .find_map(|item| {
+            let egui::Shape::Text(text) = &item.shape else {
+                return None;
+            };
+            let center = text.galley.rect.translate(text.pos.to_vec2()).center();
+            (text.galley.text() == label && item.clip_rect.contains(center)).then_some(center)
+        })
+        .unwrap_or_else(|| panic!("小窗口中找不到可操作的菜单项 {label}"))
+}
+
 #[test]
 fn theme_menu_is_accessible_at_the_minimum_window_size_in_markdown() {
     let file = tempfile::Builder::new().suffix(".md").tempfile().unwrap();
@@ -49,19 +63,6 @@ fn theme_menu_is_accessible_at_the_minimum_window_size_in_markdown() {
     for _ in 0..20 {
         draw(vec![]);
     }
-    let visible_label = |output: egui::FullOutput, label: &str| {
-        output
-            .shapes
-            .iter()
-            .find_map(|item| {
-                let egui::Shape::Text(text) = &item.shape else {
-                    return None;
-                };
-                let center = text.pos + text.galley.size() / 2.0;
-                (text.galley.text() == label && item.clip_rect.contains(center)).then_some(center)
-            })
-            .unwrap_or_else(|| panic!("小窗口中找不到可操作的菜单项 {label}"))
-    };
     let theme = visible_label(draw(vec![]), "Theme");
     draw(vec![egui::Event::PointerMoved(theme)]);
     let dark = visible_label(draw(vec![]), "Dark");
@@ -69,6 +70,36 @@ fn theme_menu_is_accessible_at_the_minimum_window_size_in_markdown() {
     assert_eq!(
         ctx.options(|options| options.theme_preference),
         egui::ThemePreference::Dark
+    );
+}
+
+#[test]
+fn language_menu_scrolls_to_the_last_language_at_minimum_window_size() {
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, None);
+    ready(&ctx, &mut reader);
+    let size = crate::window::COMPACT_WINDOW;
+    let field = visible_label(scroll_frame(&ctx, &mut reader, size, vec![]), "Plain Text");
+    click_menu(&ctx, &mut reader, field, PointerButton::Primary);
+    let mut draw = |events| scroll_frame(&ctx, &mut reader, size, events);
+    let c = visible_label(draw(vec![]), "C");
+    visible_label(draw(vec![]), "C Header");
+    draw(vec![egui::Event::PointerMoved(c)]);
+    draw(vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -800.0),
+        modifiers: Modifiers::NONE,
+    }]);
+    for _ in 0..20 {
+        draw(vec![]);
+    }
+    visible_label(draw(vec![]), "Auto Detect");
+    visible_label(draw(vec![]), "JVM Thread Dump");
+    let xml = visible_label(draw(vec![]), "XML");
+    click_menu(&ctx, &mut reader, xml, PointerButton::Primary);
+    assert_eq!(
+        reader.documents.display().unwrap().language_mode(),
+        vast::LanguageMode::Manual(vast::SyntaxLanguage::Xml)
     );
 }
 
@@ -148,7 +179,7 @@ fn theme_menu_switches_editor_and_native_window_and_restores_system_tracking() {
 }
 
 #[test]
-fn open_file_submenu_lists_current_then_new_window_alongside_the_blank_window_action() {
+fn open_file_submenu_lists_window_and_split_targets_alongside_the_blank_window_action() {
     let ctx = egui::Context::default();
     let mut reader = Reader::new(&ctx, None);
     ready(&ctx, &mut reader);
@@ -187,16 +218,29 @@ fn open_file_submenu_lists_current_then_new_window_alongside_the_blank_window_ac
         .1;
     let submenu = ctx.layer_id_at(current).unwrap();
     assert_ne!(submenu, parent_layer);
-    // 顶级菜单与子菜单各有一个 New Window，只检查子菜单实际绘制的两行。
+    // 顶级菜单与子菜单各有一个 New Window，只检查子菜单内的打开方式。
     let items = layer_text(&ctx, &mut reader, submenu);
+    #[cfg(target_os = "macos")]
+    let choices = ["Current", "New Window", "Right", "Left", "Down", "Up"];
+    #[cfg(not(target_os = "macos"))]
+    let choices = [
+        "Current",
+        "New Window",
+        "Right",
+        "Left",
+        "Down",
+        "Up",
+        "文件夹（当前窗口）",
+        "文件夹（新窗口）",
+    ];
     assert_eq!(
         items
             .iter()
             .map(|(label, _)| label.as_str())
             .collect::<Vec<_>>(),
-        ["Current", "New Window"]
+        choices
     );
-    assert!(items[0].1.y < items[1].1.y);
+    assert!(items.windows(2).all(|pair| pair[0].1.y < pair[1].1.y));
 }
 
 #[test]

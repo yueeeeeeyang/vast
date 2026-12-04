@@ -1,4 +1,4 @@
-use super::{INVALID_IMAGE, check_cancelled, check_pixels};
+use super::{INVALID_IMAGE, ImageSource, check_cancelled, check_pixels};
 use std::sync::atomic::AtomicBool;
 
 /// 整个 RIFF 容器和嵌套帧使用同一分块规则，奇数长度后有一个对齐字节。
@@ -43,9 +43,15 @@ fn check_bitstream(
     Ok(())
 }
 
-pub(super) fn check(bytes: &[u8], cancelled: &AtomicBool, limit: u64) -> Result<(), String> {
+pub(super) fn check(
+    bytes: &[u8],
+    cancelled: &AtomicBool,
+    limit: u64,
+    source: ImageSource,
+) -> Result<(), String> {
     let mut chunks = bytes.get(12..).ok_or(INVALID_IMAGE)?;
     let mut canvas = None;
+    let mut first_frame_only = false;
     let mut frames = 0;
     while !chunks.is_empty() {
         check_cancelled(cancelled)?;
@@ -55,6 +61,7 @@ pub(super) fn check(bytes: &[u8], cancelled: &AtomicBool, limit: u64) -> Result<
                 let size = (read_u24(&payload[4..7]) + 1, read_u24(&payload[7..]) + 1);
                 check_pixels(size.0, size.1, 1, limit)?;
                 canvas = Some(size);
+                first_frame_only = matches!(source, ImageSource::File) && payload[0] & 2 != 0;
             }
             b"VP8 " | b"VP8L" => check_bitstream(kind, payload, canvas, limit)?,
             b"ANMF" => {
@@ -74,6 +81,10 @@ pub(super) fn check(bytes: &[u8], cancelled: &AtomicBool, limit: u64) -> Result<
                     if matches!(kind, b"VP8 " | b"VP8L") {
                         check_bitstream(kind, body, Some(size), limit)?;
                     }
+                }
+                // 动画标记启用时，解码器只会将第一个 ANMF 的码流读入完整画布。
+                if first_frame_only {
+                    return Ok(());
                 }
             }
             b"VP8X" => return Err(INVALID_IMAGE.into()),

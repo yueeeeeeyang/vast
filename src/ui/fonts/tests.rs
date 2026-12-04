@@ -1,16 +1,40 @@
 use super::*;
 use ab_glyph::{Font, FontRef};
 
-const FIRA_CODE: &[u8] = include_bytes!("../../../assets/fonts/FiraCode-Regular.ttf");
+const JETBRAINS_MONO: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
 
 #[test]
-fn editor_uses_bundled_fira_code_first_and_preserves_proportional_ui_fonts() {
+fn editor_uses_bundled_jetbrains_mono_first_and_preserves_proportional_ui_fonts() {
     let fonts = editor_font_definitions();
-    assert_eq!(fonts.families[&FontFamily::Monospace][0], "Fira Code");
-    assert!(fonts.font_data["Fira Code"].font.as_ref() == FIRA_CODE);
+    assert_eq!(fonts.families[&FontFamily::Monospace][0], "JetBrains Mono");
+    let bundled = &fonts.font_data["JetBrains Mono"];
+    assert!(bundled.font.as_ref() == JETBRAINS_MONO);
+    assert!(
+        ttf_parser::Face::parse(bundled.font.as_ref(), bundled.index)
+            .unwrap()
+            .names()
+            .into_iter()
+            .any(|name| name.name_id == ttf_parser::name_id::POST_SCRIPT_NAME
+                && name.to_string().as_deref() == Some("JetBrainsMono-Regular"))
+    );
+    let face = FontRef::try_from_slice_and_index(&bundled.font, bundled.index).unwrap();
+    let cell_width = face.h_advance_unscaled(face.glyph_id('0'));
+    assert!(cell_width > 0.0);
+    for character in ['i', 'W', '0', '{', ' '] {
+        let glyph = face.glyph_id(character);
+        assert_ne!(glyph.0, 0);
+        assert_eq!(face.h_advance_unscaled(glyph), cell_width);
+    }
     let mut expected = FontDefinitions::default().families[&FontFamily::Proportional].clone();
     expected.insert(1, SARASA_MONO_SC.to_owned());
     assert_eq!(fonts.families[&FontFamily::Proportional], expected);
+    let icons = FontFamily::Name(TREE_ICON_FONT.into());
+    assert_eq!(fonts.families[&icons], [TREE_ICON_FONT]);
+    assert!(
+        !fonts.families[&FontFamily::Monospace]
+            .iter()
+            .any(|name| name == TREE_ICON_FONT)
+    );
 }
 
 #[test]
@@ -54,7 +78,7 @@ fn bundled_chinese_ink_fits_the_first_row_at_standard_and_retina_scales() {
             .native_pixels_per_point = Some(scale);
         let _ = ctx.run(input, |ctx| {
             ctx.fonts_mut(|fonts| {
-                for size in [13.0, 14.0, 20.0] {
+                for size in [13.0, folder_tree_font().size, 20.0] {
                     for font in [
                         egui::FontId::monospace(size),
                         egui::FontId::proportional(size),
@@ -81,7 +105,8 @@ fn bundled_chinese_ink_fits_the_first_row_at_standard_and_retina_scales() {
 #[test]
 fn valid_override_precedes_sarasa_and_missing_glyphs_still_fall_back() {
     let ctx = egui::Context::default();
-    let custom = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts/FiraCode-Regular.ttf");
+    let custom =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts/JetBrainsMono-Regular.ttf");
     install_fonts_with_override(&ctx, Some(&custom)).unwrap();
     let _ = ctx.run(egui::RawInput::default(), |ctx| {
         ctx.fonts_mut(|fonts| {
@@ -99,7 +124,7 @@ fn missing_or_invalid_override_still_renders_with_both_bundled_fonts() {
     let directory = tempfile::tempdir().unwrap();
     let invalid = directory.path().join("invalid.ttf");
     std::fs::write(&invalid, b"invalid").unwrap();
-    let face = FontRef::try_from_slice(FIRA_CODE).unwrap();
+    let face = FontRef::try_from_slice(JETBRAINS_MONO).unwrap();
     let editor = egui::FontId::monospace(14.0);
     let scale = editor.size / face.units_per_em().unwrap();
 
@@ -119,7 +144,7 @@ fn missing_or_invalid_override_still_renders_with_both_bundled_fonts() {
             ctx.fonts_mut(|fonts| {
                 assert_eq!(
                     fonts.definitions().families[&FontFamily::Monospace][0],
-                    "Fira Code"
+                    "JetBrains Mono"
                 );
                 assert!(fonts.has_glyphs(&editor, "更纱黑体"));
                 for letter in ['i', 'W', '0'] {

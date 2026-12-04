@@ -12,18 +12,28 @@ use std::{
 use eframe::egui;
 use vast::{SaveTask, Session};
 
-use super::{PaneCommand, Reader, dialog};
+use super::{PaneCommand, Reader, dialog, split::Direction};
 
 pub(super) const UNTITLED_NAME: &str = "Untitled";
 
 pub(super) enum OpenTarget {
     CurrentWindow,
     NewWindow,
+    Split(Direction),
 }
 
-/// 文档和终端的打开入口共用选择器，取消时返回空值并保留当前窗格。
-pub(super) fn choose_open_path() -> Option<PathBuf> {
-    rfd::FileDialog::new().set_title("Open File").pick_file()
+#[cfg(target_os = "macos")]
+pub(super) use crate::macos_documents::choose_open_path;
+
+/// 此平台的文件和文件夹有各自的系统选择器，取消时均保留当前窗格。
+#[cfg(not(target_os = "macos"))]
+pub(super) fn choose_open_path() -> io::Result<Option<PathBuf>> {
+    Ok(rfd::FileDialog::new().set_title("打开文件").pick_file())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn choose_open_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title("打开文件夹").pick_folder()
 }
 
 fn filename(path: Option<&Path>) -> Cow<'_, str> {
@@ -58,15 +68,10 @@ pub(super) struct FileActions {
     title_has_asterisk: Option<bool>,
     pending: Option<Departure>,
     save_before_leaving: bool,
-    task: Option<PendingSave>,
+    task: Option<SaveTask>,
     save_again: bool,
     close_decision: Option<bool>,
     failure: Option<String>,
-}
-
-struct PendingSave {
-    task: SaveTask,
-    previous_path: Option<PathBuf>,
 }
 
 enum Departure {
@@ -107,32 +112,41 @@ impl FileActions {
 }
 
 impl Reader {
-    /// 两个打开入口使用同一个系统选择器，只有选定文件后才替换文档或启动窗口。
-    pub(super) fn choose_file(&mut self, ctx: &egui::Context, target: OpenTarget) {
-        let path = choose_open_path();
-        self.open_chosen_file(ctx, target, path, |path| {
-            crate::window::open_new_window(ctx, Some(path))
-        });
+    /// 只有读写所选路径或其子项的原位保存、另存和编码副本需要在回收前完成。
+    pub(super) fn has_write_under(&self, path: &Path) -> bool {
+        self.files
+            .task
+            .as_ref()
+            .is_some_and(|task| task.uses_path(path))
+            || self
+                .copy_job
+                .as_ref()
+                .is_some_and(|task| task.uses_path(path))
     }
 
-    /// 当前窗格沿用未保存确认；独立窗口只接收所选路径，启动失败时在原窗格提示。
-    fn open_chosen_file(
-        &mut self,
-        ctx: &egui::Context,
-        target: OpenTarget,
-        path: Option<PathBuf>,
-        launch_window: impl FnOnce(&Path) -> std::io::Result<()>,
-    ) {
-        let Some(path) = path else { return };
-        match target {
-            OpenTarget::CurrentWindow => self.open(ctx, path),
-            OpenTarget::NewWindow => {
-                if let Err(error) = launch_window(&path) {
-                    self.notifications.message =
-                        Some(format!("无法在新窗口打开 {}：{error}", path.display()));
-                }
-            }
+    /// 系统回收成功后让受影响的窗格脱离原路径，未写盘的编辑仍可撤销或另存。
+    pub(super) fn on_tree_trashed(&mut self, ctx: &egui::Context, path: &Path) {
+        if !self
+            .documents
+            .path()
+            .is_some_and(|open| open.starts_with(path))
+        {
+            return;
         }
+        self.restore_json_source(ctx);
+        if self
+            .documents
+            .source_mut()
+            .is_some_and(Session::detach_unsaved_file)
+        {
+            self.markdown.refresh_path(false);
+            self.focus_editor_on_load = true;
+            self.files.invalidate_title();
+        } else {
+            self.documents.close();
+            self.start_untitled(ctx);
+        }
+        ctx.request_repaint();
     }
 
     /// 未写盘的空白文档也允许首次保存，离开未编辑过的空白文档则直接放行。
@@ -157,13 +171,15 @@ impl Reader {
         self.request_departure(ctx, Departure::Terminal);
     }
 
-    /// 终端使用源文件所在目录，未命名草稿使用用户主目录；无法取得绝对目录时返回错误。
-    pub(super) fn terminal_directory(&self) -> io::Result<PathBuf> {
-        let directory = match self.documents.source().and_then(Session::path) {
+    /// 终端使用源文件所在目录。未命名草稿优先使用目录树根目录，独立草稿使用用户主目录。
+    pub(super) fn terminal_directory(&self, folder: Option<&Path>) -> io::Result<PathBuf> {
+        let directory = match self.documents.path() {
             Some(path) => path.parent().map(Path::to_owned).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "无法确定文档所在目录")
             })?,
-            None => std::env::home_dir()
+            None => folder
+                .map(Path::to_owned)
+                .or_else(std::env::home_dir)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法确定用户主目录"))?,
         };
         std::path::absolute(directory)
@@ -209,7 +225,9 @@ impl Reader {
     fn leave(&mut self, ctx: &egui::Context, target: Departure) {
         match target {
             Departure::Open(path) => self.load_file(ctx, path, None),
-            Departure::Terminal => self.pane_command = Some(PaneCommand::OpenTerminal),
+            Departure::Terminal => {
+                self.pane_command = Some(PaneCommand::OpenTerminal(OpenTarget::CurrentWindow))
+            }
             Departure::Close => self.files.close_decision = Some(true),
         }
     }
@@ -276,12 +294,8 @@ impl Reader {
         };
         match result {
             Ok(task) => {
-                let previous_path = session.path().map(Path::to_owned);
                 self.files.failure = None;
-                self.files.task = Some(PendingSave {
-                    task,
-                    previous_path,
-                });
+                self.files.task = Some(task);
             }
             Err(error) => self.save_failed(error),
         }
@@ -303,12 +317,11 @@ impl Reader {
         self.poll_copy();
         let source = self.documents.source_mut();
         if let (Some(pending), Some(session)) = (&self.files.task, source)
-            && let Some(result) = pending.task.poll(session)
+            && let Some(result) = pending.poll(session)
         {
             let dirty = session.is_dirty();
-            if pending.previous_path.as_deref() != session.path() {
-                let previously_json =
-                    super::json::has_json_extension(pending.previous_path.as_deref());
+            if pending.source_path() != session.path() {
+                let previously_json = super::json::has_json_extension(pending.source_path());
                 self.files.invalidate_title();
                 self.markdown.refresh_path(session.is_markdown());
                 self.json_path_changed(ctx, previously_json);
@@ -338,24 +351,24 @@ impl Reader {
 
     /// 打开结果就绪或文档离开、回到已保存版本时，才向原生窗口发送新标题。
     pub(super) fn update_title(&mut self, ctx: &egui::Context) {
-        let Some(session) = self.documents.source() else {
-            return;
-        };
-        let path = session.path();
-        if path.is_some() && session.length().is_none() {
+        let path = self.documents.path();
+        if self.documents.media().is_none()
+            && self
+                .documents
+                .source()
+                .is_none_or(|session| path.is_some() && session.length().is_none())
+        {
             return;
         }
-        // 打开和另存时已使标题缓存失效，同一文件只需比较是否显示星号。
+        // 切换文档或活动窗格时已使缓存失效，普通绘制只需比较修改标记。
         let has_asterisk = self.document_needs_save();
         if self.files.title_has_asterisk == Some(has_asterisk) {
             return;
         }
-        let name = filename(path);
-        let title = if has_asterisk {
-            format!("{name}*")
-        } else {
-            name.into_owned()
-        };
+        let mut title = filename(path).into_owned();
+        if has_asterisk {
+            title.push('*');
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         self.files.title_has_asterisk = Some(has_asterisk);
     }
@@ -373,7 +386,7 @@ impl Reader {
         let busy = self.files.task.is_some() || cancelling_copy;
         // 即使空白草稿的首次保存失败，离开确认也应允许重试该次保存。
         let needs_save = self.document_needs_save();
-        let filename = filename(self.documents.source().and_then(Session::path));
+        let filename = filename(self.documents.path());
         let mut save = false;
         let mut discard = false;
         let mut cancel = false;

@@ -4,7 +4,7 @@ use super::{Reader, edit_cursor::row_cursor, editor_font};
 use eframe::egui::{self, Align, Color32, Label, Layout, Rect, RichText, Ui, UiBuilder};
 use std::path::is_separator;
 use unicode_segmentation::UnicodeSegmentation;
-use vast::{CaretPositionTask, FileFormat, LineEnding, Session};
+use vast::{CaretPositionTask, FileFormat, LanguageMode, LineEnding, Session, SyntaxLanguage};
 
 #[derive(Default)]
 pub(super) struct CaretStatus {
@@ -107,6 +107,44 @@ fn status_label(text: &str) -> Label {
         .selectable(false)
 }
 
+const PLAIN_TEXT: &str = "Plain Text";
+const COMPACT_STATUS_WIDTH: f32 = 640.0;
+
+/// 菜单向上展开，在小窗口中可滚动到列表末尾。
+fn select_language(button: &egui::Response, session: &mut Session) {
+    egui::Popup::menu(button)
+        .width(144.0)
+        .align(egui::RectAlign::TOP_END)
+        .show(|ui| {
+            let top = ui.next_widget_position().y;
+            let mut choice = |ui: &mut Ui, mode, name| {
+                if ui
+                    .selectable_label(session.language_mode() == mode, name)
+                    .clicked()
+                {
+                    session.set_language_mode(mode);
+                    ui.close();
+                }
+            };
+            choice(ui, LanguageMode::Auto, "Auto Detect");
+            choice(ui, LanguageMode::PlainText, PLAIN_TEXT);
+            ui.separator();
+            // 将恢复自动和纯文本固定在顶部，滚动较长的语言清单后仍能一键恢复。
+            let header = ui.next_widget_position().y - top;
+            let height = button.rect.top()
+                - ui.ctx().content_rect().top()
+                - egui::Frame::popup(ui.style()).total_margin().sum().y
+                - header;
+            egui::ScrollArea::vertical()
+                .max_height(height.max(0.0))
+                .show(ui, |ui| {
+                    for language in SyntaxLanguage::all() {
+                        choice(ui, LanguageMode::Manual(language), language.name());
+                    }
+                });
+        });
+}
+
 /// 按实际字体宽度保留末尾的完整目录；文件名本身过宽时从字素边界保留尾部和扩展名。
 fn show_path(ui: &mut Ui, path: &str) {
     const PREFIX: &str = ".../";
@@ -157,9 +195,14 @@ fn status_strip(ui: &mut Ui, bar: Rect) -> Ui {
         bar.top(),
         (1.0, background.lerp_to_gamma(ink, 0.22)),
     );
+    let horizontal_margin = if bar.width() < COMPACT_STATUS_WIDTH {
+        4.0
+    } else {
+        10.0
+    };
     let mut strip = ui.new_child(
         UiBuilder::new()
-            .max_rect(bar.shrink2(egui::vec2(10.0, 0.0)))
+            .max_rect(bar.shrink2(egui::vec2(horizontal_margin, 0.0)))
             .layout(Layout::right_to_left(Align::Center)),
     );
     strip.shrink_clip_rect(bar);
@@ -202,6 +245,12 @@ pub(super) fn terminal_bar(ui: &mut Ui, bar: Rect, terminal: &super::terminal::T
 impl Reader {
     /// 在窗口底部的公共区域显示活动窗格本帧的光标位置和文件状态。
     pub(super) fn show_status_bar(&mut self, ui: &mut Ui, bar: Rect) {
+        if let Some(media) = self.documents.media() {
+            let mut strip = status_strip(ui, bar);
+            strip.add(status_label(media.kind().label()));
+            status_path(&mut strip, Some(media.path()));
+            return;
+        }
         let Some(session) = self.documents.display() else {
             return;
         };
@@ -211,6 +260,12 @@ impl Reader {
             self.status.update(session, self.caret_byte());
         }
         let mut strip = status_strip(ui, bar);
+        // 在窄窗口为长编码名和语言名收紧留白，给文件名末尾保留空间。
+        strip.spacing_mut().item_spacing.x = if bar.width() < COMPACT_STATUS_WIDTH {
+            2.0
+        } else {
+            8.0
+        };
         let position = if format.is_some() {
             self.status.label()
         } else {
@@ -223,6 +278,16 @@ impl Reader {
                 .or_else(|| session.error())
                 .unwrap_or("Lines and columns start at 1. Columns count display cells."),
         );
+        let language = session
+            .highlight_language()
+            .map_or(PLAIN_TEXT, SyntaxLanguage::name);
+        let language_button = strip
+            .add(status_label(language).sense(egui::Sense::click()))
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(match session.language_mode() {
+                LanguageMode::Auto => "Language detected automatically. Click to change.",
+                _ => "Language set manually. Click to change or restore Auto Detect.",
+            });
         strip
             .add(status_label(format.map_or("EOL —", line_ending_label)))
             .on_hover_text("Line endings");
@@ -265,6 +330,9 @@ impl Reader {
         }
         let path = self.documents.source().and_then(Session::path);
         status_path(&mut strip, path);
+        if let Some(session) = self.documents.display_mut() {
+            select_language(&language_button, session);
+        }
         if encoding_button.enabled() {
             egui::Popup::menu(&encoding_button)
                 .align(egui::RectAlign::TOP_START)

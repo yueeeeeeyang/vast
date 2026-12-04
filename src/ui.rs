@@ -1,13 +1,17 @@
 mod dialog;
+mod divider_click;
 mod document_view;
 mod edit_cursor;
 mod editor;
 mod file_actions;
 mod find;
+mod folder_tree;
 mod fonts;
 mod grid;
+mod image_decode;
 mod json;
 mod markdown;
+mod media_preview;
 mod navigation;
 mod notifications;
 mod scrollbar;
@@ -60,7 +64,6 @@ fn ink_color(dark: bool) -> egui::Color32 {
     }
 }
 
-#[derive(Default)]
 pub struct Reader {
     is_active: bool,
     can_close_split: bool,
@@ -80,6 +83,31 @@ pub struct Reader {
     notifications: PaneNotifications,
     dimensions: (usize, usize),
     scroll: document_view::ScrollState,
+}
+
+impl Default for Reader {
+    fn default() -> Self {
+        Self {
+            is_active: false,
+            can_close_split: false,
+            pane_command: None,
+            documents: Default::default(),
+            focus_editor_on_load: false,
+            editor: Default::default(),
+            json: Default::default(),
+            markdown: Default::default(),
+            files: Default::default(),
+            copy_job: None,
+            status: Default::default(),
+            show_line_numbers: true,
+            word_wrap: false,
+            find: None,
+            jump: Default::default(),
+            notifications: Default::default(),
+            dimensions: (0, 0),
+            scroll: Default::default(),
+        }
+    }
 }
 
 impl Reader {
@@ -106,7 +134,7 @@ impl Reader {
         if let Some(path) = initial_file {
             reader.open(ctx, path);
         }
-        if reader.documents.source().is_none() {
+        if reader.documents.source().is_none() && reader.documents.media().is_none() {
             reader.start_untitled(ctx);
         }
         reader
@@ -133,25 +161,61 @@ impl Reader {
 
     /// 替换当前文件会话。工作线程只负责唤醒窗口，桌面状态始终由主线程更新。
     fn load_file(&mut self, ctx: &egui::Context, path: PathBuf, encoding: Option<TextEncoding>) {
+        if encoding.is_none()
+            && let Some(kind) = media_preview::MediaKind::for_path(&path)
+        {
+            match media_preview::MediaPreview::open(ctx, &path, kind) {
+                Ok(preview) => {
+                    self.reset_document(ctx);
+                    self.documents.open_media(preview);
+                    self.notifications.message = None;
+                }
+                Err(error) => {
+                    self.notifications.message =
+                        Some(format!("无法打开 {}：{error}", path.display()));
+                }
+            }
+            return;
+        }
+        self.load_text_file(ctx, path, encoding);
+    }
+
+    fn load_text_file(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        encoding: Option<TextEncoding>,
+    ) {
         let repaint = ctx.clone();
         match Session::open_with_encoding(path.clone(), encoding, move || repaint.request_repaint())
         {
-            Ok(session) => {
+            Ok(mut session) => {
+                if encoding.is_some()
+                    && let Some(previous) = self.documents.display()
+                    && previous.path() == session.path()
+                {
+                    session.copy_highlight_settings(previous);
+                }
                 self.use_session(ctx, session, encoding.is_some());
                 self.notifications.message = None;
             }
             Err(error) => {
-                self.notifications.message =
-                    Some(format!("Could not open {}: {error}", path.display()))
+                self.notifications.message = Some(format!("无法打开 {}：{error}", path.display()))
             }
         }
     }
 
     fn use_session(&mut self, ctx: &egui::Context, mut session: Session, focus_editor: bool) {
-        self.reset_viewport(ctx);
+        self.reset_document(ctx);
         session.set_word_wrap(self.word_wrap);
         self.documents.open(session);
         self.focus_editor_on_load = focus_editor;
+    }
+
+    /// 先撤回旧文档的查找和读取，再交接新内容；编码副本仍由发起它的窗格负责。
+    fn reset_document(&mut self, ctx: &egui::Context) {
+        self.reset_viewport(ctx);
+        self.focus_editor_on_load = false;
         self.editor = editor::Editor::default();
         self.json = json::JsonView::default();
         self.markdown = markdown::MarkdownView::default();
@@ -215,7 +279,25 @@ impl Reader {
     }
 
     fn document_menu_items(&mut self, ui: &mut egui::Ui) {
-        if self.is_json_file() {
+        if let Some(path) = self.documents.path().filter(|p| media_preview::is_svg(p)) {
+            let viewing_image = self.documents.media().is_some();
+            let label = if viewing_image {
+                "查看 SVG 源码"
+            } else {
+                "预览 SVG 图片"
+            };
+            if ui.button(label).clicked() {
+                let path = path.to_owned();
+                ui.close();
+                if viewing_image {
+                    self.load_text_file(ui.ctx(), path, None);
+                } else {
+                    self.open(ui.ctx(), path);
+                }
+                return;
+            }
+            ui.separator();
+        } else if self.is_json_file() {
             self.json_menu(ui);
             ui.separator();
         } else if self.documents.display().is_some_and(Session::is_markdown) {
@@ -227,10 +309,15 @@ impl Reader {
             source_visible && self.documents.display().and_then(Session::length).is_some();
         if let Some(command) = workspace::window_menu(ui, self.can_close_split) {
             match command {
-                PaneCommand::OpenTerminal => self.request_terminal(ui.ctx()),
-                PaneCommand::OpenFile(target) => self.choose_file(ui.ctx(), target),
+                PaneCommand::OpenTerminal(OpenTarget::CurrentWindow) => {
+                    self.request_terminal(ui.ctx())
+                }
                 other => self.pane_command = Some(other),
             }
+        }
+        if self.documents.media().is_some() {
+            Self::theme_menu(ui);
+            return;
         }
         let can_save =
             self.documents.source().is_some_and(Session::is_editable) && self.document_needs_save();
@@ -492,6 +579,10 @@ impl Reader {
 
     /// 先接收后台视口和打开结果，让本帧的窗格与共享状态栏使用相同的文档尺寸。
     fn poll_document(&mut self, ctx: &egui::Context) {
+        if let Some(media) = self.documents.media_mut() {
+            media.poll();
+            return;
+        }
         if !self.scroll.dragging_vertical || ctx.input(|i| i.pointer.primary_pressed()) {
             self.scroll.dragging_vertical = false;
             self.poll_viewport(false);
@@ -558,15 +649,27 @@ impl Reader {
         if self.jump.is_open || self.files.has_dialog() {
             ui.disable();
         }
-        self.document_panes(ui);
+        if let Some(media) = self.documents.media_mut() {
+            let bounds = ui.available_rect_before_wrap();
+            let area = ui.interact(bounds, ui.id().with("媒体预览菜单"), egui::Sense::hover());
+            media.show(ui);
+            let open = ui.is_enabled()
+                && ui.rect_contains_pointer(bounds)
+                && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary));
+            egui::Popup::context_menu(&area)
+                .open_memory(open.then_some(egui::SetOpenCommand::Bool(true)))
+                .show(|ui| self.document_menu(ui));
+        } else {
+            self.document_panes(ui);
+        }
         // 同一帧可能收到最后一次输入及保存或关窗操作，先交付正文输入，再固定要保存的版本。
         if save {
             self.save(ctx);
         }
         if let Some(path) = dropped {
-            self.open(ctx, path);
+            self.pane_command = Some(PaneCommand::OpenPath(path));
         } else if open {
-            self.choose_file(ctx, OpenTarget::CurrentWindow);
+            self.pane_command = Some(PaneCommand::OpenFile(OpenTarget::CurrentWindow));
         }
         self.poll_file_tasks(ctx);
         self.show_notifications(ctx, bounds, pane_id);

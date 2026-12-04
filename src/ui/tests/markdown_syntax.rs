@@ -94,6 +94,54 @@ fn visible_text(output: &egui::FullOutput) -> Vec<&egui::epaint::TextShape> {
 }
 
 #[test]
+fn markdown_preview_keeps_body_readable_and_semantic_colors_distinct() {
+    let file = tempfile::Builder::new().suffix(".md").tempfile().unwrap();
+    let document = "# 标题\n\n正文\n\n- 列表项\n\n| 表头 |\n| --- |\n| 单元格 |\n\n`行内代码`\n\n[链接](#标题)";
+    std::fs::write(file.path(), document).unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(file.path().into()));
+    ready(&ctx, &mut reader);
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        ctx.set_theme(theme);
+        let visuals = &ctx.style_of(theme).visuals;
+        for mode in [markdown::Mode::Reading, markdown::Mode::Split] {
+            reader.markdown.mode = mode;
+            markdown_modes::await_label(&ctx, &mut reader, "链接");
+            let output = scroll_frame(&ctx, &mut reader, WINDOW, vec![]);
+            let runs = visible_text(&output);
+            let ink = |label| {
+                let shape = runs
+                    .iter()
+                    .find(|shape| {
+                        shape.galley.text() == label
+                            && (mode == markdown::Mode::Reading || shape.pos.x > WINDOW.x * 0.5)
+                    })
+                    .unwrap_or_else(|| panic!("预览中缺少 {label}"));
+                let color = shape.galley.job.sections[0].format.color;
+                match (shape.override_text_color, color) {
+                    (Some(ink), _) => ink,
+                    (None, egui::Color32::PLACEHOLDER) => shape.fallback_color,
+                    (None, ink) => ink,
+                }
+            };
+            let body = if visuals.dark_mode {
+                highlighting::assert_contrast(ink("正文"), visuals.panel_fill, 7.0);
+                highlighting::assert_contrast(ink("行内代码"), visuals.code_bg_color, 7.0);
+                grid::editor_text_color(visuals)
+            } else {
+                visuals.text_color()
+            };
+            for label in ["正文", "列表项", "表头", "单元格", "行内代码"] {
+                assert_eq!(ink(label), body, "{label}");
+            }
+            assert_eq!(ink("标题"), visuals.strong_text_color());
+            assert_eq!(ink("链接"), visuals.hyperlink_color);
+            assert_eq!(ctx.style().visuals.text_color(), visuals.text_color());
+        }
+    }
+}
+
+#[test]
 fn cross_page_anchor_ignores_fenced_headings_and_jumps_to_the_right_duplicate() {
     let file = tempfile::Builder::new().suffix(".md").tempfile().unwrap();
     let text = format!(

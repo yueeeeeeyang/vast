@@ -54,10 +54,20 @@ FunctionEnd
 
 Section "Vast"
   SetOutPath "$INSTDIR"
+  ClearErrors
+  ${If} ${FileExists} "$INSTDIR\FiraCode-OFL.txt"
+    Delete "$INSTDIR\FiraCode-OFL.txt"
+    ${If} ${Errors}
+      MessageBox MB_OK|MB_ICONSTOP "无法清理旧版字体许可证，请关闭占用该文件的程序后重试。" /SD IDOK
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
+  ${EndIf}
   File /oname=vast.exe "${VAST_EXE}"
   File /oname=vast.ico "${VAST_ICON}"
-  File /oname=FiraCode-OFL.txt "../assets/fonts/OFL.txt"
+  File "../assets/fonts/JetBrainsMono-OFL.txt"
   File "../assets/fonts/Sarasa-OFL.txt"
+  File "../assets/licenses/Seti-MIT.txt"
   File "../assets/licenses/jcdc-MIT.txt"
   File /oname=egui_term-MIT.txt "../vendor/egui_term/LICENSE"
   File "../assets/licenses/alacritty_terminal-Apache-2.0.txt"
@@ -113,8 +123,9 @@ Section "Uninstall"
   Delete "$INSTDIR\vast.exe"
   IfErrors removal_failed
   Delete "$INSTDIR\vast.ico"
-  Delete "$INSTDIR\FiraCode-OFL.txt"
+  Delete "$INSTDIR\JetBrainsMono-OFL.txt"
   Delete "$INSTDIR\Sarasa-OFL.txt"
+  Delete "$INSTDIR\Seti-MIT.txt"
   Delete "$INSTDIR\jcdc-MIT.txt"
   Delete "$INSTDIR\egui_term-MIT.txt"
   Delete "$INSTDIR\alacritty_terminal-Apache-2.0.txt"

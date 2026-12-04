@@ -236,8 +236,9 @@ class FinderPackageTests(unittest.TestCase):
             self.assertEqual(outside.read_bytes(), b"original")
 
     def test_app_includes_third_party_licenses(self):
-        for installed, source in [("FiraCode-OFL.txt", "assets/fonts/OFL.txt"),
+        for installed, source in [("JetBrainsMono-OFL.txt", "assets/fonts/JetBrainsMono-OFL.txt"),
                                   ("Sarasa-OFL.txt", "assets/fonts/Sarasa-OFL.txt"),
+                                  ("Seti-MIT.txt", "assets/licenses/Seti-MIT.txt"),
                                   ("jcdc-MIT.txt", "assets/licenses/jcdc-MIT.txt"),
                                   ("egui_term-MIT.txt", "vendor/egui_term/LICENSE"),
                                   ("alacritty_terminal-Apache-2.0.txt",

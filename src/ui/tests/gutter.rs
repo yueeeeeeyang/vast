@@ -37,7 +37,7 @@ fn first_row_hit_and_glyphs_start_at_the_pane_edge() {
 }
 
 #[test]
-fn line_numbers_default_to_hidden_and_follow_the_window_menu_across_files() {
+fn line_numbers_default_to_visible_and_follow_the_window_menu_across_files() {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), "first\nsecond").unwrap();
     let ctx = egui::Context::default();
@@ -64,10 +64,10 @@ fn line_numbers_default_to_hidden_and_follow_the_window_menu_across_files() {
             .filter(|text| text == "1" || text == "2")
             .collect::<Vec<_>>()
     };
-    assert!(!reader.show_line_numbers);
-    assert!(line_numbers(&mut reader).is_empty());
-    toggle(&mut reader);
+    assert!(reader.show_line_numbers);
     assert_eq!(line_numbers(&mut reader), ["1"]);
+    toggle(&mut reader);
+    assert!(line_numbers(&mut reader).is_empty());
 
     reader.open(&ctx, file.path().into());
     ready(&ctx, &mut reader);
@@ -83,15 +83,20 @@ fn line_numbers_default_to_hidden_and_follow_the_window_menu_across_files() {
             })
             .expect("缺少首行正文")
     };
-    assert_eq!(line_numbers(&mut reader), ["1", "2"]);
-    assert!(body_left(&mut reader) > ctx.content_rect().left());
-    let mut next = Reader::new_window(&ctx, Some(file.path().into()), Default::default());
-    ready(&ctx, &mut next);
-    assert!(line_numbers(&mut next).is_empty());
-    assert_eq!(body_left(&mut next), ctx.content_rect().left());
-    toggle(&mut reader);
     assert!(line_numbers(&mut reader).is_empty());
     assert_eq!(body_left(&mut reader), ctx.content_rect().left());
+    let mut next = Reader::new_window(&ctx, Some(file.path().into()), Default::default());
+    ready(&ctx, &mut next);
+    assert_eq!(line_numbers(&mut next), ["1", "2"]);
+    assert!(body_left(&mut next) > ctx.content_rect().left());
+    toggle(&mut reader);
+    assert_eq!(line_numbers(&mut reader), ["1", "2"]);
+    assert!(body_left(&mut reader) > ctx.content_rect().left());
+
+    toggle(&mut reader);
+    splits::choose_split(&ctx, &mut reader, egui::pos2(240.0, 90.0), "Right");
+    assert!(reader.show_line_numbers);
+    assert_eq!(line_numbers(&mut reader), ["1"]);
 }
 
 #[test]

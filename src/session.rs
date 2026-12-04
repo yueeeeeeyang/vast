@@ -33,7 +33,7 @@ use crate::{
     document::{Document, PageCache},
     edit::{EDIT_LIMIT_BYTES, EditHistory, EditSnapshot},
     encoding::TextEncoding,
-    highlight::SyntaxLanguage,
+    highlight::{LanguageMode, SyntaxLanguage},
     line_index::LineIndex,
     position::{NavigationIssue, SourceOffset},
     search::{SearchCounts, SearchOptions, SearchStatus, SearchWorker},
@@ -263,7 +263,8 @@ pub struct Session {
     shared: Arc<Shared>,
     search: SearchWorker,
     highlight: Option<highlighting::Highlighting>,
-    highlight_language: Option<SyntaxLanguage>,
+    detected_language: Option<SyntaxLanguage>,
+    language_mode: LanguageMode,
     highlight_requested: bool,
     serial: u64,
     loading: bool,
@@ -358,13 +359,14 @@ impl Session {
                     worker.fail(stage, path, error, mailbox);
                 }
             })?;
-        let highlight_language = path.as_deref().and_then(SyntaxLanguage::from_path);
+        let detected_language = path.as_deref().and_then(SyntaxLanguage::from_path);
         let mut session = Self {
             path,
             shared,
             search,
             highlight: None,
-            highlight_language,
+            detected_language,
+            language_mode: LanguageMode::Auto,
             highlight_requested: true,
             serial: 0,
             loading: true,
@@ -496,7 +498,7 @@ impl Session {
             let mut mailbox = self.shared.mailbox.lock().expect("结果邮箱已损坏");
             (mailbox.reply.take(), mailbox.resolved_line.take())
         };
-        if self.highlight_language.is_none()
+        if self.detected_language.is_none()
             && let Some(language) = self
                 .shared
                 .document_metrics
@@ -504,7 +506,7 @@ impl Session {
                 .filter(|metrics| Some(metrics.source.path()) == self.path.as_deref())
                 .and_then(|metrics| metrics.language)
         {
-            self.select_highlight_language(Some(language));
+            self.set_detected_language(Some(language));
         }
         if let Some((serial, result)) = reply
             && (serial == self.serial

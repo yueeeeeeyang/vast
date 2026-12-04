@@ -6,9 +6,15 @@ use std::{
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 
+/// 目录树使用 14 点等宽字体，中文沿用正文的回退字形。
+pub(super) fn folder_tree_font() -> egui::FontId {
+    egui::FontId::monospace(14.0)
+}
+
 const HIRAGINO_SANS_GB: &str = "/System/Library/Fonts/Hiragino Sans GB.ttc";
 const HIRAGINO_GLYPH_SHIFT_EM: f32 = 0.22;
 const SARASA_MONO_SC: &str = "Sarasa Mono SC";
+pub(super) const TREE_ICON_FONT: &str = "Seti";
 
 /// 使用内置中西文字体，设置了 VAST_CJK_FONT 时优先使用指定字体补齐中文字形。
 pub(super) fn install_fonts(ctx: &egui::Context) -> io::Result<()> {
@@ -16,11 +22,13 @@ pub(super) fn install_fonts(ctx: &egui::Context) -> io::Result<()> {
     install_fonts_with_override(ctx, path.as_deref().map(Path::new))
 }
 
-/// 正文优先用 Fira Code，菜单和阅读视图保留比例西文字体，两者都使用更纱黑体补齐中文。
+/// 正文优先用 JetBrains Mono，菜单和阅读视图保留比例西文字体，两者都使用更纱黑体补齐中文。
 fn editor_font_definitions() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    let name = "Fira Code".to_owned();
-    let font = FontData::from_static(include_bytes!("../../assets/fonts/FiraCode-Regular.ttf"));
+    let name = "JetBrains Mono".to_owned();
+    let font = FontData::from_static(include_bytes!(
+        "../../assets/fonts/JetBrainsMono-Regular.ttf"
+    ));
     fonts.font_data.insert(name.clone(), font.into());
     fonts
         .families
@@ -33,6 +41,15 @@ fn editor_font_definitions() -> FontDefinitions {
         FontData::from_static(include_bytes!(
             "../../assets/fonts/SarasaMonoSC-Regular.ttf"
         )),
+    );
+    // 图标使用私用区码点，独立注册可避免正文或终端中的同码字符被替换。
+    fonts.font_data.insert(
+        TREE_ICON_FONT.into(),
+        FontData::from_static(include_bytes!("../../assets/fonts/Seti.ttf")).into(),
+    );
+    fonts.families.insert(
+        FontFamily::Name(TREE_ICON_FONT.into()),
+        vec![TREE_ICON_FONT.into()],
     );
     fonts
 }

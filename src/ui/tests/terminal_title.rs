@@ -43,6 +43,8 @@ fn native_title_follows_the_active_pane_and_ignores_program_titles() {
         first,
         r"
         printf '\033]2;vast-command:cd Documents\007'
+        while [ ! -f folder-open ]; do sleep 0.02; done
+        printf '\033]2;vast-command:ls\007'
         read -r next
     ",
     );
@@ -103,4 +105,24 @@ fn native_title_follows_the_active_pane_and_ignores_program_titles() {
     activate(&mut workspace, first, "pwd");
     activate(&mut workspace, PaneId::ROOT, "文档.txt");
     activate(&mut workspace, second, "cd Documents");
+
+    workspace.open_current_path(&ctx, directory.path().into());
+    expect_title(
+        &ctx,
+        &mut workspace,
+        vec![],
+        directory.path().to_str().unwrap(),
+    );
+    std::fs::write(directory.path().join("folder-open"), []).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let frame = scroll_frame(&ctx, &mut workspace, size, vec![]);
+        assert!(title_command(&frame).is_none(), "活动终端不应覆盖目录标题");
+        if matches!(&workspace.panes[&workspace.active], Pane::Terminal(pane) if pane.title() == "ls")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "未收到活动终端的新命令");
+        thread::sleep(Duration::from_millis(5));
+    }
 }

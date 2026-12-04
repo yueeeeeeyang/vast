@@ -95,9 +95,9 @@ fn check_status_while_typing(suffix: &str) {
             "正文仍绘制 {body:?} 时的光标位置"
         );
         assert_eq!(
-            &fields[1..4],
-            &original_fields[1..4],
-            "等宽列号变化不应挪动模式、编码或行尾字段"
+            &fields[1..5],
+            &original_fields[1..5],
+            "等宽列号变化不应挪动模式、编码、行尾或语言字段"
         );
         body == "int nxy"
     };
@@ -185,12 +185,106 @@ fn drawn_ink(ctx: &egui::Context, text: egui::epaint::ClippedShape) -> egui::Col
         .color
 }
 
-fn click_status_encoding(ctx: &egui::Context, reader: &mut Reader, encoding: &str) {
+fn click_status_field(ctx: &egui::Context, reader: &mut Reader, field: &str) {
     let (_, bounds, _) = drawn_fields(ctx, reader, egui::vec2(900.0, 600.0))
         .into_iter()
-        .find(|(label, _, _)| label == encoding)
-        .unwrap_or_else(|| panic!("状态栏缺少编码 {encoding}"));
+        .find(|(label, _, _)| label == field)
+        .unwrap_or_else(|| panic!("状态栏缺少 {field}"));
     click(ctx, reader, bounds.center(), egui::PointerButton::Primary);
+}
+
+/// 从状态栏打开弹层并实际点选，排除状态栏本身可能同名的字段。
+fn change_language(ctx: &egui::Context, reader: &mut Reader, current: &str, choice: &str) {
+    click_status_field(ctx, reader, current);
+    let offered = painted_text(ctx, reader);
+    let (_, pos) = offered
+        .iter()
+        .find(|(label, pos)| label == choice && pos.y < 600.0 - STATUS_BAR_HEIGHT)
+        .unwrap_or_else(|| panic!("高亮语言菜单缺少 {choice}：{offered:?}"));
+    click(ctx, reader, *pos, egui::PointerButton::Primary);
+}
+
+#[test]
+fn status_language_switches_plain_text_and_auto_with_each_panes_own_choice() {
+    use vast::{LanguageMode, SyntaxLanguage};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("example.c");
+    std::fs::write(&path, "int count = 42;").unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(path));
+    ready(&ctx, &mut reader);
+    assert!(fields(&ctx, &mut reader).iter().any(|s| s == "C"));
+    change_language(&ctx, &mut reader, "C", "Python");
+    assert_eq!(
+        reader.documents.display().unwrap().line_comment_prefix(),
+        Some("#")
+    );
+    let left = reader.active;
+    splits::choose_split(&ctx, &mut reader, egui::pos2(90.0, 70.0), "Right");
+    ready(&ctx, &mut reader);
+    let right = reader.active;
+    assert_ne!(left, right);
+    change_language(&ctx, &mut reader, "Plain Text", "Go");
+    click(
+        &ctx,
+        &mut reader,
+        egui::pos2(75.0, 40.0),
+        egui::PointerButton::Primary,
+    );
+    assert_eq!(reader.active, left);
+    assert_eq!(
+        reader.documents.display().unwrap().language_mode(),
+        LanguageMode::Manual(SyntaxLanguage::Python)
+    );
+    change_language(&ctx, &mut reader, "Python", "Plain Text");
+    let session = reader.documents.display().unwrap();
+    assert!(session.highlight_spans().is_empty() && !session.is_highlight_enabled());
+    change_language(&ctx, &mut reader, "Plain Text", "Auto Detect");
+    let session = reader.documents.display().unwrap();
+    assert_eq!(session.language_mode(), LanguageMode::Auto);
+    assert_eq!(session.highlight_language(), Some(SyntaxLanguage::C));
+    assert!(!session.is_dirty());
+    click(
+        &ctx,
+        &mut reader,
+        egui::pos2(800.0, 40.0),
+        egui::PointerButton::Primary,
+    );
+    assert_eq!(reader.active, right);
+    assert!(fields(&ctx, &mut reader).iter().any(|s| s == "Go"));
+    let path = dir.path().join("example.ts");
+    std::fs::write(&path, "export {};").unwrap();
+    reader.open(&ctx, path);
+    ready(&ctx, &mut reader);
+    assert!(fields(&ctx, &mut reader).iter().any(|s| s == "TypeScript"));
+}
+
+#[test]
+fn json_format_and_encoding_reopen_preserve_the_manual_language() {
+    use vast::{LanguageMode, SyntaxLanguage};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("view.json");
+    std::fs::write(&path, r#"{"n":42}"#).unwrap();
+    let ctx = egui::Context::default();
+    let mut reader = Reader::new(&ctx, Some(path));
+    markdown_modes::await_label(&ctx, &mut reader, "JSON 预览");
+    ready(&ctx, &mut reader);
+    change_language(&ctx, &mut reader, "JSON", "JSONC");
+    let mode = LanguageMode::Manual(SyntaxLanguage::Jsonc);
+    assert_eq!(reader.documents.display().unwrap().language_mode(), mode);
+    click_status_field(&ctx, &mut reader, "UTF-8");
+    let (_, pos) = painted_text(&ctx, &mut reader)
+        .into_iter()
+        .find(|(label, _)| label == "GBK")
+        .unwrap();
+    click(&ctx, &mut reader, pos, egui::PointerButton::Primary);
+    markdown_modes::await_label(&ctx, &mut reader, "JSON 预览");
+    ready(&ctx, &mut reader);
+    assert_eq!(reader.documents.source().unwrap().language_mode(), mode);
+    assert_eq!(reader.documents.display().unwrap().language_mode(), mode);
+    json_display::toggle_format(&ctx, &mut reader, true);
+    assert!(!reader.documents.is_formatted_json());
+    assert!(fields(&ctx, &mut reader).iter().any(|s| s == "JSONC"));
 }
 
 #[test]
@@ -207,7 +301,7 @@ fn status_encoding_reopens_the_original_file_in_source_and_json_preview() {
             markdown_modes::await_label(&ctx, &mut reader, "JSON 预览");
             assert!(reader.documents.is_formatted_json());
         }
-        click_status_encoding(&ctx, &mut reader, "UTF-8");
+        click_status_field(&ctx, &mut reader, "UTF-8");
         let menu = painted_text(&ctx, &mut reader);
         for name in ["UTF-8", "UTF-16LE", "UTF-16BE", "GBK", "GB18030"] {
             assert!(
@@ -264,7 +358,7 @@ fn status_encoding_protects_untitled_files_and_utf16_bom() {
         let ctx = egui::Context::default();
         let mut reader = Reader::new(&ctx, path.clone());
         ready(&ctx, &mut reader);
-        click_status_encoding(&ctx, &mut reader, encoding);
+        click_status_field(&ctx, &mut reader, encoding);
         assert!(
             !painted_text(&ctx, &mut reader)
                 .iter()
@@ -285,7 +379,7 @@ fn status_encoding_keeps_unsaved_changes() {
     ready(&ctx, &mut reader);
     find_input(&ctx, &mut reader, vec![egui::Event::Text("前缀".into())]);
     ready(&ctx, &mut reader);
-    click_status_encoding(&ctx, &mut reader, "UTF-8");
+    click_status_field(&ctx, &mut reader, "UTF-8");
     assert!(
         !painted_text(&ctx, &mut reader)
             .iter()
@@ -523,7 +617,14 @@ fn status_tracks_display_cells_current_revision_and_absolute_path() {
     let full_path = absolute.to_str().unwrap();
     assert_eq!(
         fields(&ctx, &mut reader),
-        [full_path, "Editable", "UTF-8 BOM", "CRLF", "Ln1 Col1"]
+        [
+            full_path,
+            "Editable",
+            "UTF-8 BOM",
+            "CRLF",
+            "Plain Text",
+            "Ln1 Col1"
+        ]
     );
     find_input(
         &ctx,
@@ -535,7 +636,14 @@ fn status_tracks_display_cells_current_revision_and_absolute_path() {
     ready(&ctx, &mut reader);
     assert_eq!(
         fields(&ctx, &mut reader),
-        [full_path, "Editable", "UTF-8 BOM", "Mixed", "Ln3 Col1"]
+        [
+            full_path,
+            "Editable",
+            "UTF-8 BOM",
+            "Mixed",
+            "Plain Text",
+            "Ln3 Col1"
+        ]
     );
     find_input(
         &ctx,
@@ -545,7 +653,14 @@ fn status_tracks_display_cells_current_revision_and_absolute_path() {
     ready(&ctx, &mut reader);
     assert_eq!(
         fields(&ctx, &mut reader),
-        [full_path, "Editable", "UTF-8 BOM", "CRLF", "Ln2 Col8"]
+        [
+            full_path,
+            "Editable",
+            "UTF-8 BOM",
+            "CRLF",
+            "Plain Text",
+            "Ln2 Col8"
+        ]
     );
 }
 
@@ -621,6 +736,7 @@ fn read_only_status_uses_the_selected_byte_and_marks_invalid_utf8() {
             "Read-only",
             "UTF-8 (invalid bytes)",
             "LF",
+            "Plain Text",
             "Ln2 Col7"
         ]
     );
@@ -639,6 +755,7 @@ fn read_only_status_uses_the_selected_byte_and_marks_invalid_utf8() {
             "Read-only",
             "Encoding —",
             "EOL —",
+            "Plain Text",
             "Ln— Col—",
         ]
     );
@@ -657,7 +774,7 @@ fn long_path_is_elided_without_covering_status_fields_on_a_narrow_window() {
     let mut reader = Reader::new(&ctx, Some(path.clone()));
     ready(&ctx, &mut reader);
     let items = drawn_fields(&ctx, &mut reader, egui::vec2(540.0, 280.0));
-    assert_eq!(items.len(), 5);
+    assert_eq!(items.len(), 6);
     let suffix = items[0]
         .0
         .strip_prefix(".../")
@@ -669,7 +786,8 @@ fn long_path_is_elided_without_covering_status_fields_on_a_narrow_window() {
     assert_eq!(items[1].0, "Read-only");
     assert_eq!(items[2].0, "UTF-8 BOM (invalid bytes)");
     assert_eq!(items[3].0, "Mixed");
-    assert_eq!(items[4].0, "Ln1 Col1");
+    assert_eq!(items[4].0, "Plain Text");
+    assert_eq!(items[5].0, "Ln1 Col1");
     assert!(items.iter().all(|item| !item.2));
     assert!(
         items
@@ -741,6 +859,67 @@ fn resizing_preserves_trailing_directories_then_restores_the_full_path() {
 }
 
 #[test]
+fn status_spans_the_folder_and_editor_in_single_and_split_layouts() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("当前文档.txt");
+    std::fs::File::create(&file).unwrap();
+    let ctx = egui::Context::default();
+    let mut window = Reader::new(&ctx, Some(file));
+    ready(&ctx, &mut window);
+    window.open_current_path(&ctx, folder.path().to_owned());
+    for (split, size) in [
+        (false, egui::vec2(540.0, 280.0)),
+        (true, egui::vec2(1200.0, 600.0)),
+    ] {
+        if split {
+            let original = window.active;
+            splits::choose_split(&ctx, &mut window, egui::pos2(360.0, 75.0), "Right");
+            click(
+                &ctx,
+                &mut window,
+                egui::pos2(300.0, 50.0),
+                egui::PointerButton::Primary,
+            );
+            assert_eq!(window.active, original);
+        }
+        let output = scroll_frame(&ctx, &mut window, size, vec![]);
+        let sidebar =
+            egui::containers::panel::PanelState::load(&ctx, egui::Id::new("工作区目录树"))
+                .unwrap()
+                .rect;
+        let bar = Rect::from_min_max(egui::pos2(0.0, size.y - STATUS_BAR_HEIGHT), size.to_pos2());
+        assert_eq!(sidebar.bottom(), bar.top());
+        assert!(
+            output.shapes.iter().any(|item| matches!(&item.shape,
+                egui::Shape::Rect(shape) if shape.rect == bar && item.clip_rect.contains_rect(bar)
+            )),
+            "状态栏背景应覆盖整个窗口宽度"
+        );
+        let fields = frame_fields(&output, size);
+        assert_eq!(fields.len(), 6, "{fields:?}, {bar:?}");
+        assert!(
+            fields[0].1.left() < sidebar.right(),
+            "路径应从目录树下方开始"
+        );
+        let (position, rect, _) = fields.last().unwrap();
+        assert_eq!(position, "Ln1 Col1");
+        assert!(rect.right() > bar.right() - 20.0);
+        assert!(fields.iter().all(|(_, rect, _)| bar.contains_rect(*rect)));
+    }
+    let below_tree = egui::pos2(20.0, 600.0 - STATUS_BAR_HEIGHT / 2.0);
+    click(
+        &ctx,
+        &mut window,
+        below_tree,
+        egui::PointerButton::Secondary,
+    );
+    assert!(
+        !egui::Popup::is_any_open(&ctx),
+        "状态栏区域不能触发目录树右键菜单"
+    );
+}
+
+#[test]
 fn status_colors_stand_apart_from_the_editor_and_keep_all_fields_readable() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let size = egui::vec2(900.0, 600.0);
@@ -788,7 +967,7 @@ fn status_colors_stand_apart_from_the_editor_and_keep_all_fields_readable() {
                 );
                 fields += 1;
             }
-            assert_eq!(fields, 5, "应检查路径、模式、编码、行尾和光标位置");
+            assert_eq!(fields, 6, "应检查路径、模式、编码、行尾、语言和光标位置");
         }
     }
 }
@@ -839,7 +1018,7 @@ fn status_fields_use_the_body_font_and_center_vertically_at_both_pixel_densities
             .into_iter()
             .filter(|run| bar.contains(run.galley.rect.translate(run.pos.to_vec2()).center()))
             .collect();
-        assert_eq!(status_runs.len(), 5, "五个字段均应只绘制一次");
+        assert_eq!(status_runs.len(), 6, "六个字段均应只绘制一次");
         for run in status_runs {
             let bounds = run.galley.rect.translate(run.pos.to_vec2());
             let above = bounds.top() - bar.top();

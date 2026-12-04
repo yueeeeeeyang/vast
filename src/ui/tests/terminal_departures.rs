@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::{file_actions::OpenTarget, terminal::TerminalPane, workspace::Pane};
+use crate::ui::{terminal::TerminalPane, workspace::Pane};
 use std::path::Path;
 
 // 子进程持有 PTY 前台组直到收到一行输入。随后 Shell 留在原窗格继续等候。
@@ -75,7 +75,7 @@ fn busy_split_and_current_replacements_keep_the_session_on_cancel_or_failure() {
     choose_current_terminal(&ctx, &mut window, right);
     button(&ctx, &mut window, "取消");
     let missing = root.path().join("已删除的文件");
-    window.open_selected_file(&ctx, OpenTarget::CurrentWindow, missing);
+    window.open_current_path(&ctx, missing);
     button(&ctx, &mut window, "关闭终端");
     await_condition(|| {
         painted_text(&ctx, &mut window)
@@ -101,16 +101,32 @@ fn a_busy_terminal_opens_the_selected_file_after_confirmation() {
     let mut window = Workspace::new(&ctx, None);
     ready(&ctx, &mut window);
     start_job(&ctx, &mut window, root.path());
-    window.open_selected_file(&ctx, OpenTarget::CurrentWindow, path.clone());
+    window.open_current_path(&ctx, path.clone());
     button(&ctx, &mut window, "取消");
     assert!(matches!(window.panes[&window.active], Pane::Terminal(_)));
-    window.open_selected_file(&ctx, OpenTarget::CurrentWindow, path);
+    window.open_current_path(&ctx, path);
     button(&ctx, &mut window, "关闭终端");
     await_condition(|| {
         frame(&ctx, &mut window, egui::RawInput::default());
         matches!(window.panes[&window.active], Pane::Document(_))
     });
     assert_eq!(active_text(&window), "文件正文");
+}
+
+#[test]
+fn opening_a_folder_alongside_a_running_terminal_keeps_the_job() {
+    let ctx = egui::Context::default();
+    let root = tempfile::tempdir().unwrap();
+    let mut window = Workspace::new(&ctx, None);
+    start_job(&ctx, &mut window, root.path());
+    window.open_current_path(&ctx, root.path().to_owned());
+    await_condition(|| {
+        let labels = painted_text(&ctx, &mut window);
+        assert!(labels.iter().all(|(label, _)| label != "关闭终端？"));
+        labels.iter().any(|(label, _)| label == "running")
+    });
+    assert!(matches!(window.panes[&window.active], Pane::Terminal(_)));
+    finish_job(&ctx, &mut window, root.path());
 }
 
 #[test]
@@ -194,7 +210,7 @@ fn approving_a_running_job_applies_only_the_requested_replacement_or_close() {
     assert_eq!(terminal.directory(), replacement.path());
 
     start(&mut window, "替换文件");
-    window.open_selected_file(&ctx, OpenTarget::CurrentWindow, file);
+    window.open_current_path(&ctx, file);
     button(&ctx, &mut window, "关闭终端");
     await_condition(|| {
         frame(&ctx, &mut window, egui::RawInput::default());

@@ -1,5 +1,4 @@
 //! 授权与纹理由打开的文档持有；只有该文档正在绘制时，CommonMark 才能访问它的远程图片。
-mod decode;
 mod http;
 #[cfg(any(windows, test))]
 mod local_svg;
@@ -7,6 +6,7 @@ mod slots;
 #[cfg(test)]
 mod tests;
 
+use crate::ui::image_decode::ImageSource;
 use eframe::egui::{
     self, ColorImage, Context, Id, TextureHandle, TextureOptions, Ui,
     load::{LoadError, SizeHint, TextureLoadResult, TextureLoader, TexturePoll},
@@ -204,7 +204,9 @@ fn download_image(
         thread::sleep(QUEUE_INTERVAL);
     };
     let bytes = http::fetch(url, allowed, cancelled)?;
-    decode::decode(&bytes, cancelled).map_err(FetchError::Failed)
+    ImageSource::Remote
+        .decode(&bytes, cancelled)
+        .map_err(FetchError::Failed)
 }
 
 impl DocumentLoader {

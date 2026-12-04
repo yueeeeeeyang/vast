@@ -75,6 +75,29 @@ int main(int argc, const char *argv[]) {
 """
 
 
+@unittest.skipUnless(sys.platform == "darwin", "需要 macOS AppKit")
+class OpenPanelTests(unittest.TestCase):
+    def test_single_file_folder_cancel_and_panel_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            probe = root / "open-panel"
+            subprocess.run(["/usr/bin/clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+                            "-framework", "AppKit", Path(__file__).with_name("test_open_panel.m"),
+                            "-o", probe], check=True, timeout=60)
+            directory = root / "文件夹 #1"
+            directory.mkdir()
+            document = directory / "阅读 说明.md"
+            document.touch()
+            for path in (directory, document):
+                result = subprocess.run([probe, "open", path], capture_output=True,
+                                        check=True, text=True, timeout=5)
+                self.assertEqual(result.stdout.rstrip("\n"), str(path))
+            for action, expected in (("cancel", 1), ("abort", 2), ("open", 2)):
+                result = subprocess.run([probe, action], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, expected)
+                self.assertEqual(result.stdout, b"")
+
+
 @unittest.skipUnless(sys.platform == "darwin", "需要 macOS Launch Services")
 class LauncherTests(unittest.TestCase):
     package = DEFAULT_PACKAGE

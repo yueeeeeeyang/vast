@@ -11,8 +11,9 @@ from build_installer import ICON_SIZES, ROOT, check_windows_executable
 
 
 LICENSES = {
-    "FiraCode-OFL.txt": "assets/fonts/OFL.txt",
+    "JetBrainsMono-OFL.txt": "assets/fonts/JetBrainsMono-OFL.txt",
     "Sarasa-OFL.txt": "assets/fonts/Sarasa-OFL.txt",
+    "Seti-MIT.txt": "assets/licenses/Seti-MIT.txt",
     "jcdc-MIT.txt": "assets/licenses/jcdc-MIT.txt",
     "egui_term-MIT.txt": "vendor/egui_term/LICENSE",
     "alacritty_terminal-Apache-2.0.txt": "assets/licenses/alacritty_terminal-Apache-2.0.txt",

@@ -2,7 +2,7 @@
 mod remote;
 mod render;
 
-use super::Reader;
+use super::{Reader, divider_click::DividerClicks};
 use eframe::egui::{self, Rect, Sense, Ui, UiBuilder, emath::GuiRounding};
 
 const MIN_PANE_WIDTH: f32 = 120.0;
@@ -20,6 +20,7 @@ pub(super) struct MarkdownView {
     pub(super) mode: Mode,
     source_fraction: Option<f32>,
     divider_grab_offset: f32,
+    divider_clicks: DividerClicks,
     renderer: render::MarkdownRenderer,
     remote: remote::RemoteImages,
     anchor_search: Option<vast::MarkdownPageSearch<String>>,
@@ -156,13 +157,15 @@ impl Reader {
                 let mut source =
                     ui.new_child(UiBuilder::new().id_salt("Markdown 源码").max_rect(left));
                 source.shrink_clip_rect(left);
+                let editor_id = source.id().with("正文");
+                let editor_focused = ui.memory(|memory| memory.has_focus(editor_id));
                 if ui.rect_contains_pointer(right)
                     && !ui.rect_contains_pointer(grip)
                     && ui.input(|i| i.pointer.primary_pressed())
                 {
                     // 从相邻文档直接点击预览时，不能再把焦点交给刚激活窗格中的源码。
                     self.focus_editor_on_load = false;
-                    ui.memory_mut(|m| m.surrender_focus(source.id().with("正文")));
+                    ui.memory_mut(|m| m.surrender_focus(editor_id));
                 }
                 self.document(&mut source);
                 if self.markdown.mode != Mode::Split {
@@ -176,8 +179,18 @@ impl Reader {
                     grip.max.y = thumb.top().next_down();
                 }
                 let handle = ui
-                    .interact(grip, id, Sense::drag())
+                    .interact(grip, id, Sense::click_and_drag())
                     .on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
+                if editor_focused && (handle.is_pointer_button_down_on() || handle.clicked()) {
+                    ui.memory_mut(|memory| memory.request_focus(editor_id));
+                }
+                // 先按点击时的栏宽处理输入，再重排，避免同帧的按压落到移动后的正文或预览。
+                if self.markdown.divider_clicks.double_clicked(&handle)
+                    && self.markdown.source_fraction.take().is_some()
+                {
+                    ui.ctx().request_discard("Markdown 双栏恢复等宽");
+                    ui.ctx().request_repaint();
+                }
                 let stroke = if handle.dragged() || handle.hovered() {
                     ui.style().interact(&handle).fg_stroke
                 } else {

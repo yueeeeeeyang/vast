@@ -74,6 +74,26 @@ bool vast_open_new_window(size_t count, const char *const *rawArguments) {
     return true;
 }
 
+// Open File 同时接受文件与文件夹，用户取消时保留当前窗口，面板异常另行报告。
+bool vast_choose_open_path(void (*accept)(void *, const char *), void *destination) {
+    @autoreleasepool {
+        NSOpenPanel *panel = NSOpenPanel.openPanel;
+        panel.message = @"选择文件或文件夹";
+        panel.canChooseFiles = YES;
+        panel.canChooseDirectories = YES;
+        panel.allowsMultipleSelection = NO;
+        NSModalResponse response = [panel runModal];
+        if (response == NSModalResponseCancel) return true;
+        if (response != NSModalResponseOK) return false;
+        NSURL *url = panel.URLs.firstObject;
+        if (!url.isFileURL) return false;
+        const char *path = url.fileSystemRepresentation;
+        if (!path || !path[0]) return false;
+        accept(destination, path);
+        return true;
+    }
+}
+
 @implementation VastDocumentEvents
 
 // Finder 首个文档在主窗口创建时交付，后续文档使用独立窗口。

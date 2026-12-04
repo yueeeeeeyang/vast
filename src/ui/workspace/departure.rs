@@ -1,5 +1,5 @@
 //! 确认只授权当前的离开操作；整窗退出期间，已获准的会话也要等全部确认后才销毁。
-use super::{Pane, Reader, TerminalPane, Workspace};
+use super::{Pane, TerminalPane, Workspace};
 use crate::ui::dialog;
 use eframe::egui;
 use std::path::PathBuf;
@@ -37,8 +37,12 @@ impl Workspace {
     /// 整窗操作会阻止所有窗格输入；活动文档的离开确认由该窗格管理。
     pub(super) fn has_window_modal(&self) -> bool {
         self.remaining_on_quit.is_some()
+            || self
+                .folder
+                .as_ref()
+                .is_some_and(|tree| tree.has_action_dialog())
             || self.terminal_confirmation.is_some()
-            || self.opening_terminal_file.is_some()
+            || self.pending_file.is_some()
             || self.terminal_notice.is_some()
     }
 
@@ -58,47 +62,8 @@ impl Workspace {
         match action {
             TerminalAction::CloseSplit => self.close_split(ctx),
             TerminalAction::OpenTerminal(directory) => self.replace_with_terminal(ctx, directory),
-            TerminalAction::OpenFile(path) => {
-                let mut reader = Reader::default();
-                reader.load_file(ctx, path, None);
-                if let Some(error) = reader.notifications.message.take() {
-                    self.report_error(ctx, error);
-                } else {
-                    self.opening_terminal_file = Some(Box::new(reader));
-                    ctx.request_repaint();
-                }
-            }
+            TerminalAction::OpenFile(path) => self.begin_open_file(ctx, path, None),
             TerminalAction::Quit => self.confirm_next_pane(ctx),
-        }
-    }
-
-    /// 文件在后台打开，拿到首屏或错误之前不释放原有终端。
-    pub(super) fn poll_terminal_file(&mut self, ctx: &egui::Context) {
-        let Some(reader) = &mut self.opening_terminal_file else {
-            return;
-        };
-        let session = reader.documents.source_mut().expect("文件已交给后台读取");
-        session.poll();
-        if let Some(error) = session.error() {
-            let message = format!(
-                "无法打开 {}：{error}",
-                session.path().expect("已选文件").display()
-            );
-            self.opening_terminal_file = None;
-            self.report_error(ctx, message);
-        } else if session.view().is_some() {
-            *self.active_pane() =
-                Pane::Document(self.opening_terminal_file.take().expect("文件已就绪"));
-            ctx.request_repaint();
-        } else {
-            let modal = egui::Modal::new(egui::Id::new("终端打开文件")).show(ctx, |ui| {
-                ui.label("正在打开文件…");
-                dialog::action(ui, "取消", false).clicked()
-            });
-            if modal.inner || modal.should_close() {
-                self.opening_terminal_file = None;
-                ctx.request_repaint();
-            }
         }
     }
 

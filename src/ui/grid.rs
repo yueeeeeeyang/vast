@@ -214,7 +214,7 @@ pub(super) fn editor_text_color(visuals: &Visuals) -> Color32 {
 }
 
 /// 普通底色与选区各用一组墨色，使浅色正文可以拉开色相和明度，同时保证蓝底上的可读性。
-fn syntax_inks(kind: SyntaxKind, dark: bool) -> (Color32, Color32) {
+pub(super) fn syntax_inks(kind: SyntaxKind, dark: bool) -> (Color32, Color32) {
     use SyntaxKind::*;
     let rgb = Color32::from_rgb;
     if dark {

@@ -52,7 +52,7 @@ fn decompiled_views_search_and_highlight_java_in_utf8_and_reject_edits() {
         "public class Sample {"
     );
     assert_eq!(session.line_start(2).unwrap(), Some(22));
-    assert_eq!(session.highlight_language, Some(SyntaxLanguage::Java));
+    assert_eq!(session.highlight_language(), Some(SyntaxLanguage::Java));
     session.request_highlight(3);
     session
         .start_search("answer", 0, SearchOptions::default())

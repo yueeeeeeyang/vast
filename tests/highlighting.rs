@@ -61,14 +61,110 @@ fn file_extensions_and_aliases_select_their_own_syntax() {
     let directory = tempdir().unwrap();
     let cases = [
         (
-            &["JsOn", "JSONL", "NdJson", "GeoJSON", "IpYnB"][..],
+            &["c", "C"][..],
+            "#include <stdint.h>\nint read_flag(void) { /* 说明 */ return 'x' + 0x2Au; }",
+            &[
+                ("include", Keyword),
+                ("stdint.h", Str),
+                ("int read", Type),
+                ("read_flag", Function),
+                ("说明", Comment),
+                ("return", Keyword),
+                ("'x'", Str),
+                ("0x2A", Number),
+            ][..],
+        ),
+        (
+            &["h", "H"],
+            "#pragma once\nstruct Entry;\ntemplate<class T> void use(T *p = nullptr);\n@interface View : NSObject @end",
+            &[
+                ("pragma", Keyword),
+                ("struct", Keyword),
+                ("template", Keyword),
+                ("void", Type),
+                ("nullptr", Literal),
+                ("@interface", Keyword),
+            ],
+        ),
+        (
+            &["m", "M"],
+            "#import <Foundation/Foundation.h>\n@implementation Panel\n- (NSString *)name { return @\"// 标题\"; }\n@end",
+            &[
+                ("import", Keyword),
+                ("Foundation.h", Str),
+                ("@implementation", Keyword),
+                ("NSString", Type),
+                ("// 标题", Str),
+                ("@end", Keyword),
+            ],
+        ),
+        (
+            &["cpp", "CpP"],
+            "namespace demo {\nconstexpr auto name = R\"id(// raw /* text */)id\";\nint main() { return 0; } }",
+            &[
+                ("namespace", Keyword),
+                ("constexpr", Keyword),
+                ("// raw", Str),
+                ("/* text", Str),
+                ("main", Function),
+                ("return", Keyword),
+            ],
+        ),
+        (
+            &["JsOn", "JSONL", "NdJson", "GeoJSON", "IpYnB"],
             "{\"active\":true}\n",
-            &[("active", Property), ("true", Literal)][..],
+            &[("active", Property), ("true", Literal)],
         ),
         (
             &["PY", "PyI", "pYw"],
             "s = \"\"\"\n# still a string\n\"\"\"\npass",
             &[("# still", Str), ("pass", Keyword)],
+        ),
+        (
+            &["ToMl"],
+            "[package]\nname = \"区域\"\nenabled = true # 开关",
+            &[
+                ("package", Type),
+                ("name", Property),
+                ("区域", Str),
+                ("true", Literal),
+                ("开关", Comment),
+            ],
+        ),
+        (
+            &["jS"],
+            "export function greet() { return \"你好\"; }",
+            &[("export", Keyword), ("greet", Function), ("你好", Str)],
+        ),
+        (
+            &["CsS"],
+            "button { margin: 12px; /* 间距 */ }",
+            &[
+                ("button", Type),
+                ("margin", Property),
+                ("12", Number),
+                ("间距", Comment),
+            ],
+        ),
+        (
+            &["TsX"],
+            "const view = <Panel title=\"标题\" />;",
+            &[
+                ("const", Keyword),
+                ("Panel", Type),
+                ("title", Property),
+                ("标题", Str),
+            ],
+        ),
+        (
+            &["Go"],
+            "package main\nfunc run() { println(\"你好\") }",
+            &[("package", Keyword), ("run", Function), ("你好", Str)],
+        ),
+        (
+            &["tS"],
+            "interface Point { x: number }",
+            &[("interface", Keyword), ("number", Type)],
         ),
         (
             &["Rs"],
@@ -153,6 +249,58 @@ fn file_extensions_and_aliases_select_their_own_syntax() {
             assert_colors(&mut session, &expected);
         }
     }
+}
+
+#[test]
+fn cpp_raw_delimiter_survives_utf16_page_boundaries_and_edits() {
+    use SyntaxKind::{Keyword, Number, String as Str};
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("raw.cpp");
+    let mut source = String::from("int main() { const char *text = R\"tag(\r\n");
+    let opening = source.find("tag").unwrap() as u64 * 2;
+    let sample = "\r\n/* 🌊 )other\" // */\r\n";
+    // 让结束标记的 “)t” 落在 256 KiB 检查点前，其余字符落在下一块。
+    let padding = (256 * 1024 / 2) - source.len() - sample.encode_utf16().count() - 2;
+    source.push_str(&" ".repeat(padding));
+    source.push_str(sample);
+    source.push_str(")tag\";\r\nreturn 7; }\r\n");
+    let offset = |needle| {
+        (source[..source.find(needle).unwrap()]
+            .encode_utf16()
+            .count()
+            * 2) as u64
+    };
+    let inside = offset("🌊");
+    let ending = offset(")tag") + 8;
+    let after = offset("return");
+    let seven = offset("7");
+    fs::write(
+        &path,
+        std::iter::once(0xfeff)
+            .chain(source.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut session = open(&path);
+    session.navigate(Navigation::Byte(inside), 4, 80);
+    let original = [
+        (inside, Str),
+        (ending, Str),
+        (after, Keyword),
+        (seven, Number),
+    ];
+    assert_colors(&mut session, &original);
+    assert_eq!(
+        session.file_format().unwrap().encoding,
+        TextEncoding::Utf16Le
+    );
+
+    // 修改开头后，远处的旧结束标记成为字符串正文；撤销时应恢复原来的关键字颜色。
+    session.replace(opening..opening + 6, "alt").unwrap();
+    assert_colors(&mut session, &[(inside, Str), (after, Str), (seven, Str)]);
+    assert_eq!(session.undo().unwrap(), Some(opening + 6));
+    assert_colors(&mut session, &original);
 }
 
 #[test]
@@ -535,4 +683,77 @@ fn cold_jump_supplies_text_and_can_cancel_or_switch_documents() {
     session.request_highlight(4);
     assert!(!session.is_highlight_enabled());
     assert!(session.highlight_spans().is_empty());
+}
+
+#[test]
+fn selectable_language_names_are_in_english() {
+    use vast::SyntaxLanguage;
+
+    assert_eq!(SyntaxLanguage::CHeader.name(), "C Header");
+    assert_eq!(SyntaxLanguage::Log.name(), "Log");
+    assert_eq!(SyntaxLanguage::ThreadDump.name(), "JVM Thread Dump");
+    for language in SyntaxLanguage::all() {
+        assert!(language.name().is_ascii(), "{language:?}");
+    }
+}
+
+#[test]
+fn manual_language_keeps_its_lexer_during_detection_edits_and_save_as() {
+    use vast::{LanguageMode, SaveTask, SyntaxLanguage};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("trace.txt");
+    let sample = "Full thread dump OpenJDK 64-Bit Server VM (mixed mode):\nfn main() {}";
+    fs::write(&path, sample).unwrap();
+    let mut session = open(&path);
+    let mode = LanguageMode::Manual(SyntaxLanguage::Rust);
+    session.set_language_mode(mode);
+    let keyword = sample.find("fn main").unwrap() as u64;
+    assert_colors(&mut session, &[(keyword, SyntaxKind::Keyword)]);
+    assert_eq!(session.highlight_language(), Some(SyntaxLanguage::Rust));
+    assert_eq!(session.line_comment_prefix(), Some("//"));
+
+    session.set_language_mode(LanguageMode::Auto);
+    assert_eq!(
+        session.highlight_language(),
+        Some(SyntaxLanguage::ThreadDump)
+    );
+    assert!(session.highlight_spans().is_empty());
+    session.set_language_mode(mode);
+    session.replace(keyword..keyword + 2, "pub fn").unwrap();
+    assert_colors(&mut session, &[(keyword, SyntaxKind::Keyword)]);
+    let save = SaveTask::start_as(&session, dir.path().join("code.py"), || {}).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(result) = save.poll(&mut session) {
+            result.unwrap();
+            break;
+        }
+        assert!(Instant::now() < deadline, "等待另存超时");
+        thread::yield_now();
+    }
+    assert_eq!(session.language_mode(), mode);
+    session.set_language_mode(LanguageMode::PlainText);
+    assert!(!session.is_highlight_enabled());
+    assert_eq!(session.line_comment_prefix(), None);
+    session.set_language_mode(LanguageMode::Auto);
+    assert_eq!(session.highlight_language(), Some(SyntaxLanguage::Python));
+    assert_eq!(session.line_comment_prefix(), Some("#"));
+}
+
+#[test]
+fn choosing_a_language_on_an_unreadable_file_preserves_the_read_error() {
+    use vast::{LanguageMode, SyntaxLanguage};
+    let directory = tempdir().unwrap();
+    let mut session = open(&directory.path().join("missing.py"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.is_loading() {
+        session.poll();
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let error = session.error().unwrap().to_owned();
+    session.set_language_mode(LanguageMode::Manual(SyntaxLanguage::C));
+    assert!(!session.is_highlight_enabled());
+    assert_eq!(session.error(), Some(error.as_str()));
 }

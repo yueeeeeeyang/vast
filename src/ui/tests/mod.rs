@@ -1,6 +1,9 @@
 mod code_editing;
 mod dialogs;
+mod directional_open;
 mod editing;
+mod folder_menu;
+mod folders;
 mod gutter;
 mod highlighting;
 mod java_benchmark;
@@ -10,12 +13,14 @@ mod markdown_modes;
 mod markdown_remote;
 mod markdown_scrollbar;
 mod markdown_syntax;
+mod media_files;
 mod selection;
 mod source_scrollbar;
 mod splits;
 mod status_bar;
 #[cfg(unix)]
 mod terminal_title;
+mod tree_actions;
 mod utf16_benchmark;
 mod window_menu;
 mod word_wrap;
@@ -864,7 +869,7 @@ fn normal_view_has_a_status_bar_and_escape_restores_it_after_invalid_input() {
         .filter(|(_, center)| center.y < status_top)
         .map(|(label, _)| label.as_str())
         .collect();
-    assert_eq!(body, ["first line", "second line"]);
+    assert_eq!(body, ["1", "2", "first line", "second line"]);
     assert!(
         plain.iter().any(|(label, center)| center.y >= status_top
             && label == file.path().to_string_lossy().as_ref())
@@ -1259,7 +1264,18 @@ fn status_strip_keeps_the_same_editor_boundary_with_or_without_window_decoration
             _ => None,
         });
         let pane = Rect::from_min_max(Pos2::ZERO, egui::pos2(size.x, top));
-        assert_eq!(text_clip.expect("应绘制正文"), pane);
+        let gutter = output
+            .shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                egui::Shape::Text(text) if text.galley.text() == "1" => Some(item.clip_rect),
+                _ => None,
+            })
+            .expect("应绘制行号");
+        let text_clip = text_clip.expect("应绘制正文");
+        assert_eq!(gutter.right(), text_clip.left());
+        assert_eq!(gutter.y_range(), text_clip.y_range());
+        assert_eq!(gutter.union(text_clip), pane);
         let [Some(horizontal), Some(vertical)] = painted_thumb_areas(&output) else {
             panic!("鼠标在正文时应显示两个滑块");
         };

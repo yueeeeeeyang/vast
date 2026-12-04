@@ -15,6 +15,7 @@ use std::{
 use crate::{
     Session, TextEncoding,
     document::{Document, SCALAR_LOOKAHEAD},
+    task::WritePaths,
 };
 
 const CHUNK_BYTES: usize = 256 * 1024;
@@ -34,6 +35,7 @@ impl std::error::Error for TranscodeCancelled {}
 
 /// 后台另存为指定编码。任务持有固定版本，即使随后继续编辑，副本内容也可确定。
 pub struct TranscodeTask {
+    paths: WritePaths,
     cancelled: Arc<AtomicBool>,
     completed: Receiver<io::Result<()>>,
 }
@@ -60,6 +62,7 @@ impl TranscodeTask {
         }
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancellation = cancelled.clone();
+        let paths = WritePaths::new(session.path(), &path);
         let (sender, completed) = mpsc::channel();
         thread::Builder::new()
             .name("vast-transcode".into())
@@ -70,9 +73,15 @@ impl TranscodeTask {
                 }
             })?;
         Ok(Self {
+            paths,
             cancelled,
             completed,
         })
+    }
+
+    /// 任务独立持有起始文档和输出的位置，切换窗格中的文件后仍可判断回收操作是否冲突。
+    pub fn uses_path(&self, path: &Path) -> bool {
+        self.paths.uses(path)
     }
 
     /// 仍在转码时返回空值；收到最终结果后即可释放任务或打开副本。

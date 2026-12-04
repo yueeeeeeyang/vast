@@ -20,26 +20,35 @@ fn opening_in_a_new_window_preserves_the_draft_while_replacing_it_requires_confi
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("选中的 文档.txt");
     fs::write(&path, "其他文件").unwrap();
-    let mut pane = Reader::default();
-    pane.start_untitled(&ctx);
+    let mut pane = crate::ui::Workspace::new(&ctx, None);
     pane.documents
         .display_mut()
         .unwrap()
         .replace(0..0, "草稿")
         .unwrap();
 
-    let mut launched = None;
-    pane.open_chosen_file(&ctx, OpenTarget::NewWindow, Some(path.clone()), |file| {
-        launched = Some(file.to_owned());
-        Ok(())
-    });
-    assert_eq!(launched.as_ref(), Some(&path));
+    for chosen in [path.as_path(), directory.path()] {
+        let mut launched = None;
+        pane.open_with_launcher(
+            &ctx,
+            OpenTarget::NewWindow,
+            Ok(Some(chosen.into())),
+            |path| {
+                launched = Some(path.to_owned());
+                Ok(())
+            },
+        );
+        assert_eq!(launched.as_deref(), Some(chosen));
+    }
     assert!(!pane.files.has_dialog());
     assert!(pane.notifications.message.is_none());
 
-    pane.open_chosen_file(&ctx, OpenTarget::CurrentWindow, Some(path.clone()), |_| {
-        panic!("在当前窗格打开文件时不能启动新窗口")
-    });
+    pane.open_with_launcher(
+        &ctx,
+        OpenTarget::CurrentWindow,
+        Ok(Some(path.clone())),
+        |_| panic!("在当前窗格打开文件时不能启动新窗口"),
+    );
     assert!(matches!(&pane.files.pending, Some(Departure::Open(next)) if next == &path));
     let draft = pane.documents.display().unwrap();
     assert!(draft.path().is_none() && draft.is_dirty());
@@ -50,14 +59,24 @@ fn opening_in_a_new_window_preserves_the_draft_while_replacing_it_requires_confi
 fn cancelling_the_picker_or_failing_to_launch_keeps_the_current_document() {
     let ctx = egui::Context::default();
     let file = tempfile::NamedTempFile::new().unwrap();
-    let mut pane = Reader::new(&ctx, Some(file.path().into()));
+    let mut pane = crate::ui::Workspace::new(&ctx, Some(file.path().into()));
     for target in [OpenTarget::CurrentWindow, OpenTarget::NewWindow] {
-        pane.open_chosen_file(&ctx, target, None, |_| panic!("取消选取后不能启动窗口"));
+        pane.open_with_launcher(&ctx, target, Ok(None), |_| panic!("取消选取后不能启动窗口"));
         assert!(pane.notifications.message.is_none() && !pane.files.has_dialog());
         assert_eq!(pane.documents.display().unwrap().path(), Some(file.path()));
     }
+    pane.accept_picker(
+        &ctx,
+        OpenTarget::CurrentWindow,
+        Err(io::Error::other("面板异常")),
+    );
+    assert_eq!(
+        pane.notifications.message.as_deref(),
+        Some("无法选择文件或文件夹：面板异常")
+    );
+    assert_eq!(pane.documents.display().unwrap().path(), Some(file.path()));
     let path = Path::new("另一个文档.txt");
-    pane.open_chosen_file(&ctx, OpenTarget::NewWindow, Some(path.into()), |_| {
+    pane.open_with_launcher(&ctx, OpenTarget::NewWindow, Ok(Some(path.into())), |_| {
         Err(std::io::Error::other("启动失败"))
     });
     assert_eq!(
@@ -66,6 +85,55 @@ fn cancelling_the_picker_or_failing_to_launch_keeps_the_current_document() {
     );
     assert_eq!(pane.documents.display().unwrap().path(), Some(file.path()));
     assert!(!pane.files.has_dialog());
+}
+
+#[test]
+fn trash_waits_only_for_the_source_or_output_even_after_switching_documents() {
+    let ctx = egui::Context::default();
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join("源");
+    let output = directory.path().join("输出");
+    let copy_dir = directory.path().join("输出副本");
+    for folder in [&original, &output, &copy_dir] {
+        fs::create_dir(folder).unwrap();
+    }
+    let source = original.join("原文.txt");
+    let target = output.join("另存.txt");
+    let copy = copy_dir.join("编码.txt");
+    let mut pane = Reader::default();
+    pane.start_untitled(&ctx);
+    pane.documents
+        .source_mut()
+        .unwrap()
+        .replace(0..0, "正文")
+        .unwrap();
+    pane.save_with_dialog(&ctx, || Some(source.clone()));
+    finish_tasks(&ctx, &mut pane);
+    pane.save_as_with_dialog(&ctx, || Some(target.clone()));
+    for path in [&original, &source, &output, &target] {
+        assert!(pane.has_write_under(path), "另存读写 {}", path.display());
+    }
+    for path in [&copy_dir, &copy, &output.join("其他.txt")] {
+        assert!(!pane.has_write_under(path), "无关目标 {}", path.display());
+    }
+    finish_tasks(&ctx, &mut pane);
+    assert!(!pane.has_write_under(&original));
+    pane.start_copy(&ctx, copy.clone(), vast::TextEncoding::Utf16Le, true);
+    pane.open(&ctx, source.clone());
+    assert_eq!(pane.documents.path(), Some(source.as_path()));
+    for path in [&output, &target, &copy_dir, &copy] {
+        assert!(
+            pane.has_write_under(path),
+            "副本任务仍使用 {}",
+            path.display()
+        );
+    }
+    assert!(
+        !pane.has_write_under(&original),
+        "新打开的文件与早先的副本任务无关"
+    );
+    finish_tasks(&ctx, &mut pane);
+    assert!(!pane.has_write_under(directory.path()));
 }
 
 #[test]
@@ -130,13 +198,13 @@ fn terminal_uses_the_source_directory_and_waits_for_saving_an_untitled_draft() {
     pane.start_untitled(&ctx);
     let home = std::env::home_dir().unwrap();
     assert_eq!(
-        pane.terminal_directory().unwrap(),
+        pane.terminal_directory(None).unwrap(),
         std::path::absolute(home).unwrap()
     );
     pane.request_terminal(&ctx);
     assert!(matches!(
         pane.pane_command.take(),
-        Some(PaneCommand::OpenTerminal)
+        Some(PaneCommand::OpenTerminal(OpenTarget::CurrentWindow))
     ));
     assert!(pane.documents.display().unwrap().path().is_none());
 
@@ -163,10 +231,13 @@ fn terminal_uses_the_source_directory_and_waits_for_saving_an_untitled_draft() {
     assert!(pane.pane_command.is_none());
     finish_tasks(&ctx, &mut pane);
     assert_eq!(fs::read_to_string(saved).unwrap(), "草稿");
-    assert_eq!(pane.terminal_directory().unwrap(), folder);
+    assert_eq!(
+        pane.terminal_directory(Some(directory.path())).unwrap(),
+        folder
+    );
     assert!(matches!(
         pane.pane_command.take(),
-        Some(PaneCommand::OpenTerminal)
+        Some(PaneCommand::OpenTerminal(OpenTarget::CurrentWindow))
     ));
     assert_eq!(pane.files.take_close_decision(), None);
 }

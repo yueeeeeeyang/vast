@@ -230,8 +230,8 @@ impl Drag {
     }
 }
 
-/// 返回纵条请求的全篇位置与横向滑块的命中范围，供分栏拖动避让。
-pub(super) fn preview_bars(
+/// 在滚动区上叠加滑块；分页预览可指定全篇位置，分栏布局可取得横向滑块的命中范围。
+pub(super) fn scroll_area_bars(
     ui: &mut Ui,
     area: &mut ScrollAreaOutput<()>,
     document_window: Option<std::ops::Range<f64>>,
@@ -239,7 +239,7 @@ pub(super) fn preview_bars(
     let [horizontal, vertical] = tracks(area.inner_rect);
     let hovered = pane_hovered(ui, area.inner_rect);
     let offset = area.state.offset;
-    let (vertical, requested) = preview_thumb(
+    let (vertical, requested) = scroll_area_thumb(
         ui,
         area,
         Axis::Vertical,
@@ -248,7 +248,7 @@ pub(super) fn preview_bars(
         None,
         document_window,
     );
-    let (horizontal, _) = preview_thumb(
+    let (horizontal, _) = scroll_area_thumb(
         ui,
         area,
         Axis::Horizontal,
@@ -269,13 +269,13 @@ pub(super) fn preview_bars(
 }
 
 #[derive(Clone, Copy, Default)]
-struct PreviewDrag {
-    grab: Option<PreviewGrab>,
+struct ScrollAreaDrag {
+    grab: Option<ScrollAreaGrab>,
     released_end: Option<f32>,
 }
 
 #[derive(Clone, Copy)]
-struct PreviewGrab {
+struct ScrollAreaGrab {
     track: Track,
     offset_in_thumb: f32,
     pointer: f32,
@@ -283,7 +283,7 @@ struct PreviewGrab {
 }
 
 /// 分段排版可能改变滑块尺寸，一次拖动沿用按下时的行程和抓取点。
-fn preview_thumb(
+fn scroll_area_thumb(
     ui: &mut Ui,
     area: &mut ScrollAreaOutput<()>,
     axis: Axis,
@@ -293,7 +293,7 @@ fn preview_thumb(
     document_window: Option<std::ops::Range<f64>>,
 ) -> (Option<Thumb>, Option<f64>) {
     let dim = axis as usize;
-    let id = area.id.with(("阅读滑块", dim));
+    let id = area.id.with(("滚动区滑块", dim));
     let visible = area.inner_rect.size()[dim];
     let total = area.content_size[dim];
     let maximum = total - visible;
@@ -303,11 +303,11 @@ fn preview_thumb(
         None => 1.0,
     };
     if !bounds.is_positive() || visible_fraction >= 1.0 {
-        ui.data_mut(|d| d.remove::<PreviewDrag>(id));
+        ui.data_mut(|d| d.remove::<ScrollAreaDrag>(id));
         return (None, None);
     }
     let previous = ui
-        .data(|d| d.get_temp::<PreviewDrag>(id))
+        .data(|d| d.get_temp::<ScrollAreaDrag>(id))
         .unwrap_or_default();
     let track = previous.grab.map_or_else(
         || Track::new(bounds, axis, visible_fraction),
@@ -324,14 +324,14 @@ fn preview_thumb(
     let pointer = ThumbPointer::read(ui, &response, previous.grab.is_some(), covering);
     let grab = pointer
         .origin
-        .map(|pos| PreviewGrab {
+        .map(|pos| ScrollAreaGrab {
             track,
             offset_in_thumb: pos[dim] - start,
             pointer: pos[dim],
             document_travel,
         })
         .or(previous.grab);
-    let mut next = PreviewDrag::default();
+    let mut next = ScrollAreaDrag::default();
     let mut requested = None;
     if track.travel > 0.0
         && (pointer.held || pointer.released)
@@ -367,7 +367,7 @@ fn preview_thumb(
     if next.grab.is_some() || next.released_end.is_some() {
         ui.data_mut(|d| d.insert_temp(id, next));
     } else {
-        ui.data_mut(|d| d.remove::<PreviewDrag>(id));
+        ui.data_mut(|d| d.remove::<ScrollAreaDrag>(id));
     }
     (
         Some(Thumb {

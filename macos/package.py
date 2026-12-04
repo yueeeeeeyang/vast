@@ -85,8 +85,9 @@ def make_app(payload, version, editors, dock_icon):
     icon = contents / "Resources/Vast.icns"
     for path in (editor, icon):
         path.parent.mkdir(parents=True)
-    shutil.copyfile(ROOT / "assets/fonts/OFL.txt", contents / "Resources/FiraCode-OFL.txt")
+    shutil.copyfile(ROOT / "assets/fonts/JetBrainsMono-OFL.txt", contents / "Resources/JetBrainsMono-OFL.txt")
     shutil.copyfile(ROOT / "assets/fonts/Sarasa-OFL.txt", contents / "Resources/Sarasa-OFL.txt")
+    shutil.copyfile(ROOT / "assets/licenses/Seti-MIT.txt", contents / "Resources/Seti-MIT.txt")
     shutil.copyfile(ROOT / "assets/licenses/jcdc-MIT.txt", contents / "Resources/jcdc-MIT.txt")
     shutil.copyfile(ROOT / "vendor/egui_term/LICENSE", contents / "Resources/egui_term-MIT.txt")
     shutil.copyfile(ROOT / "assets/licenses/alacritty_terminal-Apache-2.0.txt",

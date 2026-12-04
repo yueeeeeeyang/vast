@@ -50,8 +50,9 @@ class WindowsInstallerTests(unittest.TestCase):
     def test_third_party_licenses_are_required_and_must_match(self):
         with tempfile.TemporaryDirectory() as directory:
             extracted = Path(directory)
-            for installed, source in [("FiraCode-OFL.txt", "assets/fonts/OFL.txt"),
+            for installed, source in [("JetBrainsMono-OFL.txt", "assets/fonts/JetBrainsMono-OFL.txt"),
                                       ("Sarasa-OFL.txt", "assets/fonts/Sarasa-OFL.txt"),
+                                      ("Seti-MIT.txt", "assets/licenses/Seti-MIT.txt"),
                                       ("jcdc-MIT.txt", "assets/licenses/jcdc-MIT.txt"),
                                       ("egui_term-MIT.txt", "vendor/egui_term/LICENSE"),
                                       ("alacritty_terminal-Apache-2.0.txt",

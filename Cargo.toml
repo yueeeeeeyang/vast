@@ -1,6 +1,6 @@
 [package]
 name = "vast"
-version = "0.2.6"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95.0"
 publish = false
@@ -11,6 +11,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 [dependencies]
 ab_glyph = "0.2"
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 dirs = "5"
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui_commonmark = { version = "0.22", features = ["embedded_image", "svg"] }
@@ -18,7 +19,7 @@ egui_extras = { version = "0.33.3", default-features = false, features = ["svg"]
 egui_term = { path = "vendor/egui_term" }
 gif = "0.14"
 htmd = "0.7"
-image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 jcdc-classfile = "=0.1.1"
 jcdc-decompiler = "=0.1.1"
 memchr = "2.8"
@@ -50,7 +51,12 @@ libc = "0.2"
 async-process = "2"
 rustix = { version = "1", features = ["fs"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSURL"] }
+
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
+windows-core = "0.62"
 windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_WindowsProgramming"] }
 
 [patch.crates-io]

@@ -55,7 +55,12 @@ fn label_position(ctx: &egui::Context, reader: &mut Reader, label: &str) -> Pos2
     panic!("未绘制菜单项或按钮 {label}");
 }
 
-fn choose_split(ctx: &egui::Context, reader: &mut Reader, origin: Pos2, direction: &str) -> Pos2 {
+pub(super) fn choose_split(
+    ctx: &egui::Context,
+    reader: &mut Reader,
+    origin: Pos2,
+    direction: &str,
+) -> Pos2 {
     click(ctx, reader, origin, PointerButton::Secondary);
     let split = label_position(ctx, reader, "Split");
     assert!(label_position(ctx, reader, "Close Split").y > split.y);
@@ -443,7 +448,20 @@ fn nested_divider_drags_resize_only_their_axis_and_keep_the_selected_document() 
     find_input(&ctx, &mut reader, vec![Event::Text(replacement.into())]);
     assert_eq!(active_text(&reader), replacement);
     ready(&ctx, &mut reader);
-    let start = egui::pos2(body.left() + 1.0, body.top() + 8.0);
+    let frame = scroll_frame(&ctx, &mut reader, window.size(), vec![]);
+    let text_left = frame
+        .shapes
+        .iter()
+        .find_map(|item| match &item.shape {
+            egui::Shape::Text(text)
+                if text.galley.text() == "1" && item.clip_rect.left() == body.left() =>
+            {
+                Some(item.clip_rect.right())
+            }
+            _ => None,
+        })
+        .expect("应绘制活动窗格的行号栏");
+    let start = egui::pos2(text_left + 1.0, body.top() + 8.0);
     let end = egui::pos2(final_outer.right() + 40.0, start.y);
     drag_primary(&ctx, &mut reader, start, end);
     assert_eq!(
@@ -611,7 +629,10 @@ fn choose_current_terminal(ctx: &egui::Context, workspace: &mut Workspace, point
         .into_iter()
         .map(|(label, _)| label)
         .collect();
-    assert_eq!(choices, ["Current", "New Window"]);
+    assert_eq!(
+        choices,
+        ["Current", "New Window", "Right", "Left", "Down", "Up"]
+    );
     click(ctx, workspace, current, PointerButton::Primary);
 }
 

@@ -13,7 +13,9 @@ use std::{
     thread,
 };
 
-use crate::{Session, document::Document, highlight::SyntaxLanguage, storage::Source};
+use crate::{
+    Session, document::Document, highlight::SyntaxLanguage, storage::Source, task::WritePaths,
+};
 
 struct SavePermit(Arc<AtomicBool>);
 
@@ -36,6 +38,7 @@ enum Destination {
 
 /// 一次后台安全保存。窗口在收到唤醒后调用 poll，保存期间仍可继续编辑。
 pub struct SaveTask {
+    paths: WritePaths,
     permit: Arc<SavePermit>,
     revision: u64,
     target_language: Option<SyntaxLanguage>,
@@ -140,6 +143,11 @@ impl SaveTask {
         let permit = Arc::new(SavePermit(session.save_in_progress.clone()));
         let worker_permit = permit.clone();
         let revision = session.revision();
+        let destination = match &target {
+            Destination::Existing(source) | Destination::Unchanged(source) => source.path(),
+            Destination::New(path) => path,
+        };
+        let paths = WritePaths::new(session.path(), destination);
         let (sender, completed) = mpsc::channel();
         thread::Builder::new()
             .name("vast-save".into())
@@ -163,11 +171,22 @@ impl SaveTask {
                 }
             })?;
         Ok(Self {
+            paths,
             permit,
             revision,
             target_language,
             completed,
         })
+    }
+
+    /// 启动时的源路径；首次从未命名草稿保存时为空。
+    pub fn source_path(&self) -> Option<&Path> {
+        self.paths.source.as_deref()
+    }
+
+    /// 回收该文件或目录时，是否需要先领取此保存任务的结果。
+    pub fn uses_path(&self, path: &Path) -> bool {
+        self.paths.uses(path)
     }
 
     /// 返回 None 表示仍在写入；返回 Some 后应释放任务。只有提交的版本被标记为已保存。
@@ -697,6 +716,7 @@ mod tests {
             "保存结果接收器仍在等待"
         );
         let task = SaveTask {
+            paths: WritePaths::new(session.path(), &target),
             permit: Arc::new(SavePermit(session.save_in_progress.clone())),
             revision: snapshot.revision(),
             target_language: None,
@@ -729,6 +749,7 @@ mod tests {
         let (sender, completed) = mpsc::channel();
         assert!(sender.send(Ok(copy)).is_ok());
         let task = SaveTask {
+            paths: WritePaths::new(session.path(), &target),
             permit: Arc::new(SavePermit(session.save_in_progress.clone())),
             revision: session.revision(),
             target_language: None,

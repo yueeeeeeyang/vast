@@ -20,7 +20,9 @@ fn supported_rasters_check_the_canvas_before_decoding_pixels() {
         ImageFormat::WebP,
     ] {
         let bytes = raster(format);
-        let image = decode_with_limit(&bytes, &active, 6).unwrap();
+        let image = ImageSource::Remote
+            .decode_with_limit(&bytes, &active, 6)
+            .unwrap();
         assert_eq!(image.size, [3, 2]);
         assert!(
             image
@@ -29,15 +31,57 @@ fn supported_rasters_check_the_canvas_before_decoding_pixels() {
                 .all(|pixel| pixel.r() > 245 && pixel.g() < 10)
         );
         assert_eq!(
-            decode_with_limit(&bytes, &active, 5).unwrap_err(),
+            ImageSource::Remote
+                .decode_with_limit(&bytes, &active, 5)
+                .unwrap_err(),
             PIXEL_LIMIT
         );
     }
-    assert_eq!(check_pixels(4000, 4000, 1, MAX_PIXELS), Ok(MAX_PIXELS));
+    let photo = (6000, 4000);
     assert_eq!(
-        check_pixels(4001, 4000, 1, MAX_PIXELS).unwrap_err(),
+        check_pixels(photo.0, photo.1, 1, ImageSource::File.pixel_limit()),
+        Ok(24_000_000)
+    );
+    assert_eq!(
+        check_pixels(photo.0, photo.1, 1, ImageSource::Remote.pixel_limit()).unwrap_err(),
         PIXEL_LIMIT
     );
+    assert_eq!(
+        check_pixels(8001, 4000, 1, ImageSource::File.pixel_limit()).unwrap_err(),
+        PIXEL_LIMIT
+    );
+    assert_eq!(
+        check_pixels(4000, 4000, 1, REMOTE_MAX_PIXELS),
+        Ok(REMOTE_MAX_PIXELS)
+    );
+    assert_eq!(
+        check_pixels(4001, 4000, 1, REMOTE_MAX_PIXELS).unwrap_err(),
+        PIXEL_LIMIT
+    );
+}
+
+#[test]
+fn extra_raster_formats_only_accept_file_previews() {
+    let active = AtomicBool::new(false);
+    for format in [ImageFormat::Bmp, ImageFormat::Ico, ImageFormat::Tiff] {
+        let mut bytes = Cursor::new(Vec::new());
+        DynamicImage::new_rgba8(3, 2)
+            .write_to(&mut bytes, format)
+            .unwrap();
+        let bytes = bytes.into_inner();
+        assert!(ImageSource::Remote.decode(&bytes, &active).is_err());
+        assert!(
+            ImageSource::File
+                .decode_with_limit(&bytes, &active, 6)
+                .is_ok()
+        );
+        assert_eq!(
+            ImageSource::File
+                .decode_with_limit(&bytes, &active, 5)
+                .unwrap_err(),
+            PIXEL_LIMIT
+        );
+    }
 }
 
 #[test]
@@ -55,9 +99,30 @@ fn small_gif_subframes_count_as_full_composited_canvases() {
         encoder.write_frame(&frame).unwrap();
     }
     let active = AtomicBool::new(false);
-    assert_eq!(decode_with_limit(&bytes, &active, 12).unwrap().size, [3, 2]);
     assert_eq!(
-        decode_with_limit(&bytes, &active, 11).unwrap_err(),
+        ImageSource::File
+            .decode_with_limit(&bytes, &active, 6)
+            .unwrap()
+            .size,
+        [3, 2]
+    );
+    assert_eq!(
+        ImageSource::File
+            .decode_with_limit(&bytes, &active, 5)
+            .unwrap_err(),
+        PIXEL_LIMIT
+    );
+    assert_eq!(
+        ImageSource::Remote
+            .decode_with_limit(&bytes, &active, 12)
+            .unwrap()
+            .size,
+        [3, 2]
+    );
+    assert_eq!(
+        ImageSource::Remote
+            .decode_with_limit(&bytes, &active, 11)
+            .unwrap_err(),
         PIXEL_LIMIT
     );
 }
@@ -79,17 +144,35 @@ fn apng_counts_actual_frames_and_the_separate_default_image() {
         writer.finish().unwrap();
         let active = AtomicBool::new(false);
         assert_eq!(
-            decode_with_limit(&bytes, &active, count * 6).unwrap().size,
+            ImageSource::File
+                .decode_with_limit(&bytes, &active, 6)
+                .unwrap()
+                .size,
             [3, 2]
         );
         assert_eq!(
-            decode_with_limit(&bytes, &active, count * 6 - 1).unwrap_err(),
+            ImageSource::File
+                .decode_with_limit(&bytes, &active, 5)
+                .unwrap_err(),
+            PIXEL_LIMIT
+        );
+        assert_eq!(
+            ImageSource::Remote
+                .decode_with_limit(&bytes, &active, count * 6)
+                .unwrap()
+                .size,
+            [3, 2]
+        );
+        assert_eq!(
+            ImageSource::Remote
+                .decode_with_limit(&bytes, &active, count * 6 - 1)
+                .unwrap_err(),
             PIXEL_LIMIT
         );
         let at = bytes.windows(4).position(|tag| tag == b"acTL").unwrap();
         bytes[at + 4..at + 8].copy_from_slice(&1u32.to_be_bytes());
         assert_eq!(
-            check_png(&bytes, &active, MAX_PIXELS).unwrap_err(),
+            check_png(&bytes, &active, REMOTE_MAX_PIXELS, ImageSource::Remote).unwrap_err(),
             INVALID_IMAGE
         );
     }
@@ -119,9 +202,30 @@ fn animated_webp_uses_all_frame_headers_for_the_budget() {
     let mut bytes = Vec::new();
     riff_chunk(&mut bytes, b"RIFF", &webp);
     let active = AtomicBool::new(false);
-    assert_eq!(decode_with_limit(&bytes, &active, 12).unwrap().size, [3, 2]);
     assert_eq!(
-        decode_with_limit(&bytes, &active, 11).unwrap_err(),
+        ImageSource::File
+            .decode_with_limit(&bytes, &active, 6)
+            .unwrap()
+            .size,
+        [3, 2]
+    );
+    assert_eq!(
+        ImageSource::File
+            .decode_with_limit(&bytes, &active, 5)
+            .unwrap_err(),
+        PIXEL_LIMIT
+    );
+    assert_eq!(
+        ImageSource::Remote
+            .decode_with_limit(&bytes, &active, 12)
+            .unwrap()
+            .size,
+        [3, 2]
+    );
+    assert_eq!(
+        ImageSource::Remote
+            .decode_with_limit(&bytes, &active, 11)
+            .unwrap_err(),
         PIXEL_LIMIT
     );
 }
@@ -130,11 +234,15 @@ fn animated_webp_uses_all_frame_headers_for_the_budget() {
 fn svg_uses_resolved_raster_dimensions_and_never_resolves_external_or_embedded_images() {
     let active = AtomicBool::new(false);
     let square = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1in" height="1in"><rect x="0" y="0" width="96" height="96" fill="red"/></svg>"#;
-    let image = decode_with_limit(square, &active, 96 * 96).unwrap();
+    let image = ImageSource::Remote
+        .decode_with_limit(square, &active, 96 * 96)
+        .unwrap();
     assert_eq!(image.size, [96, 96]);
     assert_eq!(image.pixels[0], eframe::egui::Color32::RED);
     assert_eq!(
-        decode_with_limit(square, &active, 96 * 96 - 1).unwrap_err(),
+        ImageSource::Remote
+            .decode_with_limit(square, &active, 96 * 96 - 1)
+            .unwrap_err(),
         PIXEL_LIMIT
     );
     for resource in [
@@ -146,26 +254,45 @@ fn svg_uses_resolved_raster_dimensions_and_never_resolves_external_or_embedded_i
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><image href="{resource}" width="2" height="2"/></svg>"#
         );
         assert!(
-            decode(source.as_bytes(), &active)
+            ImageSource::Remote
+                .decode(source.as_bytes(), &active)
                 .unwrap_err()
                 .contains("资源")
         );
     }
     let layered = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><g opacity="0.5"><rect width="5" height="5"/><circle r="2"/></g></svg>"#;
     assert_eq!(
-        decode_with_limit(layered, &active, 100).unwrap_err(),
+        ImageSource::Remote
+            .decode_with_limit(layered, &active, 100)
+            .unwrap_err(),
         PIXEL_LIMIT
     );
-    assert_eq!(decode(layered, &active).unwrap().size, [10, 10]);
+    assert_eq!(
+        ImageSource::Remote.decode(layered, &active).unwrap().size,
+        [10, 10]
+    );
 }
 
 #[test]
 fn unsupported_corrupt_and_cancelled_images_return_errors() {
-    assert!(decode(b"unrecognized", &AtomicBool::new(false)).is_err());
-    assert!(decode(b"GIF89a", &AtomicBool::new(false)).is_err());
-    assert!(decode(b"<html/>", &AtomicBool::new(false)).is_err());
     assert!(
-        decode(&raster(ImageFormat::Png), &AtomicBool::new(true))
+        ImageSource::Remote
+            .decode(b"unrecognized", &AtomicBool::new(false))
+            .is_err()
+    );
+    assert!(
+        ImageSource::Remote
+            .decode(b"GIF89a", &AtomicBool::new(false))
+            .is_err()
+    );
+    assert!(
+        ImageSource::Remote
+            .decode(b"<html/>", &AtomicBool::new(false))
+            .is_err()
+    );
+    assert!(
+        ImageSource::Remote
+            .decode(&raster(ImageFormat::Png), &AtomicBool::new(true))
             .unwrap_err()
             .contains("取消")
     );
@@ -182,17 +309,30 @@ fn svg_keeps_bounded_geometry_effects_and_measures_transformed_pattern_tiles() {
         <mask id="m"><rect width="16" height="16" fill="white"/></mask></defs>
         <rect width="16" height="16" mask="url(#m)" clip-path="url(#c)" fill="url(#p)"/>
         </svg>"##;
-    let image = decode(effects, &active).unwrap();
+    let image = ImageSource::Remote.decode(effects, &active).unwrap();
     assert_eq!(image.pixels[8 * 16 + 8], eframe::egui::Color32::WHITE);
     let tile = br##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><defs>
         <pattern id="p" patternUnits="userSpaceOnUse" width="2" height="2" patternTransform="scale(2)">
         <rect width="2" height="2"/></pattern></defs><rect width="4" height="4" fill="url(#p)"/></svg>"##;
-    assert_eq!(decode_with_limit(tile, &active, 32).unwrap().size, [4, 4]);
     assert_eq!(
-        decode_with_limit(tile, &active, 31).unwrap_err(),
+        ImageSource::Remote
+            .decode_with_limit(tile, &active, 32)
+            .unwrap()
+            .size,
+        [4, 4]
+    );
+    assert_eq!(
+        ImageSource::Remote
+            .decode_with_limit(tile, &active, 31)
+            .unwrap_err(),
         PIXEL_LIMIT
     );
     let filter = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs><filter id="b">
         <feGaussianBlur stdDeviation="1"/></filter></defs><rect width="8" height="8" filter="url(#b)"/></svg>"##;
-    assert!(decode(filter, &active).unwrap_err().contains("效果"));
+    assert!(
+        ImageSource::Remote
+            .decode(filter, &active)
+            .unwrap_err()
+            .contains("效果")
+    );
 }
