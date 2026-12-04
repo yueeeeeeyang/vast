@@ -18,6 +18,7 @@ mod selection;
 mod source_scrollbar;
 mod splits;
 mod status_bar;
+mod submenu;
 #[cfg(unix)]
 mod terminal_title;
 mod tree_actions;

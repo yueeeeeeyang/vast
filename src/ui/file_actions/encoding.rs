@@ -1,5 +1,6 @@
 //! 重新解释无文件头的文本，以及后台创建独立编码副本的桌面入口。
 use super::{Departure, Reader};
+use crate::ui::submenu;
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use vast::{FileFormat, Session, TextEncoding, TranscodeTask};
@@ -72,7 +73,7 @@ impl Reader {
         let can_encode_copy = format.is_some() && !session.is_decompiled();
         if session.path().is_some() {
             ui.add_enabled_ui(self.encoding_reopen_blocker(format).is_none(), |ui| {
-                ui.menu_button("Reopen with Encoding", |ui| {
+                submenu::button(ui, "Reopen with Encoding", |ui| {
                     self.reopen_encoding_choices(ui, format)
                 });
             });
@@ -83,7 +84,7 @@ impl Reader {
                 ui.close();
             }
         } else if can_encode_copy {
-            ui.menu_button("Save Encoded Copy", |ui| {
+            submenu::button(ui, "Save Encoded Copy", |ui| {
                 for encoding in ENCODINGS {
                     if encoding.is_gb() {
                         if ui.button(format!("{}…", encoding.name())).clicked() {
@@ -91,7 +92,7 @@ impl Reader {
                         }
                         continue;
                     }
-                    ui.menu_button(encoding.name(), |ui| {
+                    submenu::button(ui, encoding.name(), |ui| {
                         for (label, bom) in [("With BOM…", true), ("Without BOM…", false)] {
                             if ui.button(label).clicked() {
                                 self.choose_copy_path(ui, encoding, bom);

@@ -1,5 +1,5 @@
 //! 文档和终端使用相同的窗口、分割和主题入口。
-use crate::ui::{file_actions::OpenTarget, split::Direction};
+use crate::ui::{file_actions::OpenTarget, split::Direction, submenu};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -16,7 +16,7 @@ pub(in crate::ui) fn scroll_menu(ui: &mut egui::Ui, items: impl FnOnce(&mut egui
         ui.ctx().content_rect().height() - egui::Frame::popup(ui.style()).total_margin().sum().y;
     egui::ScrollArea::vertical()
         .max_height(height.max(0.0))
-        .show(ui, items);
+        .show(ui, |ui| submenu::menu_level(ui, items));
 }
 
 pub(in crate::ui) enum PaneCommand {
@@ -50,7 +50,7 @@ pub(in crate::ui) fn window_menu(ui: &mut egui::Ui, can_close_split: bool) -> Op
             ui.close();
         }
     };
-    ui.menu_button("Open File", |ui| {
+    submenu::button(ui, "Open File", |ui| {
         for (label, target) in open_targets() {
             open_action(ui, label, PaneCommand::OpenFile(target));
         }
@@ -68,7 +68,7 @@ pub(in crate::ui) fn window_menu(ui: &mut egui::Ui, can_close_split: bool) -> Op
             );
         }
     });
-    ui.menu_button("Open Terminal", |ui| {
+    submenu::button(ui, "Open Terminal", |ui| {
         for (label, target) in open_targets() {
             open_action(ui, label, PaneCommand::OpenTerminal(target));
         }
@@ -77,7 +77,7 @@ pub(in crate::ui) fn window_menu(ui: &mut egui::Ui, can_close_split: bool) -> Op
         command = Some(PaneCommand::NewWindow);
         ui.close();
     }
-    ui.menu_button("Split", |ui| {
+    submenu::button(ui, "Split", |ui| {
         for (label, direction) in SPLIT_DIRECTIONS {
             let mut button = egui::Button::new(label);
             if let Some(keys) = super::keyboard::split_keys(direction) {
@@ -99,3 +99,6 @@ pub(in crate::ui) fn window_menu(ui: &mut egui::Ui, can_close_split: bool) -> Op
     }
     command
 }
+
+#[cfg(test)]
+mod tests;

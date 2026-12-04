@@ -17,6 +17,7 @@ mod notifications;
 mod scrollbar;
 mod split;
 mod status;
+mod submenu;
 mod terminal;
 mod workspace;
 
@@ -380,7 +381,7 @@ impl Reader {
     }
 
     fn theme_menu(ui: &mut egui::Ui) {
-        ui.menu_button("Theme", |ui| {
+        submenu::button(ui, "Theme", |ui| {
             use egui::ThemePreference::{Dark, Light, System};
             let current = ui.ctx().options(|options| options.theme_preference);
             for (label, preference) in [("Light", Light), ("Dark", Dark), ("System", System)] {
