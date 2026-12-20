@@ -821,6 +821,122 @@ fn keyboard_shortcuts_split_like_the_active_pane_and_move_between_neighbors() {
 
 #[cfg(unix)]
 #[test]
+fn terminal_row_backgrounds_and_rules_reach_the_split_divider() {
+    let ctx = egui::Context::default();
+    ctx.set_pixels_per_point(2.0);
+    let mut workspace = Workspace::new(&ctx, None);
+    ready(&ctx, &mut workspace);
+    choose_split(&ctx, &mut workspace, egui::pos2(80.0, 50.0), "Left");
+    let upper_left = workspace
+        .layout
+        .split(workspace.active, split::Direction::Up)
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    // 首帧确定行列数后滚出一行历史。末两行都放竖线，便于上滚后检查新的可见末行。
+    let script = r"read -r step
+printf '\033[2J\033[999;1H\n\033[48;2;71;32;53m'
+printf '\033[1;999H─\033[2;999H\033[1D界\033[3;1HX'
+printf '\033[999;1H\033[1A│\033[999;1H│\033[999;999H\033[1D界\033[0m\033[4;1H!'
+read -r done";
+    let pane = terminal::TerminalPane::start_shell(
+        &ctx,
+        directory.path(),
+        Some("/bin/sh".into()),
+        vec!["-c".into(), script.into()],
+    )
+    .unwrap();
+    workspace
+        .panes
+        .insert(upper_left, workspace::Pane::Terminal(Box::new(pane)));
+    workspace.active = upper_left;
+    let size = egui::vec2(1512.0, 320.0);
+    scroll_frame(&ctx, &mut workspace, size, vec![]);
+    scroll_frame(
+        &ctx,
+        &mut workspace,
+        size,
+        vec![key_event(Key::Enter, Modifiers::NONE)],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let output =
+        loop {
+            let output = scroll_frame(&ctx, &mut workspace, size, vec![]);
+            if output.shapes.iter().any(
+                |item| matches!(&item.shape, egui::Shape::Text(text) if text.galley.text() == "!"),
+            ) {
+                break output;
+            }
+            assert!(Instant::now() < deadline, "等待终端输出超时");
+            thread::sleep(Duration::from_millis(5));
+        };
+    // 直接取左栏横向分隔线的绘制位置，避免把状态栏高度计入分屏区域。
+    let right = nested_lines(&workspace, ctx.content_rect()).0.left();
+    let bottom = output
+        .shapes
+        .iter()
+        .find_map(|item| match &item.shape {
+            egui::Shape::Rect(line)
+                if line.rect.height() == 1.0 && line.rect.x_range() == (0.0..=right) =>
+            {
+                Some(line.rect.top())
+            }
+            _ => None,
+        })
+        .expect("应绘制左栏的横向分隔线");
+    let backgrounds = |output: &egui::FullOutput| {
+        output
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                egui::Shape::Rect(rect) if rect.fill == egui::Color32::from_rgb(71, 32, 53) => {
+                    Some(rect.rect.intersect(item.clip_rect))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let cells = backgrounds(&output);
+    assert_eq!(cells.len(), 6);
+    assert_eq!(cells[0].right(), right);
+    assert_eq!(cells[1].right(), right);
+    assert!(cells[2].right() < right, "行首字符的背景不应铺满整行");
+    assert!(cells[3].bottom() < bottom, "倒数第二行不能覆盖末行");
+    assert_eq!(cells[4].bottom(), bottom);
+    assert_eq!(cells[5].right_bottom(), egui::pos2(right, bottom));
+    assert!(
+        output.shapes.iter().any(|item| matches!(&item.shape,
+            egui::Shape::Text(text) if text.galley.text() == "─"
+                && text.visual_bounding_rect().intersect(item.clip_rect).right() == right
+        )),
+        "行末横线应贴住分隔线"
+    );
+    assert!(
+        output.shapes.iter().any(|item| matches!(&item.shape,
+            egui::Shape::Text(text) if text.galley.text() == "│"
+                && text.visual_bounding_rect().intersect(item.clip_rect).bottom() == bottom
+        )),
+        "末行竖线应贴住分隔线"
+    );
+    let scrolled = scroll_frame(
+        &ctx,
+        &mut workspace,
+        size,
+        vec![
+            Event::PointerMoved(egui::pos2(80.0, 50.0)),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    let cells = backgrounds(&scrolled);
+    assert_eq!(cells.len(), 4);
+    assert_eq!(cells[3].bottom(), bottom, "上滚后可见末行应贴住分隔线");
+}
+
+#[cfg(unix)]
+#[test]
 fn splitting_an_exited_terminal_with_a_removed_directory_preserves_its_pane() {
     let ctx = egui::Context::default();
     let directory = tempfile::tempdir().unwrap();

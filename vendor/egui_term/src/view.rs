@@ -1,3 +1,4 @@
+use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::Point as TerminalGridPoint;
 use alacritty_terminal::term::cell;
 use alacritty_terminal::term::TermMode;
@@ -330,6 +331,8 @@ impl<'a> TerminalView<'a> {
         let layout_max = layout.rect.max;
         let cell_height = content.terminal_size.cell_height as f32;
         let cell_width = content.terminal_size.cell_width as f32;
+        let columns = content.terminal_size.columns();
+        let last_row = content.terminal_size.bottommost_line().0;
         let global_bg = self.theme.get_color(Color::Named(NamedColor::Background));
 
         let mut shapes = vec![Shape::Rect(RectShape::filled(
@@ -347,7 +350,11 @@ impl<'a> TerminalView<'a> {
                 continue;
             }
 
-            let is_wide_char = flags.contains(cell::Flags::WIDE_CHAR);
+            let span = if flags.contains(cell::Flags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            };
             let is_inverse = flags.contains(cell::Flags::INVERSE);
             let is_dim = flags.contains(cell::Flags::DIM);
             let is_selected = content
@@ -363,10 +370,15 @@ impl<'a> TerminalView<'a> {
 
             let mut fg = self.theme.get_color(indexed.fg);
             let mut bg = self.theme.get_color(indexed.bg);
-            let cell_width = if is_wide_char {
-                cell_width * 2.0
+            let cell_width = cell_width * span as f32;
+            // PTY 只容纳整行整列。背景与框线填满余量，光标和鼠标仍按原网格定位。
+            let at_row_end = indexed.point.column.0 + span == columns;
+            // 上滚后网格行号可能为负，末行以加上历史偏移后的可见行号为准。
+            let at_bottom = line_num == last_row;
+            let right = if at_row_end {
+                layout_max.x.max(x + cell_width)
             } else {
-                cell_width
+                x + cell_width
             };
 
             if is_dim {
@@ -397,12 +409,15 @@ impl<'a> TerminalView<'a> {
             }
 
             if global_bg != bg {
+                // 相邻格之间保留原有的重叠，避免取整后露出底色。
+                let bg_right = if at_row_end { right } else { right + 1.0 };
+                let bg_bottom = if at_bottom {
+                    layout_max.y
+                } else {
+                    y + cell_height + 1.0
+                };
                 shapes.push(Shape::Rect(RectShape::filled(
-                    Rect::from_min_size(
-                        Pos2::new(x, y),
-                        // + 1.0 is to fill grid border
-                        Vec2::new(cell_width + 1., cell_height + 1.),
-                    ),
+                    Rect::from_min_max(Pos2::new(x, y), Pos2::new(bg_right, bg_bottom)),
                     CornerRadius::ZERO,
                     bg,
                 )));
@@ -435,13 +450,13 @@ impl<'a> TerminalView<'a> {
                     .map_or(fg, |c| self.theme.get_color(c));
                 let baseline = y + cell_height - 1.0;
                 shapes.push(Shape::hline(
-                    x..=x + cell_width,
+                    x..=right,
                     baseline,
                     Stroke::new(1.0_f32, color),
                 ));
                 if flags.contains(cell::Flags::DOUBLE_UNDERLINE) {
                     shapes.push(Shape::hline(
-                        x..=x + cell_width,
+                        x..=right,
                         baseline - 2.0,
                         Stroke::new(1.0_f32, color),
                     ));
@@ -449,7 +464,7 @@ impl<'a> TerminalView<'a> {
             }
             if flags.contains(cell::Flags::STRIKEOUT) {
                 shapes.push(Shape::hline(
-                    x..=x + cell_width,
+                    x..=right,
                     y + cell_height * 0.5,
                     Stroke::new(1.0_f32, fg),
                 ));
@@ -481,6 +496,21 @@ impl<'a> TerminalView<'a> {
                 let pos = Align2::CENTER_TOP
                     .anchor_size(Pos2::new(x + cell_width * 0.5, y), galley.size())
                     .min;
+                // 沿原方向续画制表线，保持字形的粗细和位置，由窗格裁掉多余部分。
+                let continuation =
+                    if right > x + cell_width && matches!(galley.text(), "─" | "━" | "═") {
+                        Some(Vec2::new(cell_width, 0.0))
+                    } else if at_bottom
+                        && y + cell_height < layout_max.y
+                        && matches!(galley.text(), "│" | "┃" | "║")
+                    {
+                        Some(Vec2::new(0.0, cell_height))
+                    } else {
+                        None
+                    };
+                if let Some(offset) = continuation {
+                    shapes.push(Shape::galley(pos + offset, galley.clone(), fg));
+                }
                 if flags.contains(cell::Flags::BOLD) {
                     // 等宽字体及其回退字体共享同一列宽；水平描重保留中英文混排对齐。
                     shapes.push(Shape::galley(
